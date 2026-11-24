@@ -1549,8 +1549,36 @@ impl Session {
                 .volume_center_locked()
                 .get_untracked()
         {
-            self.request_interactive_volume();
+            self.request_focus_following_volume();
         }
+    }
+
+    /// A linked 3D view follows the 2D crosshair, but a 2D drag moves the focus on every pointer
+    /// event and each 3D request rebuilds the whole scene request (per instance). Follow at most
+    /// every `FOLLOW_MS`, with a trailing request so the 3D view always ends on the last focus.
+    fn request_focus_following_volume(self) {
+        const FOLLOW_MS: f64 = 120.0;
+        thread_local! {
+            static LAST_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::NEG_INFINITY) };
+            static TRAILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let now = js_sys::Date::now();
+        let since = now - LAST_MS.with(std::cell::Cell::get);
+        if since >= FOLLOW_MS {
+            LAST_MS.with(|last| last.set(now));
+            self.request_interactive_volume();
+            return;
+        }
+        if TRAILING.with(|pending| pending.replace(true)) {
+            return;
+        }
+        let wait = (FOLLOW_MS - since).ceil().max(1.0) as u32;
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(wait).await;
+            TRAILING.with(|pending| pending.set(false));
+            LAST_MS.with(|last| last.set(js_sys::Date::now()));
+            self.request_interactive_volume();
+        });
     }
 
     pub fn set_volume_center_locked(self, locked: bool) {

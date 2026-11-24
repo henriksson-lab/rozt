@@ -567,13 +567,6 @@ fn magnitude_colour(magnitude: f64, scale: f64) -> String {
     )
 }
 
-/// Placement of a pane's SVG tool overlay: content box and view box.
-#[derive(Clone, Debug, PartialEq)]
-struct OverlayFrame {
-    content: [f64; 4],
-    view_box: String,
-}
-
 /// Most handles drawn in one pane (GPU points; far above any practical grid layer).
 const MAX_GPU_KNOTS: usize = 65_536;
 
@@ -756,21 +749,25 @@ pub(in crate::app) fn knot_overlay(
             }
         });
     }
-    let extras = {
+    // The SVG content depends on the cut and the pixel size only; a pan moves the SVG frame
+    // (reactive styles below) without rebuilding it.
+    let content_key = {
         let viewport = viewport.clone();
+        Memo::new(move |_| viewport().map(|viewport| (viewport.cut, viewport.isotropic_pixel_radius(1.0).to_bits())))
+    };
+    let extras = {
         move || {
-            let (editor, viewport) = (editor?, viewport()?);
+            let (editor, (cut, pixel)) = (editor?, content_key.get()?);
             let layers = session.resources.workspace().layers.get();
             let target = editor.target.get();
             let layer = editable_layer(&layers, target.as_deref())?;
             let reference = reference_layer(&layers)?;
-            Some(selection::overlay_extras(editor, layer, reference, plane, viewport.cut, viewport.isotropic_pixel_radius(1.0)))
+            Some(selection::overlay_extras(editor, layer, reference, plane, cut, f64::from_bits(pixel)))
         }
     };
     let side = {
-        let viewport = viewport.clone();
         move || {
-            let (editor, viewport) = (editor?, viewport()?);
+            let (editor, (cut, pixel)) = (editor?, content_key.get()?);
             if !(editor.edit.get() || editor.show_knots.get()) {
                 return None;
             }
@@ -786,9 +783,9 @@ pub(in crate::app) fn knot_overlay(
             let (h_axis, v_axis, _) = plane.axes();
             let [max_a, max_b, max_c] = field.max_abs_control3();
             let scale = (max_a.max(max_b).max(max_c) / 250.0).ceil().max(1.0) * 250.0;
-            let (lines, vertical) = side_lines(layer, reference, plane, viewport.cut)?;
+            let (lines, vertical) = side_lines(layer, reference, plane, cut)?;
             let extent = [f64::from(shape[h_axis]), f64::from(shape[v_axis])];
-            let pixel = viewport.isotropic_pixel_radius(1.0);
+            let pixel = f64::from_bits(pixel);
             Some(lines.into_iter().map(|(position, magnitude)| {
                 let colour = magnitude_colour(magnitude, scale);
                 let (x1, y1, x2, y2) = if vertical { (position, 0.0, position, extent[1]) } else { (0.0, position, extent[0], position) };
@@ -799,15 +796,16 @@ pub(in crate::app) fn knot_overlay(
             }).collect_view())
         }
     };
-    let frame = {
+    let bounds = {
         let viewport = viewport.clone();
-        Memo::new(move |_| {
-            let viewport = viewport()?;
-            let shape = session.resources.workspace().voxel_shape.get()?;
-            let (h_axis, v_axis, _) = plane.axes();
-            Some(OverlayFrame { content: viewport.content_bounds(), view_box: format!("0 0 {} {}", shape[h_axis], shape[v_axis]) })
-        })
+        Memo::new(move |_| viewport().map(|viewport| viewport.content_bounds()))
     };
+    let has_bounds = Memo::new(move |_| bounds.with(Option::is_some));
+    let view_box = Memo::new(move |_| {
+        let shape = session.resources.workspace().voxel_shape.get()?;
+        let (h_axis, v_axis, _) = plane.axes();
+        Some(format!("0 0 {} {}", shape[h_axis], shape[v_axis]))
+    });
     let tooltip = {
         let viewport = viewport.clone();
         move || {
@@ -827,15 +825,16 @@ pub(in crate::app) fn knot_overlay(
         <span class="deformation-knot-layer" style="display:none" data-knot-count=move || knot_count.get().to_string()></span>
         {tooltip}
         {move || {
-            let frame = frame.get()?;
-            let content = frame.content;
+            let view_box = view_box.get()?;
+            has_bounds.get().then_some(())?;
             let extras = extras.get_value();
             let side = side.get_value();
+            let bound = move |index: usize| bounds.get().map_or(0.0, |content| content[index]);
             Some(view! {
                 <svg class="annotation-overlay deformation-overlay"
-                    style:left=format!("{}px", content[0]) style:top=format!("{}px", content[1])
-                    style:width=format!("{}px", content[2]) style:height=format!("{}px", content[3])
-                    viewBox=frame.view_box.clone() preserveAspectRatio="none">
+                    style:left=move || format!("{}px", bound(0)) style:top=move || format!("{}px", bound(1))
+                    style:width=move || format!("{}px", bound(2)) style:height=move || format!("{}px", bound(3))
+                    viewBox=view_box preserveAspectRatio="none">
                     {move || side()}
                     {move || extras()}
                 </svg>

@@ -151,3 +151,75 @@ load); server render of the final frame, median:
 
 Before this step the 1 GiB configuration rendered no 3D frame at 9 or more instances.
 Growth costs one renderer rebuild (the first frame at the larger size re-uploads its bricks).
+
+## Single-instance 2D profile (user report: "still surprised by poor 2D speed")
+
+View `sv_29d89f80...` (piece 15b only, from the disk 14-17 build), served by a copy of the 9876
+state on a test server, headless Chromium with the GPU, 1600x985. `pane_interaction_profile.py
+--cpu-profile` samples the main thread during each interaction: zoom = 20 wheel steps, pan = a 2 s
+drag with 40 pointer moves, crosshair = 24 slice steps. Two runs each, before (published UI
+a6693a2) and after the fixes below; pane 0 (XY, the cut misses the tissue) and pane 1 (XZ).
+
+| interaction | main-thread busy | script | input -> present p50 | frame gap p50 |
+|---|---|---|---|---|
+| pan, before | 780-850 ms | 650-720 ms | 18-20 ms | 49 ms |
+| pan, after | 405-505 ms | 340-420 ms | 6-9 ms | 33 ms |
+| zoom, before | 385-420 ms | 330-350 ms | 16-18 ms | 83 ms |
+| zoom, after | 145-210 ms | 125-180 ms | 6-8 ms | 67 ms |
+| crosshair, before | 520-680 ms | 450-600 ms | 21-24 ms | 55-59 ms |
+| crosshair, after | 320-390 ms | 290-340 ms | 13-16 ms | 46-49 ms |
+
+The frame gap during the scripted pan is bounded by the test's pointer rate (one move per
+~50 ms of DevTools round trip); with a real 60-120 Hz mouse, the ~20 ms of main-thread work per
+move before the fixes saturated the thread.
+
+Where the time went per pan (before), and what was fixed:
+
+1. **wasm constructors on every JS->wasm call, ~270 ms (a third of the pan).** The route
+   registry (`inventory::submit!` in `newvolim-api-contracts`) gave the UI wasm link-time
+   constructors, so wasm-bindgen wrapped every export (`command_export`) to re-run
+   `__wasm_call_ctors` and every route registration on each call, including every externref
+   allocation and timer callback. Browser builds never read that registry; it is now compiled
+   only for native targets. Gain: ~270 ms per pan, ~140 ms per zoom, and the same share of
+   every other interaction (independent of instance count).
+2. **Annotation and Deform SVG overlays rebuilt on every camera move, ~200 ms.** Both overlays
+   were rebuilt because their position (left/top) and content were computed in one reactive
+   closure. Position is now a reactive style; content depends only on cut and pixel size
+   (`ortho_components.rs`, `deformation.rs` knot overlay). The 3D box-handle effect
+   (`BoxVolumeHandles`) no longer measures layout or clears its handles when there are no 3D
+   boxes.
+3. **Forced synchronous layout, 185 -> ~55 ms.** Every projection consumer called
+   `getBoundingClientRect` on each camera change, after the overlays had mutated the DOM. The
+   pane rect is now measured once per layout change (layout revision, a ResizeObserver on the
+   pane, window resize).
+4. **3D requests following the 2D crosshair, 45-60 ms.** The linked 3D view now follows a 2D
+   drag at most every 120 ms with a trailing request, so it still ends on the final focus.
+
+Remaining per-move costs after the fixes (pan, 40 moves): browser-internal work ("(program)",
+style/layout/paint and profiler overhead) ~410 ms; forced layout ~50 ms
+(`raw_plane_surface` reads `clientWidth` for the pane size on every camera change, ~26 ms; the
+rest from other `getBoundingClientRect` readers); raw-plane controller dispatch ~50 ms (tile
+vector clone, restyle and reproject of every retained tile per move); decoding 3D frames that
+arrive during the pan (`createImageBitmap`, ~45 ms); the 3D orientation cube redrawn per move
+(`gating_view::draw_cube`, ~22 ms). Candidates (not done): cache the pane size like the rect,
+skip restyle when the display key is unchanged and reproject lazily, redraw the cube only on
+camera change.
+
+Time to full-resolution tiles (from the last input event to the last tile response; the tiles
+are installed right after decoding):
+
+| case | first request | last tile | notes |
+|---|---|---|---|
+| zoom 8 steps into a new region (server cache warm) | +110 ms | +250-330 ms | source plan 18 ms, then three chunk requests one after another (~125 ms) |
+| long pan into a new region (server cache warm) | +145 ms | +270-1040 ms | 3 requests in flight, then 3 more; one slow server read dominated |
+| same zoom, first touch after a server restart | | +2.4 s | server reading chunks from storage |
+| pan/zoom/crosshair inside the loaded area | - | no requests | tiles already resident |
+
+- The first request waits for a 75 ms quiet period plus planning (~110-145 ms in total).
+- The chunk requests of a zoom are issued one after another rather than together: about 125 ms
+  of round trips that could overlap.
+- A cold server read is the largest single delay (~2 s); the server could prefetch the next
+  pyramid level around the current view.
+- Observed while testing: after restarting a server on the Teresa catalog, the view did not
+  open for ~13 minutes (it stayed at "Image display state applied") although `/v1/datasets`
+  already answered; not investigated further.

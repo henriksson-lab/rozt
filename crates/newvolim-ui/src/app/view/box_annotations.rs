@@ -224,9 +224,6 @@ pub(in crate::app) fn BoxVolumeHandles() -> impl IntoView {
             return;
         };
         if !image.visible {requests.retire();projected.set(Vec::new());return;}
-        let rect = node.get_bounding_client_rect();
-        let width = rect.width().round().max(1.) as u32;
-        let height = rect.height().round().max(1.) as u32;
         let time = session.resources.workspace().timepoint.get() as i32;
         let mut rows = Vec::new();
         let mut points = Vec::new();
@@ -268,10 +265,18 @@ pub(in crate::app) fn BoxVolumeHandles() -> impl IntoView {
             Ok(ticket) => ticket,
             Err(_) => return,
         };
-        projected.set(Vec::new());
+        // Most views have no 3D boxes: skip the forced layout and the handle re-render then
+        // (this effect runs on every camera and 2D focus change).
         if rows.is_empty() {
+            if projected.with_untracked(|projected| !projected.is_empty()) {
+                projected.set(Vec::new());
+            }
             return;
         }
+        projected.set(Vec::new());
+        let rect = node.get_bounding_client_rect();
+        let width = rect.width().round().max(1.) as u32;
+        let height = rect.height().round().max(1.) as u32;
         let shape = session
             .resources
             .workspace()

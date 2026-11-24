@@ -68,6 +68,7 @@ macro_rules! declare_route {
 
         impl TypedJsonRouteContract for $marker {}
         impl_method_contract!($marker, $method);
+        #[cfg(not(target_arch = "wasm32"))]
         inventory::submit! { route_inventory_entry::<$marker>() }
 
         pub const $constant: Endpoint<$body, $response> = Endpoint::new(HttpMethod::$method, $path);
@@ -96,6 +97,7 @@ macro_rules! declare_route {
 
         impl TypedJsonRouteContract for $marker {}
         impl_method_contract!($marker, $method);
+        #[cfg(not(target_arch = "wasm32"))]
         inventory::submit! { route_inventory_entry::<$marker>() }
 
         pub const $constant: Endpoint<$body, $response> = Endpoint::new(HttpMethod::$method, $path);
@@ -129,6 +131,7 @@ macro_rules! declare_transport_route {
             const RESPONSE_CONTENT: WireContentType = $response_content;
         }
         impl_method_contract!($marker, $method);
+        #[cfg(not(target_arch = "wasm32"))]
         inventory::submit! { route_inventory_entry::<$marker>() }
     };
 }
@@ -173,6 +176,7 @@ macro_rules! declare_compat_json_route {
         }
         impl TypedJsonRouteContract for $marker {}
         impl_method_contract!($marker, $method);
+        #[cfg(not(target_arch = "wasm32"))]
         inventory::submit! { route_inventory_entry::<$marker>() }
     };
 }
@@ -216,6 +220,7 @@ macro_rules! declare_compat_transport_route {
             });
         }
         impl_method_contract!($marker, $method);
+        #[cfg(not(target_arch = "wasm32"))]
         inventory::submit! { route_inventory_entry::<$marker>() }
     };
 }

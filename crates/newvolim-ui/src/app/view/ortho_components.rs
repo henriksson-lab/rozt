@@ -50,6 +50,15 @@ use newvolim_scene::authoring::{Annotation, Geometry, Plane as AnnotationPlane};
 use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
 
+
+#[derive(Clone, Copy, PartialEq)]
+struct OverlayContentKey {
+    axes: (usize, usize, usize),
+    cut: u32,
+    scale: u64,
+    pixel_radius: u64,
+}
+
 #[cfg(feature = "ui-ribbon-vessel")]
 fn vessel_trace_preview(plane: Plane, scale: f64) -> AnyView {
     view! { <vessel_tracing::TracePreview plane=plane scale=scale/> }.into_any()
@@ -90,27 +99,89 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         RwSignal::new(session.resources.workspace().crosshair.get_untracked()[plane.axes().2]);
     // The pane size and independent pixels-per-voxel scales at zoom 1. Using the NGFF spacing
     // here keeps anisotropic side views physically registered instead of treating Z as square.
-    let projection = move || -> Option<OrthoPaneProjection> {
+    // The pane's client rect, measured once per layout change instead of by every projection
+    // consumer on every camera change: after the overlays mutate the DOM each read forced a
+    // synchronous layout (about a fifth of the main-thread time of a pan).
+    let resized = RwSignal::new(0_u32);
+    let pane_rect = Memo::new(move |_| {
         let _ = session.shell.layout_revision().get();
+        let _ = resized.get();
         let pane = node_ref.get()?;
         let rect = pane.get_bounding_client_rect();
+        Some([rect.left(), rect.top(), rect.width(), rect.height()])
+    });
+    {
+        use wasm_bindgen::{closure::Closure, JsCast};
+        let bump = move || resized.try_update(|value| *value = value.wrapping_add(1));
+        let on_resize = Closure::<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>::new(
+            move |_: js_sys::Array, _: web_sys::ResizeObserver| {
+                bump();
+            },
+        );
+        let on_window = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            bump();
+        });
+        let observer = web_sys::ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
+        if let Some(window) = web_sys::window() {
+            let _ = window.add_event_listener_with_callback("resize", on_window.as_ref().unchecked_ref());
+        }
+        let resources = StoredValue::<_, LocalStorage>::new_local((observer, on_resize, on_window));
+        Effect::new(move |_| {
+            let Some(pane) = node_ref.get() else {
+                return;
+            };
+            resources.with_value(|(observer, _, _)| {
+                if let Some(observer) = observer {
+                    observer.disconnect();
+                    observer.observe(&pane);
+                }
+            });
+        });
+        on_cleanup(move || {
+            resources.with_value(|(observer, _, on_window)| {
+                if let Some(observer) = observer {
+                    observer.disconnect();
+                }
+                if let Some(window) = web_sys::window() {
+                    let _ = window
+                        .remove_event_listener_with_callback("resize", on_window.as_ref().unchecked_ref());
+                }
+            });
+        });
+    }
+    let projection = move || -> Option<OrthoPaneProjection> {
+        let [left, top, width, height] = pane_rect.get()?;
         let shape = session.resources.workspace().voxel_shape.get()?;
         let spacing = session.resources.workspace().voxel_spacing.get();
         let viewport = PlaneViewport::new(
             plane,
             render_cut.get(),
-            [rect.width(), rect.height()],
+            [width, height],
             shape,
             spacing,
             session.resources.workspace().focus.get(),
             *session.resources.workspace().zoom_2d.get().get(plane),
         )?;
-        Some(OrthoPaneProjection::new(
-            viewport,
-            [rect.left(), rect.top()],
-        ))
+        Some(OrthoPaneProjection::new(viewport, [left, top]))
     };
     let viewport = move || projection().map(|projection| projection.viewport);
+    // Overlay content inputs (scale, cut) and its on-screen frame, split so a pan, which moves only
+    // the frame, does not rebuild the annotation overlay.
+    let overlay_content = Memo::new(move |_| {
+        projection().map(|projection| {
+            let inputs = projection.overlay_inputs();
+            OverlayContentKey {
+                axes: inputs.axes,
+                cut: inputs.cut,
+                scale: inputs.scale.to_bits(),
+                pixel_radius: inputs.pixel_radius.to_bits(),
+            }
+        })
+    });
+    // The crosshair moves on every pan; the overlay only needs this pane's cut component.
+    let crosshair_cut = Memo::new(move |_| session.resources.workspace().crosshair.get()[plane.axes().2]);
+    let overlay_bounds =
+        Memo::new(move |_| projection().map(|projection| projection.overlay_inputs().content_bounds));
     let placement = move || -> Option<(f64, f64, f64, f64)> {
         projection()
             .map(|projection| projection.overlay_inputs().content_bounds)
@@ -1521,13 +1592,15 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             }></canvas>
             {crate::app::features::deformation::knot_overlay(session, plane, pane_id, knot_workspace.clone(), viewport)}
             {move || {
-                let (Some(shape), Some(projection)) = (session.resources.workspace().voxel_shape.get(), projection()) else { return view! { <span></span> }.into_any() };
-                let inputs = projection.overlay_inputs();
-                let [left, top, width, height] = inputs.content_bounds;
+                // Only the overlay's content depends on scale and cut; its position follows the
+                // pane camera through the reactive styles below, so a pan moves the SVG instead of
+                // rebuilding every annotation, handle and preview path on each pointer move.
+                let (Some(shape), Some(inputs)) = (session.resources.workspace().voxel_shape.get(), overlay_content.get()) else { return view! { <span></span> }.into_any() };
                 let (h_axis, _, _) = inputs.axes;
-                let scale = inputs.scale;
-                let pixel_radius = inputs.pixel_radius;
+                let scale = f64::from_bits(inputs.scale);
+                let pixel_radius = f64::from_bits(inputs.pixel_radius);
                 let cut = inputs.cut as i32;
+                let bound = move |index: usize| overlay_bounds.get().map_or(0.0, |bounds| bounds[index]);
                 let timepoint = session.resources.workspace().timepoint.get() as i32;
                 let selected = session.resources.annotations().selected.get();
                 let layers = session.resources.annotations().layers.get();
@@ -1603,7 +1676,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 // Split seeds on this plane's current cut, at voxel centres.
                 let proof_seeds = if labels_enabled {
                     let (h_axis, v_axis, cut_axis) = plane.axes();
-                    let shown = session.resources.workspace().crosshair.get()[cut_axis];
+                    let shown = crosshair_cut.get();
                     session.resources.measurements().proofread().with(|state| {
                         if state.tool != Some(proofread::ProofTool::Split) {
                             return Vec::new();
@@ -1694,8 +1767,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 let profile_midpoint = profile_display.as_ref().map(|display| display.1).unwrap_or_default();
                 let profile_label = profile_display.map(|display| display.2).unwrap_or_default();
                 view! {
-                    <svg class="annotation-overlay" style:left=format!("{left}px") style:top=format!("{top}px")
-                        style:width=format!("{width}px") style:height=format!("{height}px")
+                    <svg class="annotation-overlay" style:left=move || format!("{}px", bound(0)) style:top=move || format!("{}px", bound(1))
+                        style:width=move || format!("{}px", bound(2)) style:height=move || format!("{}px", bound(3))
                         viewBox=format!("0 0 {} {}", shape[h_axis], shape[plane.axes().1]) preserveAspectRatio="none">
                         {annotations_enabled.then(|| view! { <PeerAnnotations plane=plane scale=scale/> })}
                         {vessel_trace_preview(plane, scale)}

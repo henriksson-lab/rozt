@@ -1,10 +1,8 @@
 //! Compact controls and a transparent interaction overlay; camera rendering stays shared.
 use crate::app::services::browser_geometry::{css_display_size, physical_size};
-use crate::app::{
-    application::session::Session,
-    features::labels::proofread::{ProofTool, SurfacePaintMode},
-    services::measurement_store::{MeasurementCommand, ProofreadTransition},
-};
+use crate::app::application::session::Session;
+use crate::app::features::labels::proofread::{ProofTool, SurfacePaintMode};
+use crate::app::services::measurement_store::{MeasurementCommand, ProofreadTransition};
 use crate::{ui_capabilities::ToolCapability as AnnotationTool, workspace_presentation::Renderer};
 use leptos::prelude::*;
 use newvolim_protocol::LabelPaintConflictPolicy;

@@ -1,5 +1,7 @@
+#[cfg(not(target_arch = "wasm32"))]
+use super::core::route_inventory_entry;
 use super::core::{
-    route_inventory_entry, CompatibilityPolicy, DeleteRouteContract, Endpoint, GetRouteContract,
+    CompatibilityPolicy, DeleteRouteContract, Endpoint, GetRouteContract,
     HttpMethod, PatchRouteContract, PostRouteContract, PutRouteContract, RouteContract,
     RouteInventoryEntry, TypedJsonRouteContract, WebSocketRouteContract, WireContentType,
 };
@@ -898,6 +900,7 @@ impl RouteContract for ObjectExport {
     const RESPONSE_CONTENT: WireContentType = WireContentType::Binary("text/csv; charset=utf-8");
 }
 impl PostRouteContract for ObjectExport {}
+#[cfg(not(target_arch = "wasm32"))]
 inventory::submit! { route_inventory_entry::<ObjectExport>() }
 pub const OBJECT_EXPORT: Endpoint<ExportRequest, Vec<u8>> =
     Endpoint::new(HttpMethod::Post, ObjectExport::PATH);
@@ -919,6 +922,7 @@ impl RouteContract for RenderFrame {
     const RESPONSE_CONTENT: WireContentType = WireContentType::Binary("image/*");
 }
 impl PostRouteContract for RenderFrame {}
+#[cfg(not(target_arch = "wasm32"))]
 inventory::submit! { route_inventory_entry::<RenderFrame>() }
 pub const RENDER_FRAME: Endpoint<FrameRequest, Vec<u8>> =
     Endpoint::new(HttpMethod::Post, RenderFrame::PATH);
@@ -941,6 +945,7 @@ impl RouteContract for FrameSocket {
     const RESPONSE_CONTENT: WireContentType = WireContentType::WebSocket;
 }
 impl GetRouteContract for FrameSocket {}
+#[cfg(not(target_arch = "wasm32"))]
 inventory::submit! { route_inventory_entry::<FrameSocket>() }
 impl WebSocketRouteContract for FrameSocket {
     type ClientTextMessage = newvolim_protocol::FrameSocketRequest;
@@ -2407,6 +2412,10 @@ declare_route!(
 );
 
 /// Iterate every route contract from the declaration-generated canonical registry.
+///
+/// Empty in browser (wasm32) builds: they never read it, and its link-time constructors made
+/// wasm-bindgen wrap every export with `__wasm_call_ctors`, re-running all registrations on each
+/// JS-to-wasm call (about a third of the UI's main-thread time during a pan).
 pub fn inventory() -> impl Iterator<Item = &'static RouteInventoryEntry> {
     inventory::iter::<RouteInventoryEntry>.into_iter()
 }
