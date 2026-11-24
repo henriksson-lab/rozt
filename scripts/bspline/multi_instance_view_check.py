@@ -46,6 +46,9 @@ def main() -> int:
     parser.add_argument("--origin", required=True)
     parser.add_argument("--shared-view", required=True)
     parser.add_argument("--zoom-steps", type=int, default=6)
+    parser.add_argument("--cache-profile", choices=("auto", "low", "balanced", "large"), default="auto",
+                        help="client cache profile (balanced = what browsers without navigator.deviceMemory, "
+                        "e.g. Firefox, get)")
     parser.add_argument("--settle", type=float, default=10.0,
                         help="seconds to let every instance's first tiles arrive before measuring")
     parser.add_argument("--min-coverage", type=float, default=0.002,
@@ -70,35 +73,19 @@ def main() -> int:
                        {"width": arguments.width, "height": arguments.height, "deviceScaleFactor": 1, "mobile": False})
         client.command("Page.addScriptToEvaluateOnNewDocument", {"source": r"""(() => {
           globalThis.__roztAcceptanceClipboard='';
+          globalThis.__checkErrors=[]; const ce=console.error.bind(console);
+          console.error=(...a)=>{ globalThis.__checkErrors.push(a.map(String).join(' ').slice(0,300)); ce(...a); };
           try { Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async t=>{globalThis.__roztAcceptanceClipboard=t;}}}); } catch(_e) {}
           const fetch0=globalThis.fetch.bind(globalThis); globalThis.__restores=[];
           globalThis.fetch=async (input,init)=>{ const url=String(input&&input.url||input); const r=await fetch0(input,init);
             if(/\/layers\/restore$/.test(url)) globalThis.__restores.push(r.status); return r; };
         })();"""})
+        if arguments.cache_profile != "auto":
+            client.command("Page.addScriptToEvaluateOnNewDocument", {"source":
+                f"try{{localStorage.setItem('rozt.cacheProfile','{arguments.cache_profile}')}}catch(e){{}}"})
         client.command("Page.navigate", {"url": f"{origin}/?sharedView={arguments.shared_view}"})
         out["ready"] = acc.wait_until_ready(client, arguments.timeout)
         js = lambda expression: acc.evaluate(client, expression)
-        # Visible channels and their display colours, from the layer cards.
-        colours = js(r"""(() => { const out={};
-          for (const leaf of document.querySelectorAll('*')) {
-            if (leaf.children.length || !/^C\d+$/.test(leaf.textContent.trim())) continue;
-            let row=leaf; while (row && !row.querySelector('input[type=checkbox]')) row=row.parentElement;
-            if (!row) continue;
-            let card=row; while (card && !card.querySelector(':scope > .card-title, :scope .card-title')) card=card.parentElement;
-            const title=card && card.querySelector('.card-title');
-            const shown=title && title.querySelector('input[type=checkbox]');
-            const box=row.querySelector('input[type=checkbox]');
-            const input=row.querySelector('input[type=color]');
-            const swatch=[...row.querySelectorAll('*')].find(e=>{const r=e.getBoundingClientRect(), c=getComputedStyle(e).backgroundColor;
-              return r.width>4 && r.width<=32 && c && c!=='transparent' && !/rgba\(\d+, \d+, \d+, 0\)/.test(c) && !e.matches('input[type=checkbox]');});
-            const colour=input ? input.value : swatch && getComputedStyle(swatch).backgroundColor;
-            if (!title || !shown || !shown.checked || !box.checked || !colour) continue;
-            out[title.textContent.trim().slice(0,20)+' '+leaf.textContent.trim()]=colour; }
-          return out; })()""")
-        parse = lambda c: ([int(c[i:i + 2], 16) for i in (1, 3, 5)] if c.startswith("#")
-                           else [int(float(v)) for v in c[c.index("(") + 1:c.index(")")].split(",")[:3]])
-        colours = {k: parse(v) for k, v in (colours or {}).items()}
-        out["channels"] = colours
 
         def measure(tag):
             diagnostics = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
@@ -121,6 +108,27 @@ def main() -> int:
 
         acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
         time.sleep(arguments.settle)
+        # Visible channels and their display colours, from the layer cards.
+        colours = js(r"""(() => { const out={};
+          for (const leaf of document.querySelectorAll('*')) {
+            if (leaf.children.length || !/^C\d+$/.test(leaf.textContent.trim())) continue;
+            let row=leaf; while (row && !row.querySelector('input[type=checkbox]')) row=row.parentElement;
+            if (!row) continue;
+            let card=row; while (card && !card.querySelector(':scope > .card-title, :scope .card-title')) card=card.parentElement;
+            const title=card && card.querySelector('.card-title');
+            const shown=title && title.querySelector('input[type=checkbox]');
+            const box=row.querySelector('input[type=checkbox]');
+            const input=row.querySelector('input[type=color]');
+            const swatch=[...row.querySelectorAll('*')].find(e=>{const r=e.getBoundingClientRect(), c=getComputedStyle(e).backgroundColor;
+              return r.width>4 && r.width<=32 && c && c!=='transparent' && !/rgba\(\d+, \d+, \d+, 0\)/.test(c) && !e.matches('input[type=checkbox]');});
+            const colour=input ? input.value : swatch && getComputedStyle(swatch).backgroundColor;
+            if (!title || !shown || !shown.checked || !box.checked || !colour) continue;
+            out[title.textContent.trim().slice(0,20)+' '+leaf.textContent.trim()]=colour; }
+          return out; })()""")
+        parse = lambda c: ([int(c[i:i + 2], 16) for i in (1, 3, 5)] if c.startswith("#")
+                           else [int(float(v)) for v in c[c.index("(") + 1:c.index(")")].split(",")[:3]])
+        colours = {k: parse(v) for k, v in (colours or {}).items()}
+        out["channels"] = colours
         first = measure("initial")
         # 3D view: wait for a delivered frame, then require every visible channel's colour in it.
         volume = None
@@ -166,6 +174,10 @@ def main() -> int:
         initial = {pane["pane"]: pane["nonBlack"] for pane in first["panes"]}
         if not colours:
             problems.append("no visible image channel found in the layer cards")
+        cards = js("document.querySelectorAll('.card-title').length")
+        out["layerCards"] = cards
+        if cards and len({name.rsplit(' ', 1)[0] for name in colours}) < cards:
+            problems.append(f"{cards} layer cards but visible channels found for {len(colours)}")
         for step in out["steps"]:
             # Every visible instance channel shows in some pane (a pane may legitimately miss
             # an image that its cut does not cross).
@@ -178,6 +190,11 @@ def main() -> int:
                 before = initial.get(pane["pane"], 0.0)
                 if pane["nonBlack"] < 0.01 or pane["nonBlack"] < 0.5 * before:
                     problems.append(f"{step['tag']} {pane['pane']}: content {pane['nonBlack']:.4f} (initial {before:.4f})")
+        errors = js("[...new Set(globalThis.__checkErrors||[])].slice(0,10)") or []
+        out["consoleErrors"] = errors
+        for error in errors:
+            if "GPU" in error or "budget" in error or "renderer" in error.lower():
+                problems.append(f"console error: {error}")
     out["problems"] = problems
     pathlib.Path(arguments.report).write_text(json.dumps(out, indent=1))
     print(json.dumps({"channels": out.get("channels"), "restores": out.get("restoreStatuses"), "status": out.get("status"),

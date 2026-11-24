@@ -69,6 +69,11 @@ const MAX_TELEMETRY_FRAMES: usize = 240;
 const MAX_UPLOAD_BYTES_PER_FRAME: usize = 8 * 1024 * 1024;
 const MAX_UPLOAD_ITEMS_PER_FRAME: usize = 16;
 const MAX_INSTANCES_PER_DRAW: usize = 128;
+/// Minimum GPU allowance for the scenes on screen. The cache budget is a heuristic from
+/// `navigator.deviceMemory` (absent in Firefox: 128 MiB); views with many displaced instances need
+/// several hundred MiB of 3D warp textures to draw at all. Real exhaustion still lowers the budget
+/// through context loss; beyond the ceiling, tiles are skipped rather than failing the frame.
+const VISIBLE_SCENE_FLOOR_BYTES: usize = 1536 * 1024 * 1024;
 
 const VERTEX_SHADER: &str = r#"#version 300 es
 precision highp float;
@@ -333,6 +338,8 @@ struct RendererTelemetry {
     unexplained_resource_reuploads: u64,
     resizes: u64,
     upload_budget_yields: u64,
+    /// Tiles that could not be admitted to the GPU and were skipped (not drawn).
+    skipped_uploads: u64,
     scene_installs: u64,
     display_updates: u64,
     camera_updates: u64,
@@ -1752,7 +1759,21 @@ impl PlaneGlRenderer {
             let tile = self.pending_uploads.pop_front().expect("front existed");
             self.queued_uploads.remove(&tile.key);
             if !self.is_resident(&tile.key) {
-                self.upload(&tile)?;
+                // One tile that cannot be admitted must not blank every pane: skip it (it is not
+                // drawn) and keep uploading and drawing the rest.
+                if let Err(message) = self.upload(&tile) {
+                    let skipped = TELEMETRY.with(|value| {
+                        let mut value = value.borrow_mut();
+                        value.skipped_uploads = value.skipped_uploads.saturating_add(1);
+                        value.skipped_uploads
+                    });
+                    if skipped.is_power_of_two() {
+                        web_sys::console::warn_1(&JsValue::from_str(&format!(
+                            "plane tile not uploaded ({skipped} so far): {message}"
+                        )));
+                    }
+                    continue;
+                }
             }
             admitted_bytes = admitted_bytes.saturating_add(bytes);
             admitted_items += 1;
@@ -2053,10 +2074,13 @@ impl PlaneGlRenderer {
                 // instances, each with 3D warp volumes). Allow the visible scene up to a hard
                 // multiple of the budget; real GPU pressure still lowers the budget through
                 // context loss.
-                if self.gpu_bytes().saturating_add(bytes) > self.gpu_budget_bytes.saturating_mul(4) {
+                let ceiling = self
+                    .gpu_budget_bytes
+                    .saturating_mul(4)
+                    .max(VISIBLE_SCENE_FLOOR_BYTES);
+                if self.gpu_bytes().saturating_add(bytes) > ceiling {
                     return Err(format!(
-                        "retained plane scene exceeds four times the {}-byte GPU budget",
-                        self.gpu_budget_bytes
+                        "visible plane scene exceeds the {ceiling}-byte GPU ceiling"
                     ));
                 }
                 return Ok(());
