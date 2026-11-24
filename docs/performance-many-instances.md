@@ -401,3 +401,36 @@ Server unit tests that fail independently of this work (checked with the change 
   (passes 2 of 3 runs): it rewrites a file with content of the same length immediately, and the
   revision cache is keyed on file length and modification time, which can be unchanged within
   the filesystem's timestamp granularity.
+
+### Y-slider frame breakdown and next steps (not built)
+
+9-instance view, Y slider scrubbed with one input per animation frame (40 inputs, 1.16 s), 31a4a3d:
+- 29 frames presented, frame gap p50 32.8 ms, input-to-present p50 24 ms.
+- Main thread 98 % busy (task time 1,145 ms): our JS 521 ms (~13 ms per input), style 19 ms,
+  layout 35 ms, the remaining ~570 ms browser-internal (compositing, GPU-process IPC, GC). This
+  sets the ~33 ms cadence.
+- GPU (EXT_disjoint_timer_query): 0.02-0.3 ms per frame, not a limit.
+- The XZ pane presented the starting cut in all 29 frames: no intermediate cut was shown during
+  the scrub. No tile requests were made during the drag; the first new chunk requests went out
+  ~1.4 s after it started, i.e. after the scrub ended.
+
+Why small y steps do not need new data, and why XZ still froze:
+- The client caches 3D chunks, not 2D cuts. Raw source chunks are kept whole in the shared block
+  cache, keyed by level and chunk index. Per-cut data is derived from them on the client: warp
+  boxes are cropped from cached chunk words (keyed by the cropped voxel box), and plain tiles are
+  cut from chunk words (keyed by chunk and local cut). Displaced instances use the same raw
+  chunks; the server does not reslice per cut for them. A y step inside chunk rows already
+  fetched therefore needs no request, which matches the measurement: no requests during the drag.
+- XZ froze because every acquisition for a new cut was cancelled before it finished. The
+  request waits for the next animation frame (58509fa) and then builds asynchronously; with one
+  slider input per frame, the next input supersedes it every time, so nothing completes until
+  the scrub stops. This is a scheduling problem, not a cache miss.
+
+Next steps:
+1. Do not cancel an in-flight acquisition when a newer cut arrives during a scrub. Let it
+   finish and present ("latest completed wins"), and start the newest cut after it. A scrub
+   within cached chunks then shows intermediate cuts without any requests.
+2. Investigate the raw `/chunks` latency: 0.1-1.2 s per response for the 9-instance view,
+   measured before and after the drag (crossing into new chunk rows). Profile the server's
+   chunk read and decode; a server-side cache of raw chunks for 2D (not the displaced-brick
+   cache for 3D) may follow from that.
