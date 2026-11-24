@@ -691,3 +691,45 @@ draws with, and left them enabled. After the overlay's buffer was replaced or de
 handles hidden), warped tiles in that pane stopped drawing (blank XY). The overlay now disables
 its attribute arrays after drawing. Pixel checks hide handles before capturing the canvas
 (handles are part of the canvas image now).
+
+### More than four image instances (2026-11-24)
+
+A view (comparison) may hold up to `MAX_IMAGE_INSTANCES` = 32 image instances, and up to
+`MAX_ENABLED_IMAGE_CHANNELS` = 32 channels may be enabled at once (both in `newvolim-protocol`).
+Every instance keeps its own placement, B-spline sidecar, colour and visibility.
+
+Caps of four removed:
+- server layer restore (`/layers/restore`) and per-frame instance overlay recipes;
+- portable session: enabled-channel admission (`set_channel_state`, display-state apply) and
+  native channel selection (`palace_native_scalar_channels`);
+- render planner: native Palace backend capability (`max_enabled_channels`);
+- server native service dispatch and `palace-frame` placed multi-source raycasting;
+- Palace raycaster: per-channel transfer functions are now one storage buffer of
+  `ChannelTF { table device address, min, max, len }` instead of one binding and push
+  constants per channel, so the channel count is bounded only by `MAX_RAYCAST_CHANNELS` (32,
+  per-ray state); shaders compile for 2..32 channels (unit test);
+- refinement pass bound raised (more sources stream more bricks).
+
+Problems found with eight displaced instances in the 2D panes, fixed:
+- warped layers were all-or-nothing per pane; their combined 3D boxes approached the decoded
+  cache, which thrashed and never completed. Completeness is now per layer; resident boxes of
+  an incomplete layer are pinned until that pane's next pass;
+- the cache's LRU used a linear deque (O(n) per lookup, and every unpin rescanned all pinned
+  entries): now an ordered map of evictable entries only;
+- `plan_warp_boxes` results are cached by their exact inputs;
+- a stalled acquisition loop now backs off (1.5 s) instead of re-planning continuously;
+- the 2D renderer refused a frame when the visible scene alone exceeded the GPU cache budget
+  (256 MiB here): visible scenes may now use up to four times the budget (real GPU pressure
+  still lowers it via context loss);
+- consecutive warp draws of a pane share program, camera, mapping, style and field state.
+
+Acceptance (copy of disk14_16 on 9877, 8 instances, release build):
+`multi_instance_view_check.py` passes (every instance drawn in the 2D panes at every zoom step
+and in the 3D view). `pane_interaction_profile.py` 8 vs 3 instances, frame gap p50 (ms): zoom
+79 / 68, pan 49 / 34, crosshair 112 / 53 (browser frame interval p50 16.7 ms in both).
+
+Remaining limits: crosshair steps with many displaced instances are about 2x slower (each new
+cut replans and fetches 3D boxes for every displaced layer); the portable fallback renderers
+and the browser WebGPU 3D renderer still bind at most four layers (`LayerRenderLimits(4, 4)`,
+four static pages); a pane's warped working set beyond the decoded cache budget loads
+progressively (layers appear as they complete).

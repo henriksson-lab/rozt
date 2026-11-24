@@ -87,7 +87,8 @@ def main() -> int:
             return 1
         knot = min(knots, key=lambda k: (k["x"] - cx) ** 2 + (k["y"] - cy) ** 2)
         report["knot"] = knot
-        frames_before = len(before.get("frames", []))
+        # Anchor on the last frame before the drag (the diagnostics keep a ring of frames).
+        anchor = json.dumps((before.get("frames") or [None])[-1], sort_keys=True)
         requests_before = acc.evaluate(client, "globalThis.__roztRequests.length")
         mouse = lambda kind, x, y, buttons: client.command("Input.dispatchMouseEvent", {
             "type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1})
@@ -132,7 +133,9 @@ def main() -> int:
         released = time.monotonic()
         after = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
         report["settleAfterReleaseS"] = time.monotonic() - released
-        frames = after.get("frames", [])[frames_before:]
+        all_frames = after.get("frames", [])
+        dumped = [json.dumps(frame, sort_keys=True) for frame in all_frames]
+        frames = all_frames[max((i for i, text in enumerate(dumped) if text == anchor), default=-1) + 1:]
         latency = [f["inputToPresentMs"] for f in frames if f.get("inputToPresentMs") is not None]
         submit = [f["submitCpuMs"] for f in frames if f.get("submitCpuMs") is not None]
         gaps = [f["gapMs"] for f in frames if f.get("gapMs") is not None]

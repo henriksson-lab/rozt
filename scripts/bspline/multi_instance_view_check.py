@@ -46,6 +46,8 @@ def main() -> int:
     parser.add_argument("--origin", required=True)
     parser.add_argument("--shared-view", required=True)
     parser.add_argument("--zoom-steps", type=int, default=6)
+    parser.add_argument("--settle", type=float, default=10.0,
+                        help="seconds to let every instance's first tiles arrive before measuring")
     parser.add_argument("--min-coverage", type=float, default=0.002,
                         help="minimum pane fraction per visible channel colour")
     parser.add_argument("--width", type=int, default=1600)
@@ -117,7 +119,36 @@ def main() -> int:
             return {"tag": tag, "panes": panes,
                     "warp": {k: counters.get(k) for k in ("warpSeenLayers", "warpLastError", "warpLayers", "warpTiles", "warpIncomplete")}}
 
+        acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
+        time.sleep(arguments.settle)
         first = measure("initial")
+        # 3D view: wait for a delivered frame, then require every visible channel's colour in it.
+        volume = None
+        deadline = time.monotonic() + arguments.timeout
+        while time.monotonic() < deadline:
+            rect = js(r"""(() => { const p=document.querySelector('.pane.volume'); if(!p) return null;
+              const waiting=/waiting for the volume frame|rejected the frame/i.test(p.textContent||'');
+              const r=p.getBoundingClientRect(); return {x:r.left,y:r.top,w:r.width,h:r.height,waiting}; })()""")
+            if rect and not rect["waiting"]:
+                time.sleep(2.0)
+                shot = client.command("Page.captureScreenshot", {"format": "png", "clip": {
+                    "x": rect["x"], "y": rect["y"], "width": rect["w"], "height": rect["h"], "scale": 1}})["data"]
+                import io
+                from PIL import Image
+                region = np.asarray(Image.open(io.BytesIO(base64.b64decode(shot))).convert("RGB"))
+                volume = {"nonBlack": float((region.max(axis=-1) > 40).mean()),
+                          "coverage": colour_coverage(region, colours)}
+                if images:
+                    (images / "volume.png").write_bytes(base64.b64decode(shot))
+                break
+            time.sleep(1.0)
+        out["volume"] = volume
+        if volume is None:
+            problems.append("3D view delivered no frame")
+        else:
+            for name, value in volume["coverage"].items():
+                if value < arguments.min_coverage:
+                    problems.append(f"3D: {name} covers {value:.4f}")
         out["restoreStatuses"] = js("globalThis.__restores")
         out["status"] = js("[...document.querySelectorAll('div,span')].map(d=>d.textContent).find(t=>t.startsWith('Applied shared view'))||null")
         if len(out["restoreStatuses"] or []) > 2 or (out["restoreStatuses"] and out["restoreStatuses"][-1] != 200):

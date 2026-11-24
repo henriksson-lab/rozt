@@ -58,6 +58,10 @@ def main() -> int:
         client.command("Page.addScriptToEvaluateOnNewDocument", {"source": r"""(() => {
           globalThis.__roztAcceptanceClipboard='';
           try { Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async t=>{globalThis.__roztAcceptanceClipboard=t;}}}); } catch(_e) {}
+          // Browser frame intervals (main-thread responsiveness), independent of the renderer's
+          // own frame ring.
+          globalThis.__rafTimes=[]; const tick=(t)=>{ const a=globalThis.__rafTimes; a.push(t); if(a.length>4000) a.splice(0,2000); requestAnimationFrame(tick); };
+          requestAnimationFrame(tick);
         })();"""})
         client.command("Page.navigate", {"url": f"{origin}/?sharedView={arguments.shared_view}"})
         out["ready"] = acc.wait_until_ready(client, arguments.timeout)
@@ -113,20 +117,30 @@ def main() -> int:
 
         for name, action in (("zoom", zoom), ("pan", pan), ("crosshair", crosshair)):
             before = acc.copy_diagnostics(client)
-            frames_before = len(before.get("frames", []))
+            # The diagnostics keep a ring of recent frames: anchor on the last frame before the
+            # interaction rather than on the list length (which stops growing once full).
+            anchor = json.dumps((before.get("frames") or [None])[-1], sort_keys=True)
             metrics = lambda: {m["name"]: m["value"] for m in client.command("Performance.getMetrics")["metrics"]}
             m0, t0 = metrics(), time.monotonic()
+            raf_start = acc.evaluate(client, "performance.now()")
             action()
+            raf_end = acc.evaluate(client, "performance.now()")
             wall = time.monotonic() - t0
             m1 = metrics()
             settled = time.monotonic()
             after = acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
-            frames = after.get("frames", [])[frames_before:]
+            all_frames = after.get("frames", [])
+            dumped = [json.dumps(frame, sort_keys=True) for frame in all_frames]
+            start = max((i for i, text in enumerate(dumped) if text == anchor), default=-1) + 1
+            frames = all_frames[start:]
             gaps = [f["gapMs"] for f in frames if f.get("gapMs") is not None]
+            raf = acc.evaluate(client, f"(globalThis.__rafTimes||[]).filter(t=>t>={raf_start}&&t<={raf_end})") or []
+            raf_gaps = [b - a for a, b in zip(raf, raf[1:])]
             pct = lambda values, p: round(float(np.percentile(values, p)), 1) if values else None
             out[name] = {
                 "frames": len(frames),
                 "frameGapMs": {"p50": pct(gaps, 50), "p95": pct(gaps, 95)},
+                "rafGapMs": {"p50": pct(raf_gaps, 50), "p95": pct(raf_gaps, 95), "max": round(max(raf_gaps), 1) if raf_gaps else None},
                 "mainThreadBusy": round((m1.get("TaskDuration", 0) - m0.get("TaskDuration", 0)) / max(wall, 1e-6), 3),
                 "scriptMs": round(1000 * (m1.get("ScriptDuration", 0) - m0.get("ScriptDuration", 0)), 1),
                 "layoutMs": round(1000 * (m1.get("LayoutDuration", 0) - m0.get("LayoutDuration", 0) + m1.get("RecalcStyleDuration", 0) - m0.get("RecalcStyleDuration", 0)), 1),
@@ -138,9 +152,12 @@ def main() -> int:
     if arguments.baseline:
         baseline = json.loads(pathlib.Path(arguments.baseline).read_text())
         for name in ("zoom", "pan", "crosshair"):
-            mine, theirs = out[name]["frameGapMs"]["p50"], baseline[name]["frameGapMs"]["p50"]
-            if mine is None or theirs is None or mine > 1.25 * theirs + 10.0:
-                problems.append(f"{name}: frame gap p50 {mine} ms vs {theirs} ms without handles")
+            for metric in ("frameGapMs", "rafGapMs"):
+                mine, theirs = out[name][metric]["p50"], baseline[name].get(metric, {}).get("p50")
+                if theirs is None:
+                    continue
+                if mine is None or mine > 1.25 * theirs + 10.0:
+                    problems.append(f"{name}: {metric} p50 {mine} ms vs baseline {theirs} ms")
     out["problems"] = problems
     pathlib.Path(arguments.report).write_text(json.dumps(out, indent=1))
     print(json.dumps({k: out[k] for k in ("handles", "handlesDrawn", "zoom", "pan", "crosshair") if k in out}))
