@@ -4422,3 +4422,46 @@ fn physical_surface_unitless_and_mixed_unit_images_remain_viewable() {
             .is_err());
     }
 }
+
+#[test]
+fn catalog_listing_reads_the_dataset_versions_file_once() {
+    let state_root = tempfile::tempdir().unwrap();
+    let image_root = tempfile::tempdir().unwrap();
+    let root = image_root.path().to_owned();
+    let datasets = (0..1500)
+        .map(|index| {
+            let path = root.join(format!("d{index:04}.zarr"));
+            std::fs::create_dir_all(&path).unwrap();
+            (format!("dataset-{index:04}"), path)
+        })
+        .collect::<HashMap<_, _>>();
+    let sources = vec![CatalogSourceConfig {
+        id: "data".into(),
+        display_name: "Data".into(),
+        root: Some(root),
+        writable: false,
+    }];
+    let entries = dataset_list_entries(&datasets, &sources);
+    let identity = CatalogIdentityIndex::build(&datasets, &HashMap::new()).unwrap();
+    let catalog = Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
+        identity,
+        datasets,
+        entries,
+        ..Default::default()
+    })));
+    let mut sessions = SessionStore::default();
+    sessions.dataset_versions =
+        crate::dataset_version_store::DatasetVersionStore::open(Some(state_root.path())).unwrap();
+    let query = crate::catalog::service::CatalogQuery::new(
+        catalog,
+        CatalogScanCoordinator::default(),
+        RegistryConfig::default(),
+        sessions.clone(),
+    );
+    // The first listing allocates and persists every version.
+    assert_eq!(query.dataset_list().unwrap().records.len(), 1500);
+    let before = sessions.dataset_versions.disk_reads();
+    let list = query.dataset_list().unwrap();
+    assert_eq!(list.records.len(), 1500);
+    assert_eq!(sessions.dataset_versions.disk_reads() - before, 1);
+}

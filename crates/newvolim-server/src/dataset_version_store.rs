@@ -70,11 +70,13 @@ impl Inner {
         Ok(Some(lock))
     }
 
-    fn refresh_from_disk(&mut self) -> Result<(), String> {
+    /// Re-read the persisted versions; returns whether the file was read.
+    fn refresh_from_disk(&mut self) -> Result<bool, String> {
         if let Some(file) = self.file.as_deref().filter(|path| path.is_file()) {
             self.persisted = decode(file)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn save(&self) -> Result<(), String> {
@@ -117,6 +119,8 @@ impl Inner {
 #[derive(Clone, Debug, Default)]
 pub struct DatasetVersionStore {
     inner: Arc<Mutex<Inner>>,
+    /// Times the persisted versions file was read (diagnostics and tests).
+    disk_reads: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for Inner {
@@ -137,7 +141,13 @@ impl DatasetVersionStore {
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner { file, persisted })),
+            disk_reads: Default::default(),
         })
+    }
+
+    /// How many times the persisted versions file has been read.
+    pub fn disk_reads(&self) -> u64 {
+        self.disk_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn version(&self, dataset: &str) -> Result<DatasetVersion, String> {
@@ -157,7 +167,9 @@ impl DatasetVersionStore {
             .lock()
             .map_err(|_| "dataset version store lock was poisoned".to_owned())?;
         let _disk_lock = inner.lock_disk()?;
-        inner.refresh_from_disk()?;
+        if inner.refresh_from_disk()? {
+            self.disk_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let previous = inner.persisted.clone();
         let mut changed = false;
         let mut resolved = BTreeMap::new();
@@ -198,7 +210,9 @@ impl DatasetVersionStore {
             .lock()
             .map_err(|_| "dataset version store lock was poisoned".to_owned())?;
         let _disk_lock = inner.lock_disk()?;
-        inner.refresh_from_disk()?;
+        if inner.refresh_from_disk()? {
+            self.disk_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !force_new {
             if let Some(version) = inner.persisted.versions.get(dataset).copied() {
                 return Ok(version);

@@ -31,7 +31,16 @@ pub(crate) async fn list_datasets(
     State(state): State<CatalogQueryRouteState>,
     request_headers: HeaderMap,
 ) -> Result<Response, CanonicalApiError> {
-    let list = state.dataset_list()?;
+    // Building the list is CPU and file work: keep it off the async runtime threads, which
+    // would otherwise stall every other request while several clients list the catalog.
+    let list = tokio::task::spawn_blocking(move || state.dataset_list())
+        .await
+        .map_err(|error| {
+            CanonicalApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("catalog listing task failed: {error}"),
+            )
+        })??;
     // Hash the exact representation, including volatile scan status. A revision-only validator
     // could otherwise return 304 while byte-visible progress fields changed.
     let body = serde_json::to_vec(&list).map_err(|error| {

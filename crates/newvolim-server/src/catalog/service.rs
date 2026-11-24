@@ -186,6 +186,19 @@ impl CatalogQuery {
             .map(|entry| (entry.name.clone(), entry.clone()))
             .collect::<HashMap<_, _>>();
         let mut records = BTreeMap::<newvolim_protocol::CanonicalDatasetId, DatasetRecord>::new();
+        // One versions-file read for the whole list. Resolving each entry separately re-read
+        // and re-parsed the file once per dataset (quadratic in catalog size, ~2 s at 1,500
+        // datasets) under the store's mutex, which stalled every request needing a version.
+        let versions = self
+            .sessions
+            .dataset_versions
+            .versions_for(
+                entries
+                    .iter()
+                    .filter_map(|entry| snapshot.identity.legacy_routes.get(&entry.name))
+                    .map(|id| id.as_str()),
+            )
+            .map_err(CatalogAccessError::internal)?;
         for entry in &mut entries {
             let Some(id) = snapshot.identity.legacy_routes.get(&entry.name).cloned() else {
                 continue;
@@ -196,11 +209,10 @@ impl CatalogQuery {
                 .iter()
                 .find_map(|name| entry_by_name.get(name))
                 .unwrap_or(entry);
-            let version = self
-                .sessions
-                .dataset_versions
-                .version(id.as_str())
-                .map_err(CatalogAccessError::internal)?
+            let version = versions
+                .get(id.as_str())
+                .copied()
+                .ok_or_else(|| CatalogAccessError::internal("dataset version was not allocated"))?
                 .try_into()
                 .map_err(CatalogAccessError::internal)?;
             let record = records.entry(id.clone()).or_insert_with(|| DatasetRecord {
