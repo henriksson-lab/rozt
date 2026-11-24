@@ -1100,10 +1100,11 @@ impl Session {
         }
         // Do not enter a render lifecycle until source authority is installed. A scene with
         // zero sources is rejected by the server and cannot yield the frame which retires it.
-        let sources = match crate::transport::render::layer_source_authorities(
-            &self.resources.workspace().layers.get_untracked(),
-            self.resources.workspace().timepoint.get_untracked(),
-        ) {
+        // Borrow, do not clone: layers carry their whole displacement fields.
+        let timepoint = self.resources.workspace().timepoint.get_untracked();
+        let sources = match self.resources.workspace().layers.with_untracked(|layers| {
+            crate::transport::render::layer_source_authorities(layers, timepoint)
+        }) {
             Ok(sources) if !sources.is_empty() => sources,
             Ok(_) => return,
             Err(message) => return self.fail(message),
