@@ -328,3 +328,34 @@ Still open (larger):
   one call.
 - XZ shows fewer intermediate cuts during a fast scrub (planning is skipped for superseded
   frames); the final cut is always built.
+
+### Displacement pre-pass and instanced warp boxes (3307e23, 80100b1, 580eaaa)
+
+- **Pre-pass (A).** With `EXT_color_buffer_float`, each displaced layer evaluates its B-spline once
+  per pane pixel into one layer of an RGBA32F array target (the same shader function at the same
+  `gl_FragCoord` pixel centres), and its boxes read that with one `texelFetch` instead of 16-64
+  B-spline taps per covered fragment. Without the extension the boxes evaluate the B-spline as
+  before. The first version (3307e23) switched framebuffers per layer and reallocated the target
+  per pane size, which stalled: renderer CPU for a 9-instance pan went 293 -> 901 ms. All of a pane's
+  pre-passes now render in one framebuffer binding into one target shared by every pane.
+- **Instanced boxes (B).** Plain tiles already used texture-array banks; warp boxes now use the
+  3D equivalent: boxes of one exact shape and format share a bank texture (16 boxes stacked along
+  z), and each run of one layer's boxes in one bank is a single instanced draw with per-instance
+  attributes (quad, first voxel, slot). This replaces one draw and about 15 uniform calls per box.
+  Exact shapes keep sampling identical; no padding.
+- Limiting each layer's pre-pass to the union of its box quads was tried: computing the bounds
+  per frame cost more CPU than it saved, so it was dropped.
+
+9-instance view, two runs each (before = 58509fa):
+
+| | before | after |
+|---|---|---|
+| renderer CPU per 2 s pan | 268-312 ms | 136-143 ms |
+| warp draw CPU per 2 s pan | 256-296 ms | 112-118 ms |
+| Y-slider drag script (40 inputs) | 696-825 ms | 606-721 ms |
+| pan script total | 651-776 ms | 674-701 ms |
+| pan input-to-present p50 | 8-9 ms | 11-13 ms |
+
+The renderer's CPU halves. The whole-pan script time did not drop, because the remaining time is
+outside the renderer (controller, overlays, browser work). Input-to-present rose by ~3 ms,
+probably GPU time for the full-pane pre-passes. Full pixel oracle and balanced check: pass.
