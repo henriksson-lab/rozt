@@ -208,6 +208,35 @@ pub(crate) fn planning_margin(field: &BSplineDisplacementV1) -> Option<WarpMargi
     })
 }
 
+/// [`planning_margin`] memoised per field identity. The bound scans every control of every level,
+/// and display keys and warp planning asked for it per displaced layer on every camera or cut
+/// change. `identity` must change whenever the field does: callers pass the instance, dataset
+/// and deformation revision (local edits get fresh browser-local revisions).
+pub(crate) fn planning_margin_for(
+    identity: (&str, &str, u64),
+    field: &BSplineDisplacementV1,
+) -> Option<WarpMargin> {
+    type Key = (String, String, u64);
+    thread_local! {
+        static MARGINS: std::cell::RefCell<std::collections::HashMap<Key, Option<WarpMargin>>> =
+            Default::default();
+    }
+    let (instance, dataset, revision) = identity;
+    let key = (instance.to_owned(), dataset.to_owned(), revision);
+    if let Some(margin) = MARGINS.with(|margins| margins.borrow().get(&key).copied()) {
+        return margin;
+    }
+    let margin = planning_margin(field);
+    MARGINS.with(|margins| {
+        let mut margins = margins.borrow_mut();
+        if margins.len() >= 1024 {
+            margins.clear();
+        }
+        margins.insert(key, margin);
+    });
+    margin
+}
+
 /// One source sub-box required by a pane, with a conservative pane-space footprint.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WarpBoxPlan {

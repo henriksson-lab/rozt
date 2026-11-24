@@ -1510,7 +1510,7 @@ impl Session {
                 .volume_center_locked()
                 .get_untracked()
         {
-            self.request_interactive_volume();
+            self.request_focus_following_volume();
         }
     }
 

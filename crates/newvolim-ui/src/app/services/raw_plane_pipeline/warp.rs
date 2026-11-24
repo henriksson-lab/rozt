@@ -6,7 +6,7 @@
 //! voxel mapping per fragment, so knot edits change only a small control-grid texture.
 use super::*;
 use crate::plane_loading::{PlaneSampleId, WarpBoxId};
-use crate::plane_warp::{crop_chunk_words, plan_warp_boxes, planning_margin, WarpMapping};
+use crate::plane_warp::{crop_chunk_words, plan_warp_boxes, planning_margin_for, WarpMapping};
 use newvolim_residency::{ChunkCache, ChunkRequest};
 use std::collections::HashSet;
 
@@ -48,7 +48,31 @@ pub(super) fn field_key(layer: &newvolim_protocol::LayerChannelSummary) -> Optio
     Some(format!("{}:{}:{}", layer.instance_id, layer.dataset_id, deformation.revision))
 }
 
+/// The layer's field resource, memoised by [`field_key`]: building it copies every control of
+/// every level, and warp passes ask for it per displaced layer on every camera or cut change.
 pub(super) fn field_resource(
+    layer: &newvolim_protocol::LayerChannelSummary,
+) -> Option<Arc<RawWarpField>> {
+    thread_local! {
+        static FIELDS: std::cell::RefCell<HashMap<String, Arc<RawWarpField>>> = Default::default();
+    }
+    let key = field_key(layer)?;
+    if let Some(field) = FIELDS.with(|fields| fields.borrow().get(&key).cloned()) {
+        return Some(field);
+    }
+    let field = build_field_resource(layer)?;
+    FIELDS.with(|fields| {
+        let mut fields = fields.borrow_mut();
+        // Bounded: a few revisions per instance are live at once.
+        if fields.len() >= 2 * newvolim_protocol::MAX_IMAGE_INSTANCES {
+            fields.clear();
+        }
+        fields.insert(key, field.clone());
+    });
+    Some(field)
+}
+
+fn build_field_resource(
     layer: &newvolim_protocol::LayerChannelSummary,
 ) -> Option<Arc<RawWarpField>> {
     let deformation = layer.deformation.as_ref()?;
@@ -296,7 +320,10 @@ async fn build_inner(
         let boxes = plan_warp_boxes(
             &mapping,
             None,
-            planning_margin(&deformation.field),
+            planning_margin_for(
+                (&display_layer.instance_id, &display_layer.dataset_id, deformation.revision),
+                &deformation.field,
+            ),
             bounds,
             layer.dimensions_xyz,
             layer.chunk_shape_xyz,

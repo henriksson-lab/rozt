@@ -285,7 +285,10 @@ pub(in crate::app) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDispl
                         .as_ref()
                         .map(|deformation| deformation.revision),
                     deformation_bound: layer.deformation.as_ref().and_then(|deformation| {
-                        let margin = crate::plane_warp::planning_margin(&deformation.field)?;
+                        let margin = crate::plane_warp::planning_margin_for(
+                            (&layer.instance_id, &layer.dataset_id, deformation.revision),
+                            &deformation.field,
+                        )?;
                         let axis = |d: usize| margin.axes[d].map_or(u64::MAX, |axis| axis as u64);
                         Some([
                             axis(0),
