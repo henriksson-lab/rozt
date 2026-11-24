@@ -1292,6 +1292,15 @@ struct PaneRenderState {
     overlays: std::collections::BTreeMap<OverlayChannel, PlaneOverlayGpu>,
     draw_batches: Vec<RetainedDrawBatch>,
     draw_plan_dirty: bool,
+    /// Resident warp volumes (and fields) of this scene in draw order, resolved once per scene or
+    /// resource change (`warp_generation`) instead of hashing every tile key on every frame.
+    warp_plan: Option<(u64, Vec<WarpPlanItem>)>,
+}
+
+struct WarpPlanItem {
+    tile: usize,
+    volume: warp_gl::ResidentVolume,
+    field: Option<warp_gl::ResidentField>,
 }
 
 struct RetainedDrawBatch {
@@ -1341,6 +1350,8 @@ struct PlaneGlRenderer {
     warp_programs: WarpPrograms,
     /// 3D source boxes of B-spline displaced layers, keyed like ordinary scalar textures.
     volumes: KeyMap<ResidentVolume>,
+    /// Bumped whenever a warp volume or field becomes resident or is released.
+    warp_generation: u64,
     /// Control grids keyed by `instance:dataset:revision`.
     warp_fields: HashMap<String, ResidentField>,
     textures: KeyMap<ResidentTexture>,
@@ -1454,6 +1465,7 @@ impl PlaneGlRenderer {
             overlay_programs,
             warp_programs,
             volumes: KeyMap::default(),
+            warp_generation: 0,
             warp_fields: HashMap::new(),
             textures: KeyMap::default(),
             texture_banks: HashMap::new(),
@@ -1586,6 +1598,7 @@ impl PlaneGlRenderer {
                 overlays,
                 draw_batches: Vec::new(),
                 draw_plan_dirty: true,
+                warp_plan: None,
             },
         );
         self.dirty_panes.insert(surface);
@@ -1797,6 +1810,7 @@ impl PlaneGlRenderer {
         let volume = warp_gl::upload_volume(&self.gl, tile, self.clock)?;
         self.texture_bytes = self.texture_bytes.saturating_add(volume.bytes);
         self.volumes.insert(tile.key.clone(), volume);
+        self.warp_generation = self.warp_generation.wrapping_add(1);
         for (surface, pane) in &mut self.panes {
             if pane.scene.iter().any(|item| item.key == tile.key) {
                 self.dirty_panes.insert(*surface);
@@ -1857,6 +1871,7 @@ impl PlaneGlRenderer {
             .collect::<Vec<_>>();
         for key in stale {
             if let Some(field) = self.warp_fields.remove(&key) {
+                self.warp_generation = self.warp_generation.wrapping_add(1);
                 warp_gl::delete_field(&self.gl, field);
             }
         }
@@ -2059,6 +2074,13 @@ impl PlaneGlRenderer {
         })
     }
 
+    /// Hard GPU ceiling for resources of the scenes on screen (the budget bounds the cache).
+    fn visible_scene_ceiling(&self) -> usize {
+        self.gpu_budget_bytes
+            .saturating_mul(4)
+            .max(VISIBLE_SCENE_FLOOR_BYTES)
+    }
+
     fn admit_auxiliary_bytes(&mut self, bytes: usize) -> Result<(), String> {
         if bytes > self.gpu_budget_bytes {
             return Err(format!(
@@ -2074,10 +2096,7 @@ impl PlaneGlRenderer {
                 // instances, each with 3D warp volumes). Allow the visible scene up to a hard
                 // multiple of the budget; real GPU pressure still lowers the budget through
                 // context loss.
-                let ceiling = self
-                    .gpu_budget_bytes
-                    .saturating_mul(4)
-                    .max(VISIBLE_SCENE_FLOOR_BYTES);
+                let ceiling = self.visible_scene_ceiling();
                 if self.gpu_bytes().saturating_add(bytes) > ceiling {
                     return Err(format!(
                         "visible plane scene exceeds the {ceiling}-byte GPU ceiling"
@@ -2183,7 +2202,12 @@ impl PlaneGlRenderer {
         let capacity = crate::plane_renderer_model::texture_bank_capacity(
             layer_bytes,
             missing_scene_layers,
-            self.gpu_budget_bytes.saturating_sub(self.gpu_bytes()),
+            // The bank holds only layers of the visible scene (capacity is bounded by the
+            // missing scene layers), so it may use the visible-scene ceiling like every other
+            // visible resource. Sizing it from the cache budget alone refused plain 2D tiles
+            // once displaced instances' warp volumes had filled the budget, so an undisplaced
+            // image vanished from a pane.
+            self.visible_scene_ceiling().saturating_sub(self.gpu_bytes()),
             MAX_TEXTURE_ARRAY_BANK_BYTES,
             self.max_array_layers,
             MAX_INSTANCES_PER_DRAW,
@@ -2232,6 +2256,7 @@ impl PlaneGlRenderer {
 
     fn evict(&mut self, key: &RawTextureKey) {
         if let Some(volume) = self.volumes.remove(key) {
+            self.warp_generation = self.warp_generation.wrapping_add(1);
             self.texture_bytes = self.texture_bytes.saturating_sub(volume.bytes);
             warp_gl::delete_volume(&self.gl, volume);
             self.evicted_texture_keys.insert(key.clone());
@@ -2406,6 +2431,7 @@ impl PlaneGlRenderer {
                 value.upload_bytes = value.upload_bytes.saturating_add(resident.bytes as u64);
             });
             self.warp_fields.insert(field.key.clone(), resident);
+            self.warp_generation = self.warp_generation.wrapping_add(1);
         }
         Ok(())
     }
@@ -2445,7 +2471,15 @@ impl PlaneGlRenderer {
         let mut overlay_stats = OverlayDrawStats::default();
         let mut redrawn_panes = Vec::new();
         let mut warp_draws = 0_u64;
-        self.ensure_warp_fields()?;
+        // Field residency only changes with scenes; scanning every warp tile per frame hashed
+        // each field key on every camera move.
+        if self
+            .panes
+            .values()
+            .any(|pane| pane.warp_plan.is_none() || pane.draw_plan_dirty)
+        {
+            self.ensure_warp_fields()?;
+        }
         let dirty_draw_plans = self
             .panes
             .iter()
@@ -2453,6 +2487,7 @@ impl PlaneGlRenderer {
             .collect::<Vec<_>>();
         for surface in dirty_draw_plans {
             if let Some(pane) = self.panes.get_mut(&surface) {
+                pane.warp_plan = None;
                 for batch in pane.draw_batches.drain(..) {
                     self.gl.delete_buffer(Some(&batch.buffer));
                     self.gl.delete_vertex_array(Some(&batch.vertex_array));
@@ -2471,6 +2506,29 @@ impl PlaneGlRenderer {
             pane.draw_plan_dirty = false;
         }
         self.record_gpu_high_water();
+        let generation = self.warp_generation;
+        for (surface, pane) in self.panes.iter_mut() {
+            if !full_redraw && !self.dirty_panes.contains(surface) {
+                continue;
+            }
+            if pane.warp_plan.as_ref().is_some_and(|(built, _)| *built == generation) {
+                continue;
+            }
+            let items = pane
+                .scene
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tile)| {
+                    let spec = tile.warp.as_deref()?;
+                    let volume = self.volumes.get(&tile.key)?.clone();
+                    let field = warp_gl::field_key(spec)
+                        .and_then(|key| self.warp_fields.get(key))
+                        .cloned();
+                    Some(WarpPlanItem { tile: index, volume, field })
+                })
+                .collect();
+            pane.warp_plan = Some((generation, items));
+        }
         for (surface, pane) in &self.panes {
             if !full_redraw && !self.dirty_panes.contains(surface) {
                 continue;
@@ -2492,11 +2550,7 @@ impl PlaneGlRenderer {
                 .iter()
                 .map(|batch| batch.instances as usize)
                 .sum::<usize>();
-            let resident_warps = pane
-                .scene
-                .iter()
-                .filter(|tile| tile.warp.is_some() && self.volumes.contains_key(&tile.key))
-                .count();
+            let resident_warps = pane.warp_plan.as_ref().map_or(0, |(_, items)| items.len());
             texture_misses += pane
                 .scene
                 .len()
@@ -2597,14 +2651,13 @@ impl PlaneGlRenderer {
             self.gl.bind_vertex_array(None);
             if let Some(camera) = pane.camera {
                 let mut warp_state = warp_gl::WarpDrawState::default();
-                for tile in &pane.scene {
+                for item in pane.warp_plan.as_ref().map_or(&[][..], |(_, items)| items.as_slice()) {
+                    let tile = &pane.scene[item.tile];
                     let Some(spec) = tile.warp.as_deref() else {
                         continue;
                     };
-                    let Some(volume) = self.volumes.get(&tile.key) else {
-                        continue;
-                    };
-                    let field = warp_gl::field_key(spec).and_then(|key| self.warp_fields.get(key));
+                    let volume = &item.volume;
+                    let field = item.field.as_ref();
                     warp_gl::draw(
                         &self.gl,
                         &self.warp_programs,

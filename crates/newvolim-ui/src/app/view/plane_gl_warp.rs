@@ -179,6 +179,7 @@ impl WarpPrograms {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ResidentVolume {
     pub(super) value: WebGlTexture,
     pub(super) bytes: usize,
@@ -189,6 +190,7 @@ pub(super) struct ResidentVolume {
 /// Largest number of summed control grids the warp shader evaluates.
 pub(super) const MAX_FIELD_LEVELS: usize = 4;
 
+#[derive(Clone)]
 pub(super) struct ResidentField {
     levels: Vec<WebGlTexture>,
     pub(super) bytes: usize,
