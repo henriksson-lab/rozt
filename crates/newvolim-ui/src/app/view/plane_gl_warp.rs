@@ -33,6 +33,13 @@ uniform int evalDims; uniform ivec3 evalAxes;
 uniform vec3 fieldOrigin[4]; uniform vec3 fieldInvSpacing[4]; uniform ivec3 fieldShape[4];
 uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform float magnitudeUm;
 in vec2 paneWorld; out vec4 outputColor;
+uniform mat3x2 cameraFrame; uniform vec2 viewport; uniform vec4 glViewport;
+// Pane coordinates of this fragment from its window position and the pane camera, not from the
+// interpolated quad corner: the result is then the same whichever box quad covers the pixel, so
+// sample positions near a voxel boundary cannot flip with the planned box layout.
+vec2 fragmentPaneWorld(){ vec2 local=(gl_FragCoord.xy-glViewport.xy)/glViewport.zw*viewport;
+  vec2 pixel=vec2(local.x, viewport.y-local.y);
+  mat2 m=mat2(cameraFrame[1],cameraFrame[2]); return inverse(m)*(pixel-cameraFrame[0]); }
 vec4 bsplineWeights(float f){ float f2=f*f; float f3=f2*f;
   return vec4((1.-f)*(1.-f)*(1.-f), 3.*f3-6.*f2+4., -3.*f3+3.*f2+3.*f+1., f3)/6.; }
 vec3 evalLevel(highp sampler3D tex, vec3 origin, vec3 invSpacing, ivec3 n, vec3 p){
@@ -52,7 +59,7 @@ vec3 displacement(vec3 p){
   if(fieldLevels>3) d+=evalLevel(field3,fieldOrigin[3],fieldInvSpacing[3],fieldShape[3],p);
   return d; }
 bool locate(out ivec3 at, out vec3 d){
-  vec3 phys=physOrigin+physH*paneWorld.x+physV*paneWorld.y; d=vec3(0.);
+  vec2 pw=fragmentPaneWorld(); vec3 phys=physOrigin+physH*pw.x+physV*pw.y; d=vec3(0.);
   if(hasField){ vec3 q=vec3(phys[evalAxes.x],phys[evalAxes.y],evalDims==3?phys[evalAxes.z]:0.);
     d=displacement(q); phys[fieldAxes.x]+=d.x; phys[fieldAxes.y]+=d.y;
     if(fieldDims==3) phys[fieldAxes.z]+=d.z; }
@@ -92,6 +99,7 @@ pub(super) struct WarpProgram {
 const UNIFORMS: &[&str] = &[
     "cameraFrame",
     "viewport",
+    "glViewport",
     "quadOrigin",
     "quadU",
     "quadV",
@@ -381,7 +389,7 @@ pub(super) struct WarpDraw<'a> {
 #[derive(Default)]
 pub(super) struct WarpDrawState {
     program: Option<bool>,
-    camera: Option<([f32; 6], [u32; 2])>,
+    camera: Option<([f32; 6], [u32; 2], [i32; 4])>,
     mapping: Option<[f64; 21]>,
     style: Option<([f32; 2], [f32; 3], f32, bool)>,
     field: Option<usize>,
@@ -398,6 +406,7 @@ pub(super) fn draw(
     item: WarpDraw<'_>,
     camera: [f32; 6],
     extent: [u32; 2],
+    gl_viewport: [i32; 4],
 ) {
     let program = if volume.float {
         &programs.float
@@ -412,10 +421,12 @@ pub(super) fn draw(
             gl.uniform1i(program.at(["field0", "field1", "field2", "field3"][l]), 1 + l as i32);
         }
     }
-    if state.camera != Some((camera, extent)) {
+    if state.camera != Some((camera, extent, gl_viewport)) {
         gl.uniform_matrix3x2fv_with_f32_array(program.at("cameraFrame"), false, &camera);
         gl.uniform2f(program.at("viewport"), extent[0] as f32, extent[1] as f32);
-        state.camera = Some((camera, extent));
+        let [x, y, w, h] = gl_viewport.map(|value| value as f32);
+        gl.uniform4f(program.at("glViewport"), x, y, w.max(1.0), h.max(1.0));
+        state.camera = Some((camera, extent, gl_viewport));
     }
     let frame = item.world_frame;
     gl.uniform2f(program.at("quadOrigin"), frame[0] as f32, frame[1] as f32);

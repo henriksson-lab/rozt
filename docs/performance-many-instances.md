@@ -231,14 +231,20 @@ the instance's level-voxel box grown by its displacement bound (including the re
 slice normal); an instance the plane misses is skipped (no planning, no field resource, no
 fetch).
 
-Measured on the 16-instance view (XY pane, one run each): no change. With the current bound
-(the largest control magnitude of any component, about 1.2-1.3 mm for these fields, applied on
-every axis) every piece of this closely stacked disk build still reaches the XY cut, so nothing
-is culled. A per-component bound (z reach from the z controls only) made the culling effective:
-crosshair warp planning 187 -> 53 ms, crosshair script 2059 -> 1745 ms, frame gap p50 98 -> 85
-ms. It passed the planner coverage tests but showed a reproducible ~1 % pixel-oracle mismatch in
-one side pane after knot edits (rigid, regress, grid, levels tests), so it is not enabled; the
-planner keeps per-component support for when that is understood.
+With one bound for all components (the largest control magnitude, about 1.2-1.3 mm for these
+fields) every piece of the closely stacked disk 14-17 build still reaches the XY cut, so nothing
+was culled (7435272). The bound is now per displacement component, so the z reach comes from the
+z controls only. 16-instance view, XY pane, 24 crosshair steps: warp planning 187 -> 55 ms. Whole
+crosshair script time was unchanged within run-to-run noise (2059 vs 2134 ms, with a CNN
+training job sharing the GPU), so planning is no longer the main crosshair cost at 16 instances.
+
+The per-component bound first showed a ~1 % pixel-oracle mismatch in a side pane after knot
+edits. It was not a stale bound: one seam row of pixels sampled the neighbouring voxel row. The
+warp shader took each fragment's pane coordinate from the corners of the box quad covering it,
+so changing box extents changed float32 rounding exactly at a voxel boundary. The fragment now
+derives its pane coordinate from `gl_FragCoord` and the pane camera, which does not depend on
+the box layout. With that change the full oracle passes, including the long-standing borderline
+"select far pane:2" (1.03 % before).
 
 Zooming 8 steps into a new region at 16 instances did not finish loading within 90 s in either
 build (380-430 MB of chunks on the wire); that is the next 2D bottleneck for many instances

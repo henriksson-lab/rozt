@@ -2621,6 +2621,7 @@ impl PlaneGlRenderer {
                         },
                         camera,
                         pane.extent,
+                        [left, gl_top, pane_width, pane_height],
                     );
                     warp_draws += 1;
                 }

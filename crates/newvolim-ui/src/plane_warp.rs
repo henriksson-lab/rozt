@@ -163,8 +163,8 @@ impl WarpMapping {
 /// A displacement bound used instead of a concrete field when planning: every box is grown by
 /// `micrometres[k]` along displaced physical axis `axes[k]` (two or three components). Planning
 /// against a quantised bound keeps the planned resources valid while knots move within that
-/// bound, so an edit is only a control-grid upload. The planner supports a bound per component;
-/// [`planning_margin`] currently gives every component the same one.
+/// bound, so an edit is only a control-grid upload. Each component has its own bound, so a field
+/// that displaces little along the slice normal neither thickens boxes nor widens slice culling.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WarpMargin {
     pub axes: [Option<usize>; 3],
@@ -193,22 +193,18 @@ impl WarpMargin {
     }
 }
 
-/// Quantised planning bound for a field: the largest control magnitude (summed over grid levels)
-/// rounded up to a whole quantum plus one spare quantum (the B-spline is a convex combination
-/// of controls).
+/// Quantised planning bound for a field: per component, the largest control magnitude (summed
+/// over grid levels) rounded up to a whole quantum plus one spare quantum (the B-spline is a
+/// convex combination of controls).
 pub(crate) fn planning_margin(field: &BSplineDisplacementV1) -> Option<WarpMargin> {
     const QUANTUM_UM: f64 = 64.0;
     let axes = field.field_axes().ok()?;
     let maxima = field.max_abs_control3();
     Some(WarpMargin {
         axes: std::array::from_fn(|d| axes.get(d).copied()),
-        // One bound for every component for now: per-component bounds (tighter slab reach and
-        // thinner boxes) passed the coverage tests but showed a ~1 % pixel-oracle mismatch in a
-        // side pane after knot edits that is not understood yet.
-        micrometres: {
-            let largest = maxima[0].max(maxima[1]).max(maxima[2]);
-            [(largest / QUANTUM_UM).ceil() * QUANTUM_UM + QUANTUM_UM; 3]
-        },
+        micrometres: std::array::from_fn(|k| {
+            (maxima[k] / QUANTUM_UM).ceil() * QUANTUM_UM + QUANTUM_UM
+        }),
     })
 }
 
