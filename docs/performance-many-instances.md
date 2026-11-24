@@ -1,0 +1,118 @@
+# Interaction cost with many image instances (2026-11-24)
+
+Question (user): how can ROZT stay fast as more disks are loaded, and where is the bottleneck for
+rotating and panning after the initial load?
+
+Setup: copy of the disk 14-17 pieces (`disk14_17_v2`, nine 3-axis/2-axis displaced pieces) on a
+test server with production Palace caches (4 GiB CPU, 4 GiB GPU), headless Chromium on the same
+host (NVIDIA Quadro RTX 5000, ANGLE/Vulkan), 1600x985, release builds. Views with N instances are
+built from the user's 9-instance view (`sv_329ced1d...`) by taking its instances in order and
+duplicating them beyond nine; "nofield" uses the same pieces without B-spline sidecars.
+Tool: `scripts/bspline/perf_study.py` (2D via `pane_interaction_profile.py`; 3D orbit steps with the
+server's own timing breakdown from the status line). Raw results:
+`/big/henriksson/temp/rozt-bspline-main/r17/study` (2D) and `.../r17b/study` (3D).
+
+## 3D (server-rendered, Palace ray march)
+
+One orbit step = a 20 px drag in the 3D pane; "final" = the full-quality frame after release.
+
+| instances | server render (final) | GPU ray march | client decode | delivery | release -> final |
+|---|---|---|---|---|---|
+| 1 | 46 ms | 4 ms | 10 ms | 1 ms | 163 ms |
+| 3 | 166 ms | 6 ms | 15 ms | 2 ms | 353 ms |
+| 5 | 124 ms | 8 ms | 16 ms | 3 ms | 292 ms |
+| 9 | 164 ms | 14 ms | 19 ms | 3 ms | 406 ms |
+| 16 | 259 ms | 20 ms | 20 ms | 18 ms | 474 ms |
+| 32 | 502 ms | 31 ms | 45 ms | 25 ms | 1136 ms |
+| 32, no fields | 230 ms | 26 ms | 22 ms | 17 ms | 486 ms |
+
+- Server render time grows roughly linearly, ~15 ms per displaced instance (~7 ms without
+  fields). The GPU ray march itself is small (4-31 ms); most of the server time is outside the
+  march: brick requests and uploads for every source at the refined level, and the displaced
+  ray box (each displaced source widens its box by its displacement bound).
+- B-spline displacement doubles the 3D cost at 32 instances (502 vs 230 ms).
+- After a drag the client waits a settle delay (110-450 ms, scaled by recent render times)
+  before requesting the final frame; at 1-9 instances that delay is the largest part of
+  release -> final. During the drag, 3-4 interactive preview frames arrive per 20 px step.
+- Robustness: with a 1 GiB Palace GPU cache (the test-server default), 9+ displaced instances
+  made Palace panic ("WriteHandle was not marked initialized" after cache exhaustion). The
+  render worker thread then stays dead and every later 3D frame fails ("Palace Vulkan worker
+  stopped") until the server restarts. Production (4 GiB) rendered 32 instances, but a larger
+  organ view will hit the same wall.
+
+## 2D panes (browser WebGL, per-pane warped tiles)
+
+Frame gap p50 / p95 (ms) of the renderer; browser frame interval (rAF) p50/p95; main thread
+script time during a 2 s pan.
+
+| instances | zoom gap | pan gap | crosshair gap | pan rAF | pan script |
+|---|---|---|---|---|---|
+| 1 | 83 / 86 | 50 / 54 | 56 / 79 | 17 / 17 | 774 ms |
+| 3 | 83 / 102 | 49 / 57 | 59 / 68 | 17 / 17 | 810 ms |
+| 5 | 82 / 133 | 50 / 60 | 64 / 79 | 17 / 17 | 904 ms |
+| 9 | 82 / 310 | 51 / 58 | 77 / 172 | 17 / 33 | 1197 ms |
+| 16 | 99 / 720 | 58 / 75 | 101 / 287 | 17 / 50 | 1830 ms |
+| 32 | no frames | no frames | no frames | 67 / 83 | 2602 ms |
+| 32, no fields | 84 / 279 | 58 / 68 | 222 / 272 | 17 / 33 | 1352 ms |
+
+- Up to ~9 instances pan stays at ~50 ms per frame; p95 and crosshair grow from 9 on; at 32
+  displaced instances the main thread saturates (99.7 % busy) and no 2D frame is presented
+  during the interaction.
+- Per-instance client cost: ~60 ms of script per 2 s pan (~1.5 ms per instance per frame) with
+  fields, ~18 ms without.
+- GPU memory: the visible 2D scene of the 9-instance view needs ~750 MB of textures, nearly all
+  3D warp boxes, uploaded as 32-bit words even for 16-bit sources.
+- CPU breakdown of a 2 s drag at 16 instances (2.3 s sampled): raw-plane controller dispatch
+  (per-move tile reconciliation, display keys, tile-vector clones, key comparisons) ~530 ms;
+  WebGL render 365 ms (warp draws 150 ms); `planning_margin` recomputed for every layer on
+  every move 109 ms; wasm-bindgen `command_export` constructor overhead ~260 ms; 3D re-requests
+  triggered by the 2D crosshair drag 92 ms; knot-overlay effects ~150 ms.
+
+## Bottlenecks
+
+1. 3D robustness: Palace cache exhaustion panics and permanently kills the render worker.
+2. 3D server time per frame, linear in instances; doubled by B-spline displacement.
+3. 3D latency after a drag dominated by the settle delay at small N.
+4. 2D main-thread work per pointer move grows per instance (tile reconciliation, keys,
+   per-layer planning margins); saturates at ~32 displaced instances.
+5. 2D GPU memory of warped tiles (750 MB for 9 instances), which is what broke the user's
+   view on smaller budgets (fixed in a6693a2 by not failing the frame; see below).
+
+## Suggestions (prioritised, with expected gains)
+
+1. **Restart the Palace worker after a panic, and turn cache exhaustion into an error**
+   (server native service + palace-core storage). Without it one oversized view disables 3D for
+   every user until a restart. Also size `--palace-gpu-cache-bytes` with the expected instance
+   count (1 GiB fails at 9 displaced pieces; 4 GiB handled 32). Gain: no 3D outages.
+2. **Bake displacement for 3D at coarse LOD**: resample each displaced piece once into a
+   displaced brick cache (or a per-instance displaced volume at the coarse levels used while
+   interacting), invalidated by the field revision. Removes the per-sample B-spline evaluation
+   and the widened ray boxes. Expected: 3D render at 32 instances ~500 -> ~230 ms (the no-field
+   number), ~2x for every displaced view.
+3. **Interaction LOD for 3D**: while the pointer is down, render previews at one coarser level
+   and fewer refinement passes; shorten the settle delay when the last render was fast (e.g.
+   60 ms when < 100 ms). Expected: release -> final at 9 instances ~400 -> ~250 ms; smoother
+   previews at 16-32.
+4. **Halve 2D warp texture memory**: upload 16-bit sources as R16UI (currently R32UI) and plan
+   warp boxes with the displacement margin only along the axes that need it. Expected: ~750 ->
+   ~350 MB for the 9-instance view, fewer uploads during pans, more headroom on small GPUs.
+5. **Make 2D per-move work independent of instance count**: cache `planning_margin` per field
+   revision (109 ms per 2 s drag at 16), restyle and reconcile tiles incrementally per layer
+   instead of rebuilding tile vectors and keys on every pointer move (~530 ms), and do not
+   re-request the 3D frame for every 2D crosshair move (debounce: 92 ms). Expected: script time
+   per drag at 16 instances 1.8 s -> ~1.0 s (close to the 3-instance cost).
+6. **Skip instances that do not intersect the pane**: an instance whose bounding box (plus
+   displacement bound) misses the current cut contributes nothing to that 2D pane; skip it
+   before planning and fetching. With disks stacked in z, most instances miss most XY cuts.
+   Expected: XY pane cost scales with the instances at that depth, not the total.
+7. **Fix the wasm-bindgen `command_export` constructor overhead** (rerunning `__wasm_call_ctors`
+   and route registration on every JS<->wasm call, ~10 % of main-thread time in every drag):
+   build the UI wasm as a reactor. Expected: ~10 % on every interaction, independent of N.
+8. Larger, later: a merged multi-instance 3D source (one atlas or one composed volume per disk)
+   so the ray march samples one volume instead of N; client-side 3D for many instances is not
+   an option yet (the WebGPU renderer binds at most four layers).
+
+Small fixes already made during this work (measured above): views up to 32 instances (38e5879,
+palace f254653); per-layer warped completeness, O(log n) cache LRU, warp plan cache, stall
+backoff, elastic visible-scene GPU admission and batched warp draws (3535c56); frames no longer
+fail on small GPU budgets (a6693a2).
