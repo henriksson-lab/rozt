@@ -1341,7 +1341,7 @@ impl LocalSession {
                     spatial_axes_xyz: source.spatial_axes_xyz,
                     displacement: displacement.clone(),
                 });
-                if selected.len() > 4 {
+                if selected.len() > newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS {
                     return None;
                 }
             }
@@ -1506,9 +1506,10 @@ impl LocalSession {
                 "display state does not name every loaded image instance".into(),
             ));
         }
-        if enabled > 4 {
+        if enabled > newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS {
             return Err(SessionError::LayerSource(format!(
-                "display state enables {enabled} image channels; at most four fit the renderer"
+                "display state enables {enabled} image channels; at most {} fit the renderer",
+                newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS
             )));
         }
 

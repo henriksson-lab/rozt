@@ -228,11 +228,14 @@ impl LayerSceneState {
                 !(*id == layer_id && *index == channel) && current.enabled
             })
             .count();
-        if enforce_renderer_limit && state.enabled && enabled_elsewhere >= 4 {
-            return Err(SessionError::LayerSource(
-                "four image channels are already enabled; disable one before enabling another"
-                    .into(),
-            ));
+        if enforce_renderer_limit
+            && state.enabled
+            && enabled_elsewhere >= newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS
+        {
+            return Err(SessionError::LayerSource(format!(
+                "{} image channels are already enabled; disable one before enabling another",
+                newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS
+            )));
         }
         let layer = Self::image_layer_mut(scene, layer_id)?;
         if channel >= layer.channels.len() {

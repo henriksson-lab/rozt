@@ -187,7 +187,7 @@ impl PalaceNativeService {
                                         ),
                                     // Displaced sources (even a single one) use the placed
                                     // multi-source raycaster, which evaluates the B-spline.
-                                    channels @ [_, ..] if channels.len() <= 4 => renderer
+                                    channels @ [_, ..] if channels.len() <= newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS => renderer
                                         .render_local_zarr_multi_scalar_selections_versioned_using(
                                             channels.iter().map(|(source, _)| source.clone()).collect(),
                                             size,
@@ -253,7 +253,7 @@ impl PalaceNativeService {
                                             &source.root, source.selection.clone(), size, controls, *transfer,
                                             frame_duration,
                                         ),
-                                    channels @ [_, ..] if channels.len() <= 4 => renderer
+                                    channels @ [_, ..] if channels.len() <= newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS => renderer
                                         .refine_local_zarr_multi_scalar_selections_versioned(
                                             channels.iter().map(|(source, _)| source.clone()).collect(),
                                             size,

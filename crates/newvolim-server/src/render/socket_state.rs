@@ -19,7 +19,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const MAX_REFINEMENT_PASSES: u16 = 128;
+/// A scene may compose up to `MAX_ENABLED_IMAGE_CHANNELS` sources, each streaming its own
+/// bricks during refinement, so the bound is generous.
+const MAX_REFINEMENT_PASSES: u16 = 512;
 const MAX_RETAINED_VOLUME_SCENES: usize = 8;
 const DEFAULT_SLICE_AXIS: u32 = 2;
 const PALACE_REFINEMENT_IDLE: Duration = Duration::from_millis(120);

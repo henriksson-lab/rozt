@@ -29,7 +29,9 @@ impl RenderBackend {
             },
             Self::PalaceNativeScene => BackendCapabilities {
                 max_image_layers: None,
-                max_enabled_channels: Some(4),
+                // One Palace ray march composes every enabled channel (palace
+                // `MAX_RAYCAST_CHANNELS`).
+                max_enabled_channels: Some(newvolim_protocol::MAX_ENABLED_IMAGE_CHANNELS),
                 preserves_layer_transforms: true,
                 preserves_overlays: true,
                 supports_progressive_quality: true,

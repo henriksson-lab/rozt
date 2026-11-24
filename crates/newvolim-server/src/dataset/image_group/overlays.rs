@@ -10,8 +10,11 @@ pub(crate) fn placed_instance_overlays(
     roots: &HashMap<String, PathBuf>,
     requests: &[newvolim_protocol::ImageInstanceOverlays],
 ) -> Result<MarkerSet, String> {
-    if requests.len() > 4 {
-        return Err("at most four image overlay recipes per frame".into());
+    if requests.len() > newvolim_protocol::MAX_IMAGE_INSTANCES {
+        return Err(format!(
+            "at most {} image overlay recipes per frame",
+            newvolim_protocol::MAX_IMAGE_INSTANCES
+        ));
     }
     if requests.iter().map(|r| r.labels.len()).sum::<usize>() > 4 {
         return Err("at most four categorical label previews per comparison".into());

@@ -329,6 +329,14 @@ fn render_volume_frame_with_prepared_native(
             };
             drop(overlay_allocation_phase);
             let palace_worker_started = Instant::now();
+            // For the decline message: each channel's window, opacity and displacement presence.
+            let native_summary: Vec<([f32; 2], f32, f32, bool)> = native
+                .transfers
+                .iter()
+                .map(|(_, transfer)| {
+                    (transfer.window, transfer.opacity, transfer.opacity_reference_scale, transfer.displacement.is_some())
+                })
+                .collect();
             let native_result = {
                 let _allocation_phase =
                     crate::render::allocation_probe::AllocationPhaseGuard::enter(
@@ -487,7 +495,8 @@ fn render_volume_frame_with_prepared_native(
                     );
                 }
                 Err(error) => eprintln!(
-                    "Palace native route declined {} after capability admission: {error}",
+                    "Palace native route declined {} after capability admission: {error} \
+                     (channels: window, opacity, opacity reference scale, displaced: {native_summary:?})",
                     root.display()
                 ),
             }

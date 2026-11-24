@@ -126,10 +126,15 @@ pub(crate) async fn restore_image_comparison(
     snapshot
         .validate()
         .map_err(|e| CanonicalApiError::new(StatusCode::BAD_REQUEST, e))?;
-    if snapshot.image_instances.is_empty() || snapshot.image_instances.len() > 4 {
+    if snapshot.image_instances.is_empty()
+        || snapshot.image_instances.len() > newvolim_protocol::MAX_IMAGE_INSTANCES
+    {
         return Err(CanonicalApiError::from((
             StatusCode::BAD_REQUEST,
-            "comparison must contain one to four source instances".into(),
+            format!(
+                "comparison must contain one to {} source instances",
+                newvolim_protocol::MAX_IMAGE_INSTANCES
+            ),
         )));
     }
     let primary = snapshot
