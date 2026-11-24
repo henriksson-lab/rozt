@@ -287,7 +287,14 @@ pub(in crate::app) fn raw_plane_display_key(state: &RawPlaneState) -> PlaneDispl
                     deformation_bound: layer.deformation.as_ref().and_then(|deformation| {
                         let margin = crate::plane_warp::planning_margin(&deformation.field)?;
                         let axis = |d: usize| margin.axes[d].map_or(u64::MAX, |axis| axis as u64);
-                        Some([axis(0), axis(1), axis(2), margin.micrometres.to_bits()])
+                        Some([
+                            axis(0),
+                            axis(1),
+                            axis(2),
+                            margin.micrometres[0].to_bits(),
+                            margin.micrometres[1].to_bits(),
+                            margin.micrometres[2].to_bits(),
+                        ])
                     }),
                 }
             })

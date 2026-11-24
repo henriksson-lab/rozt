@@ -161,31 +161,54 @@ impl WarpMapping {
 }
 
 /// A displacement bound used instead of a concrete field when planning: every box is grown by
-/// `micrometres` along every displaced physical axis (two or three). Planning against a quantised bound
-/// keeps the planned resources valid while knots move within that bound, so an edit is only a
-/// control-grid upload.
+/// `micrometres[k]` along displaced physical axis `axes[k]` (two or three components). Planning
+/// against a quantised bound keeps the planned resources valid while knots move within that
+/// bound, so an edit is only a control-grid upload. The planner supports a bound per component;
+/// [`planning_margin`] currently gives every component the same one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WarpMargin {
     pub axes: [Option<usize>; 3],
-    pub micrometres: f64,
+    pub micrometres: [f64; 3],
 }
 
 impl WarpMargin {
-    fn axes(&self) -> impl Iterator<Item = usize> + '_ {
-        self.axes.iter().flatten().copied()
+    /// `(physical axis, bound)` for every displaced component.
+    fn components(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.axes
+            .iter()
+            .zip(self.micrometres)
+            .filter_map(|(axis, bound)| axis.map(|axis| (axis, bound)))
+    }
+
+    /// Growth of a level-voxel box along voxel axis `d`.
+    fn voxel_extra(&self, mapping: &WarpMapping, d: usize) -> f64 {
+        self.components()
+            .map(|(axis, bound)| bound * mapping.vox_linear[d][axis].abs())
+            .sum()
+    }
+
+    /// Euclidean length of the bound vector.
+    fn length(&self) -> f64 {
+        self.components().map(|(_, bound)| bound * bound).sum::<f64>().sqrt()
     }
 }
 
-/// Quantised planning bound for a field: the largest control magnitude rounded up to a whole
-/// quantum plus one spare quantum (the B-spline is a convex combination of controls).
+/// Quantised planning bound for a field: the largest control magnitude (summed over grid levels)
+/// rounded up to a whole quantum plus one spare quantum (the B-spline is a convex combination
+/// of controls).
 pub(crate) fn planning_margin(field: &BSplineDisplacementV1) -> Option<WarpMargin> {
     const QUANTUM_UM: f64 = 64.0;
     let axes = field.field_axes().ok()?;
-    let [a, b, c] = field.max_abs_control3();
-    let bound = (a.max(b).max(c) / QUANTUM_UM).ceil() * QUANTUM_UM + QUANTUM_UM;
+    let maxima = field.max_abs_control3();
     Some(WarpMargin {
         axes: std::array::from_fn(|d| axes.get(d).copied()),
-        micrometres: bound,
+        // One bound for every component for now: per-component bounds (tighter slab reach and
+        // thinner boxes) passed the coverage tests but showed a ~1 % pixel-oracle mismatch in a
+        // side pane after knot edits that is not understood yet.
+        micrometres: {
+            let largest = maxima[0].max(maxima[1]).max(maxima[2]);
+            [(largest / QUANTUM_UM).ceil() * QUANTUM_UM + QUANTUM_UM; 3]
+        },
     })
 }
 
@@ -222,6 +245,9 @@ pub(crate) fn plan_warp_boxes(
         static PLANS: std::cell::RefCell<std::collections::HashMap<String, Vec<WarpBoxPlan>>> =
             Default::default();
     }
+    if plane_misses_layer(mapping, margin, dimensions) {
+        return Ok(Vec::new());
+    }
     if field.is_some() {
         return plan_warp_boxes_uncached(mapping, field, margin, bounds, dimensions, chunk_shape, max_boxes);
     }
@@ -238,6 +264,38 @@ pub(crate) fn plan_warp_boxes(
         plans.insert(key, plan.clone());
     });
     Ok(plan)
+}
+
+/// Whether the pane's (infinite) plane misses the layer's level-voxel extent grown by the
+/// displacement bound, so no pane point can sample this layer and planning can be skipped. The
+/// margin reaches along every displaced axis, which includes the deformation's reach along the
+/// pane normal (a slice just outside the stack can still show displaced tissue).
+pub(crate) fn plane_misses_layer(
+    mapping: &WarpMapping,
+    margin: Option<WarpMargin>,
+    dimensions: [u32; 3],
+) -> bool {
+    let normal = mapping.voxel_plane_normal();
+    let origin = mapping.sample_voxel([0.0, 0.0], None);
+    let extra: [f64; 3] = std::array::from_fn(|d| {
+        2.0 + margin.map_or(0.0, |margin| margin.voxel_extra(mapping, d))
+    });
+    let (mut below, mut above) = (false, false);
+    for corner in 0..8 {
+        let distance = (0..3)
+            .map(|d| {
+                let value = if corner >> d & 1 == 0 {
+                    -extra[d]
+                } else {
+                    f64::from(dimensions[d]) + extra[d]
+                };
+                (value - origin[d]) * normal[d]
+            })
+            .sum::<f64>();
+        below |= distance <= 0.0;
+        above |= distance >= 0.0;
+    }
+    !(below && above)
 }
 
 fn plan_warp_boxes_uncached(
@@ -281,10 +339,7 @@ fn plan_warp_boxes_uncached(
     }
     let normal = mapping.voxel_plane_normal();
     let extra: [f64; 3] = margin.map_or([0.0; 3], |margin| {
-        std::array::from_fn(|d| {
-            margin.micrometres
-                * margin.axes().map(|axis| mapping.vox_linear[d][axis].abs()).sum::<f64>()
-        })
+        std::array::from_fn(|d| margin.voxel_extra(mapping, d))
     });
     let counts: [u32; 3] =
         std::array::from_fn(|d| dimensions[d].div_ceil(chunk_shape[d]));
@@ -293,8 +348,8 @@ fn plan_warp_boxes_uncached(
     let pane_margin: [f64; 2] = margin.map_or([0.0; 2], |margin| {
         let length = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
         [
-            margin.micrometres * (margin.axes().count() as f64).sqrt() / length(mapping.phys_h),
-            margin.micrometres * (margin.axes().count() as f64).sqrt() / length(mapping.phys_v),
+            margin.length() / length(mapping.phys_h),
+            margin.length() / length(mapping.phys_v),
         ]
     });
     let mut boxes = std::collections::BTreeMap::<[u32; 3], ([i64; 6], [f64; 4])>::new();
@@ -852,6 +907,78 @@ mod tests {
             translation,
             placement: RigidPlacement::IDENTITY,
         }
+    }
+
+    #[test]
+    fn per_component_bounds_cover_every_sampled_pixel() {
+        let reference = transform([40.0; 3], [0.0; 3]);
+        let layer = transform([40.0, 40.0, 100.0], [0.0; 3]);
+        let matrix = [[40.0, 0.0, 0.0, 0.0], [0.0, 40.0, 0.0, 0.0], [0.0, 0.0, 100.0, 0.0]];
+        let mut field = BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [4000.0, 4000.0], [1000.0, 1000.0]);
+        field.ctrl_um.set(0, 0, 3, 3, 600.0);
+        field.ctrl_um.set(0, 0, 2, 2, -450.0);
+        field.ctrl_um.set(1, 0, 2, 4, 30.0);
+        let margin = WarpMargin { axes: [Some(0), Some(1), None], micrometres: [704.0, 128.0, 0.0] };
+        for (axes, cut) in [((0, 1, 2), 20.5), ((0, 2, 1), 51.5), ((1, 2, 0), 47.5), ((1, 0, 2), 10.5), ((2, 0, 1), 60.5)] {
+            let mapping = WarpMapping::new(reference, layer, matrix, axes, cut).unwrap();
+            let dims = [100, 110, 26];
+            let chunks = [32, 32, 16];
+            let bounds = [0.0, 0.0, 120.0, 120.0];
+            let bounded = plan_warp_boxes(&mapping, None, Some(margin), bounds, dims, chunks, 4096).unwrap();
+            for row in 0..240 {
+                for column in 0..240 {
+                    let pane = [column as f64 * 0.5 + 0.25, row as f64 * 0.5 + 0.25];
+                    let voxel = mapping.sample_voxel(pane, Some(&field)).map(f64::floor);
+                    if (0..3).any(|d| voxel[d] < 0.0 || voxel[d] >= f64::from(dims[d])) {
+                        continue;
+                    }
+                    let covered = bounded.iter().any(|plan| {
+                        (0..3).all(|d| {
+                            voxel[d] >= f64::from(plan.voxel_box[d])
+                                && voxel[d] < f64::from(plan.voxel_box[d + 3])
+                        }) && pane[0] >= plan.pane_bounds[0]
+                            && pane[0] <= plan.pane_bounds[2]
+                            && pane[1] >= plan.pane_bounds[1]
+                            && pane[1] <= plan.pane_bounds[3]
+                    });
+                    assert!(covered, "{axes:?} pane {pane:?} voxel {voxel:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slices_outside_the_displaced_reach_are_culled() {
+        let reference = transform([40.0; 3], [0.0; 3]);
+        let layer = transform([40.0; 3], [0.0; 3]);
+        let matrix = [[40.0, 0.0, 0.0, 0.0], [0.0, 40.0, 0.0, 0.0], [0.0, 0.0, 40.0, 0.0]];
+        let dims = [100, 110, 64];
+        let in_plane = WarpMargin { axes: [Some(0), Some(1), None], micrometres: [200.0; 3] };
+        let with_z = WarpMargin { axes: [Some(0), Some(1), Some(2)], micrometres: [200.0; 3] };
+        // A large in-plane bound with a small normal bound still culls a slice past that reach.
+        let flat = WarpMargin { axes: [Some(0), Some(1), Some(2)], micrometres: [2000.0, 2000.0, 40.0] };
+        let misses = |cut: f64, margin: Option<WarpMargin>| {
+            let mapping = WarpMapping::new(reference, layer, matrix, (0, 1, 2), cut).unwrap();
+            plane_misses_layer(&mapping, margin, dims)
+        };
+        assert!(!misses(20.5, Some(in_plane)));
+        assert!(!misses(63.5, None));
+        // Three slices past the stack: only a field displacing z (5 voxels here) reaches it.
+        assert!(misses(67.5, Some(in_plane)));
+        assert!(!misses(67.5, Some(with_z)));
+        assert!(misses(80.5, Some(with_z)));
+        assert!(misses(-12.5, Some(with_z)));
+        assert!(!misses(66.5, Some(flat)) && misses(68.5, Some(flat)));
+        // Rotated panes: a YZ slice beyond x is culled, one inside is not.
+        let yz = |cut: f64| {
+            let mapping = WarpMapping::new(reference, layer, matrix, (1, 2, 0), cut).unwrap();
+            plane_misses_layer(&mapping, Some(in_plane), dims)
+        };
+        assert!(!yz(50.5) && !yz(103.5) && yz(120.5));
+        // A culled plane plans no boxes either way.
+        let mapping = WarpMapping::new(reference, layer, matrix, (0, 1, 2), 67.5).unwrap();
+        let exact = plan_warp_boxes_uncached(&mapping, None, Some(in_plane), [0.0, 0.0, 120.0, 120.0], dims, [32, 32, 16], 4096).unwrap();
+        assert!(exact.is_empty());
     }
 
     #[test]

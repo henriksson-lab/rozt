@@ -303,6 +303,10 @@ async fn build_inner(
             MAX_BOXES,
         )?;
         planned_boxes += boxes.len();
+        if boxes.is_empty() {
+            // The slice misses this instance even allowing for its displacement reach.
+            continue;
+        }
         let field = field_resource(display_layer);
         let counts: [u32; 3] = std::array::from_fn(|d| {
             layer.dimensions_xyz[d].div_ceil(layer.chunk_shape_xyz[d])

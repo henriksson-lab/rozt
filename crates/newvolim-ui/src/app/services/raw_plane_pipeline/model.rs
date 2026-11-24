@@ -82,7 +82,7 @@ pub(in crate::app) struct PlaneChannelDisplayKey {
     /// Presentation-only: a knot edit restyles retained warp tiles with the new control grid.
     pub(super) deformation_revision: Option<u64>,
     /// Content: the quantised displacement bound the warp resources were planned against.
-    pub(super) deformation_bound: Option<[u64; 4]>,
+    pub(super) deformation_bound: Option<[u64; 6]>,
 }
 
 impl PlaneChannelDisplayKey {

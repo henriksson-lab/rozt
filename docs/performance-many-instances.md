@@ -223,3 +223,23 @@ are installed right after decoding):
 - Observed while testing: after restarting a server on the Teresa catalog, the view did not
   open for ~13 minutes (it stayed at "Image display state applied") although `/v1/datasets`
   already answered; not investigated further.
+
+### Step 6: skip instances whose displaced extent misses the slice
+
+Before planning a displaced instance's warp boxes for a pane, the pane plane is tested against
+the instance's level-voxel box grown by its displacement bound (including the reach along the
+slice normal); an instance the plane misses is skipped (no planning, no field resource, no
+fetch).
+
+Measured on the 16-instance view (XY pane, one run each): no change. With the current bound
+(the largest control magnitude of any component, about 1.2-1.3 mm for these fields, applied on
+every axis) every piece of this closely stacked disk build still reaches the XY cut, so nothing
+is culled. A per-component bound (z reach from the z controls only) made the culling effective:
+crosshair warp planning 187 -> 53 ms, crosshair script 2059 -> 1745 ms, frame gap p50 98 -> 85
+ms. It passed the planner coverage tests but showed a reproducible ~1 % pixel-oracle mismatch in
+one side pane after knot edits (rigid, regress, grid, levels tests), so it is not enabled; the
+planner keeps per-component support for when that is understood.
+
+Zooming 8 steps into a new region at 16 instances did not finish loading within 90 s in either
+build (380-430 MB of chunks on the wire); that is the next 2D bottleneck for many instances
+(warp boxes keep whole chunks in-plane).
