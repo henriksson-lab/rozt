@@ -3,7 +3,7 @@
 //! Adapters retain their own payload storage, wait primitives and `Rc`/`Arc` synchronization.
 //! This crate is the single authority for weight accounting, LRU order, pins and fetch ownership.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -154,7 +154,13 @@ pub struct PolicyMetrics {
 #[derive(Debug)]
 pub struct BoundedCachePolicy<K> {
     weights: HashMap<K, usize>,
-    order: VecDeque<K>,
+    /// LRU order of the *evictable* (resident, unpinned) keys: use stamp -> key, oldest first.
+    /// O(log n) per touch/eviction; a linear deque scan (and rescanning pinned entries on every
+    /// unpin) made frames with hundreds of keys quadratic. Pinned keys leave the order and
+    /// return as most recently used when their last pin is released.
+    order: BTreeMap<u64, K>,
+    stamps: HashMap<K, u64>,
+    next_stamp: u64,
     pins: HashMap<K, u32>,
     in_flight: HashSet<K>,
     total_weight: usize,
@@ -166,7 +172,9 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
     pub fn new(budget: usize) -> Self {
         Self {
             weights: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            stamps: HashMap::new(),
+            next_stamp: 0,
             pins: HashMap::new(),
             in_flight: HashSet::new(),
             total_weight: 0,
@@ -183,9 +191,28 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
         if !self.contains(key) {
             return false;
         }
-        self.order.retain(|candidate| candidate != key);
-        self.order.push_back(key.clone());
+        self.mark_used(key.clone());
         true
+    }
+
+    /// Move `key` to the most recently used end (pinned keys are not in the order).
+    fn mark_used(&mut self, key: K) {
+        if let Some(stamp) = self.stamps.remove(&key) {
+            self.order.remove(&stamp);
+        }
+        if self.pins.contains_key(&key) {
+            return;
+        }
+        let stamp = self.next_stamp;
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        self.order.insert(stamp, key.clone());
+        self.stamps.insert(key, stamp);
+    }
+
+    fn forget_order(&mut self, key: &K) {
+        if let Some(stamp) = self.stamps.remove(key) {
+            self.order.remove(&stamp);
+        }
     }
 
     /// Claims the one fetch owner for an absent key.
@@ -222,12 +249,12 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
             self.total_weight = self.total_weight.saturating_sub(previous);
         }
         self.total_weight = self.total_weight.saturating_add(weight);
-        self.order.retain(|candidate| candidate != &key);
-        self.order.push_back(key);
+        self.mark_used(key);
         self.evict_to_budget()
     }
 
     pub fn pin(&mut self, key: K) {
+        self.forget_order(&key);
         *self.pins.entry(key).or_default() += 1;
     }
 
@@ -240,6 +267,9 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.pins.remove(key);
+                if self.weights.contains_key(key) {
+                    self.mark_used(key.clone());
+                }
             }
         }
         self.evict_to_budget()
@@ -259,24 +289,17 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
 
     fn evict_to_budget(&mut self) -> Vec<K> {
         let mut evicted = Vec::new();
-        let mut skipped = 0;
         // The budget is a hard admission bound, not a target which may be exceeded by the
         // newest/only entry.  Pins are the sole exception: callers explicitly keep a presented
         // resource alive until its guard is dropped.  In particular, an unpinned value larger
         // than the whole cache evicts itself and never becomes resident in the adapter.
-        while self.total_weight > self.budget && !self.order.is_empty() {
-            let Some(oldest) = self.order.pop_front() else {
+        // Oldest evictable first; pinned entries are not in the order.
+        while self.total_weight > self.budget {
+            let Some((stamp, oldest)) = self.order.iter().next().map(|(stamp, key)| (*stamp, key.clone())) else {
                 break;
             };
-            if self.pins.contains_key(&oldest) {
-                self.order.push_back(oldest);
-                skipped += 1;
-                if skipped >= self.order.len() {
-                    break;
-                }
-                continue;
-            }
-            skipped = 0;
+            self.order.remove(&stamp);
+            self.stamps.remove(&oldest);
             if let Some(weight) = self.weights.remove(&oldest) {
                 self.total_weight = self.total_weight.saturating_sub(weight);
                 self.evictions = self.evictions.saturating_add(1);
@@ -302,7 +325,7 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
             return false;
         };
         self.total_weight = self.total_weight.saturating_sub(weight);
-        self.order.retain(|candidate| candidate != key);
+        self.forget_order(key);
         self.pins.remove(key);
         self.in_flight.remove(key);
         true
@@ -311,6 +334,7 @@ impl<K: Clone + Eq + Hash> BoundedCachePolicy<K> {
     pub fn clear(&mut self) {
         self.weights.clear();
         self.order.clear();
+        self.stamps.clear();
         self.pins.clear();
         self.in_flight.clear();
         self.total_weight = 0;

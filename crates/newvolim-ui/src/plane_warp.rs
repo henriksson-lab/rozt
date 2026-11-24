@@ -205,7 +205,42 @@ const THIN_QUANTUM: u32 = 8;
 /// Sample the visible pane region on a lattice, map each sample through the displacement and
 /// collect every storage chunk that any pane pixel can read. Neighbouring lattice samples bound
 /// the mapped footprint between them, so the result is conservative for any smooth field.
+/// [`plan_warp_boxes_uncached`] with a small cache keyed by the exact inputs. Repeated passes
+/// over the same view (progressive fetching, restyles, knot edits within the planning margin)
+/// replan nothing; with many displaced instances planning dominated each pass.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_warp_boxes(
+    mapping: &WarpMapping,
+    field: Option<&BSplineDisplacementV1>,
+    margin: Option<WarpMargin>,
+    bounds: [f64; 4],
+    dimensions: [u32; 3],
+    chunk_shape: [u32; 3],
+    max_boxes: usize,
+) -> Result<Vec<WarpBoxPlan>, String> {
+    thread_local! {
+        static PLANS: std::cell::RefCell<std::collections::HashMap<String, Vec<WarpBoxPlan>>> =
+            Default::default();
+    }
+    if field.is_some() {
+        return plan_warp_boxes_uncached(mapping, field, margin, bounds, dimensions, chunk_shape, max_boxes);
+    }
+    let key = format!("{mapping:?}|{margin:?}|{bounds:?}|{dimensions:?}|{chunk_shape:?}|{max_boxes}");
+    if let Some(plan) = PLANS.with(|plans| plans.borrow().get(&key).cloned()) {
+        return Ok(plan);
+    }
+    let plan = plan_warp_boxes_uncached(mapping, field, margin, bounds, dimensions, chunk_shape, max_boxes)?;
+    PLANS.with(|plans| {
+        let mut plans = plans.borrow_mut();
+        if plans.len() >= 512 {
+            plans.clear();
+        }
+        plans.insert(key, plan.clone());
+    });
+    Ok(plan)
+}
+
+fn plan_warp_boxes_uncached(
     mapping: &WarpMapping,
     field: Option<&BSplineDisplacementV1>,
     margin: Option<WarpMargin>,

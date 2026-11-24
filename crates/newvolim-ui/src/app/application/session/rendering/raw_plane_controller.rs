@@ -28,6 +28,10 @@ use std::sync::Arc;
 const PLANE_FETCH_SETTLE_MS: u32 = 75;
 const RAW_FIRST_BATCH_CHUNKS: usize = 4;
 const RAW_BULK_BATCH_CHUNKS: usize = 64;
+/// Fetch passes without new tiles after which a pane stops acquiring (see the fetch loop).
+const RAW_MAX_STALLED_PASSES: u32 = 8;
+/// Wait before retrying a stalled pane.
+const RAW_STALL_BACKOFF_MS: u32 = 1500;
 /// A semantic replacement remains off-screen until most requested intensity resources are ready.
 /// This prevents a new cut/level from replacing a useful front scene with a sparse black frame.
 const SEMANTIC_SCENE_SWAP_COVERAGE: f64 = 0.70;
@@ -757,6 +761,12 @@ impl RawPlaneController {
                 return;
             }
             let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
+            // A pane whose working set competes for the decoded cache (e.g. many displaced
+            // instances in several panes) can stall: after passes that add nothing, back off
+            // before retrying instead of re-planning and re-fetching continuously.
+            let mut best_tiles = 0usize;
+            let mut fewest_missing = u64::MAX;
+            let mut stalled_passes = 0u32;
             loop {
                 let result = build_raw_plane_tiles(
                     state.clone(),
@@ -810,8 +820,26 @@ impl RawPlaneController {
                     self.accept_complete(token, identity, tiles, desired, &draw_cache);
                     return;
                 }
+                let missing = crate::app::services::raw_plane_pipeline::last_warp_missing();
+                if tiles.len() > best_tiles || missing < fewest_missing {
+                    best_tiles = best_tiles.max(tiles.len());
+                    fewest_missing = fewest_missing.min(missing);
+                    stalled_passes = 0;
+                } else {
+                    stalled_passes += 1;
+                }
                 self.accept_progress(token, identity.clone(), tiles, &draw_tiles, &draw_cache);
                 progressive_fallback = Some(draw_tiles);
+                if stalled_passes >= RAW_MAX_STALLED_PASSES {
+                    // Back off instead of spinning: another pane may hold the shared cache (many
+                    // displaced instances); retry while this request is still current.
+                    stalled_passes = 0;
+                    fewest_missing = u64::MAX;
+                    gloo_timers::future::TimeoutFuture::new(RAW_STALL_BACKOFF_MS).await;
+                    if !self.pane_session.accepts(token, &identity) {
+                        return;
+                    }
+                }
                 batch_chunks = RAW_BULK_BATCH_CHUNKS;
                 gloo_timers::future::TimeoutFuture::new(0).await;
             }

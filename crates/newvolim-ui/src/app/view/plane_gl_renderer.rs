@@ -2048,10 +2048,18 @@ impl PlaneGlRenderer {
         let protected = self.protected_keys();
         while self.gpu_bytes().saturating_add(bytes) > self.gpu_budget_bytes {
             let Some(key) = self.lru_unprotected(&protected) else {
-                return Err(format!(
-                    "retained plane scene exceeds the {}-byte aggregate GPU budget",
-                    self.gpu_budget_bytes
-                ));
+                // Only resources of the scenes on screen remain. The budget bounds what is
+                // *cached*; refusing the visible scene would blank every pane (e.g. many displaced
+                // instances, each with 3D warp volumes). Allow the visible scene up to a hard
+                // multiple of the budget; real GPU pressure still lowers the budget through
+                // context loss.
+                if self.gpu_bytes().saturating_add(bytes) > self.gpu_budget_bytes.saturating_mul(4) {
+                    return Err(format!(
+                        "retained plane scene exceeds four times the {}-byte GPU budget",
+                        self.gpu_budget_bytes
+                    ));
+                }
+                return Ok(());
             };
             self.evict(&key);
         }
@@ -2564,6 +2572,7 @@ impl PlaneGlRenderer {
             }
             self.gl.bind_vertex_array(None);
             if let Some(camera) = pane.camera {
+                let mut warp_state = warp_gl::WarpDrawState::default();
                 for tile in &pane.scene {
                     let Some(spec) = tile.warp.as_deref() else {
                         continue;
@@ -2575,6 +2584,7 @@ impl PlaneGlRenderer {
                     warp_gl::draw(
                         &self.gl,
                         &self.warp_programs,
+                        &mut warp_state,
                         volume,
                         field,
                         warp_gl::WarpDraw {
@@ -2590,6 +2600,7 @@ impl PlaneGlRenderer {
                     );
                     warp_draws += 1;
                 }
+                warp_gl::finish(&self.gl, &warp_state);
             }
             for overlay in pane.overlays.values() {
                 let Some(camera) = pane.camera else {

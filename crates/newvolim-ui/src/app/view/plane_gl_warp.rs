@@ -332,9 +332,25 @@ pub(super) struct WarpDraw<'a> {
 }
 
 /// Draw one warped box into the currently bound pane viewport.
+/// State shared by consecutive warp draws of one pane: boxes of the same layer share the
+/// program, camera, mapping, display style and field, so only the per-box values are set (each
+/// WebGL call crosses the wasm/JS boundary; with many displaced instances a frame draws hundreds
+/// of boxes). [`finish`] unbinds the textures once after the pane.
+#[derive(Default)]
+pub(super) struct WarpDrawState {
+    program: Option<bool>,
+    camera: Option<([f32; 6], [u32; 2])>,
+    mapping: Option<[f64; 21]>,
+    style: Option<([f32; 2], [f32; 3], f32, bool)>,
+    field: Option<usize>,
+    field_present: Option<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     gl: &Gl,
     programs: &WarpPrograms,
+    state: &mut WarpDrawState,
     volume: &ResidentVolume,
     field: Option<&ResidentField>,
     item: WarpDraw<'_>,
@@ -346,40 +362,56 @@ pub(super) fn draw(
     } else {
         &programs.uint
     };
-    gl.use_program(Some(&program.value));
-    gl.uniform_matrix3x2fv_with_f32_array(program.at("cameraFrame"), false, &camera);
-    gl.uniform2f(program.at("viewport"), extent[0] as f32, extent[1] as f32);
+    if state.program != Some(volume.float) {
+        gl.use_program(Some(&program.value));
+        *state = WarpDrawState { program: Some(volume.float), ..WarpDrawState::default() };
+        gl.uniform1i(program.at("volume"), 0);
+        for l in 0..MAX_FIELD_LEVELS {
+            gl.uniform1i(program.at(["field0", "field1", "field2", "field3"][l]), 1 + l as i32);
+        }
+    }
+    if state.camera != Some((camera, extent)) {
+        gl.uniform_matrix3x2fv_with_f32_array(program.at("cameraFrame"), false, &camera);
+        gl.uniform2f(program.at("viewport"), extent[0] as f32, extent[1] as f32);
+        state.camera = Some((camera, extent));
+    }
     let frame = item.world_frame;
     gl.uniform2f(program.at("quadOrigin"), frame[0] as f32, frame[1] as f32);
     gl.uniform2f(program.at("quadU"), frame[2] as f32, frame[3] as f32);
     gl.uniform2f(program.at("quadV"), frame[4] as f32, frame[5] as f32);
     let spec = item.spec;
-    let v3 = |name: &str, value: [f64; 3]| {
-        gl.uniform3f(
-            program.at(name),
-            value[0] as f32,
-            value[1] as f32,
-            value[2] as f32,
-        );
-    };
-    v3("physOrigin", spec.phys_origin);
-    v3("physH", spec.phys_h);
-    v3("physV", spec.phys_v);
-    v3("voxOffset", spec.vox_offset);
-    // GLSL matrices are column-major.
     let linear = spec.vox_linear;
-    let columns = [
-        linear[0][0] as f32,
-        linear[1][0] as f32,
-        linear[2][0] as f32,
-        linear[0][1] as f32,
-        linear[1][1] as f32,
-        linear[2][1] as f32,
-        linear[0][2] as f32,
-        linear[1][2] as f32,
-        linear[2][2] as f32,
-    ];
-    gl.uniform_matrix3fv_with_f32_array(program.at("voxLinear"), false, &columns);
+    let mut mapping = [0.0_f64; 21];
+    mapping[0..3].copy_from_slice(&spec.phys_origin);
+    mapping[3..6].copy_from_slice(&spec.phys_h);
+    mapping[6..9].copy_from_slice(&spec.phys_v);
+    mapping[9..12].copy_from_slice(&spec.vox_offset);
+    for row in 0..3 {
+        mapping[12 + 3 * row..15 + 3 * row].copy_from_slice(&linear[row]);
+    }
+    if state.mapping != Some(mapping) {
+        let v3 = |name: &str, value: [f64; 3]| {
+            gl.uniform3f(program.at(name), value[0] as f32, value[1] as f32, value[2] as f32);
+        };
+        v3("physOrigin", spec.phys_origin);
+        v3("physH", spec.phys_h);
+        v3("physV", spec.phys_v);
+        v3("voxOffset", spec.vox_offset);
+        // GLSL matrices are column-major.
+        let columns = [
+            linear[0][0] as f32,
+            linear[1][0] as f32,
+            linear[2][0] as f32,
+            linear[0][1] as f32,
+            linear[1][1] as f32,
+            linear[2][1] as f32,
+            linear[0][2] as f32,
+            linear[1][2] as f32,
+            linear[2][2] as f32,
+        ];
+        gl.uniform_matrix3fv_with_f32_array(program.at("voxLinear"), false, &columns);
+        state.mapping = Some(mapping);
+    }
     gl.uniform3i(
         program.at("boxOrigin"),
         spec.box_origin[0] as i32,
@@ -392,59 +424,73 @@ pub(super) fn draw(
         spec.box_size[1] as i32,
         spec.box_size[2] as i32,
     );
-    gl.uniform2f(program.at("windowRange"), item.window[0], item.window[1]);
-    gl.uniform3f(
-        program.at("channelColor"),
-        item.color[0],
-        item.color[1],
-        item.color[2],
-    );
-    gl.uniform1f(program.at("opacity"), item.opacity);
-    gl.uniform1i(program.at("inverted"), i32::from(item.inverted));
+    let style = (item.window, item.color, item.opacity, item.inverted);
+    if state.style != Some(style) {
+        gl.uniform2f(program.at("windowRange"), item.window[0], item.window[1]);
+        gl.uniform3f(program.at("channelColor"), item.color[0], item.color[1], item.color[2]);
+        gl.uniform1f(program.at("opacity"), item.opacity);
+        gl.uniform1i(program.at("inverted"), i32::from(item.inverted));
+        state.style = Some(style);
+    }
     gl.uniform1f(program.at("magnitudeUm"), spec.magnitude_um);
     gl.active_texture(Gl::TEXTURE0);
     gl.bind_texture(Gl::TEXTURE_3D, Some(&volume.value));
-    gl.uniform1i(program.at("volume"), 0);
     // Field levels on units 1..=4. Every sampler gets a 3D float texture bound (the first
     // level's when a level is absent): a sampler left on unit 0 would alias the volume sampler.
-    let bound = match (spec.field.as_deref(), field) {
-        (Some(values), Some(resident)) if !resident.levels.is_empty() => {
-            gl.uniform1i(program.at("hasField"), 1);
-            gl.uniform1i(program.at("fieldDims"), values.axes.len() as i32);
-            gl.uniform1i(program.at("fieldLevels"), resident.levels.len() as i32);
-            let axis = |d: usize| values.axes.get(d).copied().unwrap_or(0) as i32;
-            gl.uniform3i(program.at("fieldAxes"), axis(0), axis(1), axis(2));
-            let eval = |d: usize| values.eval_axes.get(d).copied().unwrap_or(0) as i32;
-            gl.uniform1i(program.at("evalDims"), values.eval_axes.len() as i32);
-            gl.uniform3i(program.at("evalAxes"), eval(0), eval(1), eval(2));
-            let mut origin = [0.0_f32; 3 * MAX_FIELD_LEVELS];
-            let mut inverse = [0.0_f32; 3 * MAX_FIELD_LEVELS];
-            let mut shape = [0_i32; 3 * MAX_FIELD_LEVELS];
-            for (l, level) in values.levels.iter().enumerate().take(MAX_FIELD_LEVELS) {
-                for d in 0..3 {
-                    origin[3 * l + d] = level.origin[d] as f32;
-                    inverse[3 * l + d] = (1.0 / level.spacing[d]) as f32;
-                    shape[3 * l + d] = level.counts[d] as i32;
-                }
-            }
-            gl.uniform3fv_with_f32_array(program.at("fieldOrigin"), &origin);
-            gl.uniform3fv_with_f32_array(program.at("fieldInvSpacing"), &inverse);
-            gl.uniform3iv_with_i32_array(program.at("fieldShape"), &shape);
-            Some(resident)
-        }
-        _ => {
-            gl.uniform1i(program.at("hasField"), 0);
-            None
-        }
+    let resident = match (spec.field.as_deref(), field) {
+        (Some(values), Some(resident)) if !resident.levels.is_empty() => Some((values, resident)),
+        _ => None,
     };
-    for l in 0..MAX_FIELD_LEVELS {
-        gl.active_texture(Gl::TEXTURE1 + l as u32);
-        let texture = bound.and_then(|resident| resident.levels.get(l).or(resident.levels.first()));
-        gl.bind_texture(Gl::TEXTURE_3D, texture);
-        gl.uniform1i(program.at(["field0", "field1", "field2", "field3"][l]), 1 + l as i32);
+    let identity = resident.map(|(values, resident)| {
+        (std::sync::Arc::as_ptr(spec.field.as_ref().expect("field present")) as usize)
+            ^ (resident as *const ResidentField as usize).rotate_left(17)
+            ^ (values.eval_axes.len() << 1)
+    });
+    if state.field_present != Some(resident.is_some()) || state.field != identity {
+        match resident {
+            Some((values, resident)) => {
+                gl.uniform1i(program.at("hasField"), 1);
+                gl.uniform1i(program.at("fieldDims"), values.axes.len() as i32);
+                gl.uniform1i(program.at("fieldLevels"), resident.levels.len() as i32);
+                let axis = |d: usize| values.axes.get(d).copied().unwrap_or(0) as i32;
+                gl.uniform3i(program.at("fieldAxes"), axis(0), axis(1), axis(2));
+                let eval = |d: usize| values.eval_axes.get(d).copied().unwrap_or(0) as i32;
+                gl.uniform1i(program.at("evalDims"), values.eval_axes.len() as i32);
+                gl.uniform3i(program.at("evalAxes"), eval(0), eval(1), eval(2));
+                let mut origin = [0.0_f32; 3 * MAX_FIELD_LEVELS];
+                let mut inverse = [0.0_f32; 3 * MAX_FIELD_LEVELS];
+                let mut shape = [0_i32; 3 * MAX_FIELD_LEVELS];
+                for (l, level) in values.levels.iter().enumerate().take(MAX_FIELD_LEVELS) {
+                    for d in 0..3 {
+                        origin[3 * l + d] = level.origin[d] as f32;
+                        inverse[3 * l + d] = (1.0 / level.spacing[d]) as f32;
+                        shape[3 * l + d] = level.counts[d] as i32;
+                    }
+                }
+                gl.uniform3fv_with_f32_array(program.at("fieldOrigin"), &origin);
+                gl.uniform3fv_with_f32_array(program.at("fieldInvSpacing"), &inverse);
+                gl.uniform3iv_with_i32_array(program.at("fieldShape"), &shape);
+            }
+            None => gl.uniform1i(program.at("hasField"), 0),
+        }
+        for l in 0..MAX_FIELD_LEVELS {
+            gl.active_texture(Gl::TEXTURE1 + l as u32);
+            let texture = resident.and_then(|(_, resident)| resident.levels.get(l).or(resident.levels.first()));
+            gl.bind_texture(Gl::TEXTURE_3D, texture);
+        }
+        gl.active_texture(Gl::TEXTURE0);
+        state.field_present = Some(resident.is_some());
+        state.field = identity;
     }
     gl.bind_vertex_array(None);
     gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
+}
+
+/// Unbind the warp textures after a pane's warp draws.
+pub(super) fn finish(gl: &Gl, state: &WarpDrawState) {
+    if state.program.is_none() {
+        return;
+    }
     for l in 0..MAX_FIELD_LEVELS {
         gl.active_texture(Gl::TEXTURE1 + l as u32);
         gl.bind_texture(Gl::TEXTURE_3D, None);

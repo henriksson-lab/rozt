@@ -11,6 +11,17 @@ use newvolim_residency::{ChunkCache, ChunkRequest};
 use std::collections::HashSet;
 
 const MAX_BOXES: usize = 2048;
+
+type AcquisitionPin = crate::resource_cache::PinGuard<
+    crate::plane_loading::RawChunkKey,
+    std::sync::Arc<newvolim_protocol::SourceChunkValues>,
+>;
+
+thread_local! {
+    /// Per pane: pins on the resident boxes of warped layers that are still incomplete.
+    static ACQUISITION_PINS: std::cell::RefCell<std::collections::HashMap<Plane, Vec<AcquisitionPin>>> =
+        Default::default();
+}
 const FETCH_BATCH: usize = 16;
 
 thread_local! {
@@ -243,6 +254,7 @@ async fn build_inner(
     let bounds = viewport.unclipped_bounds();
     let magnitude_um = magnitude_tint();
     struct Work {
+        layer_id: u64,
         key: PlaneSampleId,
         request: ChunkRequest,
         chunk_origin: [u32; 3],
@@ -359,6 +371,7 @@ async fn build_inner(
                     .copied()
                     .unwrap_or([display.window_start, display.window_end]);
                 works.push(Work {
+                    layer_id: layer.layer_id,
                     key,
                     request,
                     chunk_origin,
@@ -375,11 +388,14 @@ async fn build_inner(
             }
         }
     }
+    let needed_count = needed.len();
+    let mut requested = 0usize;
     if fetch_missing && !needed.is_empty() {
         let count = fetch_limit
             .unwrap_or(FETCH_BATCH)
             .min(FETCH_BATCH)
             .min(needed.len());
+        requested = count;
         crate::app::services::chunk_transport::fetch_cached_chunks(
             &state.origin,
             &state.dataset,
@@ -392,8 +408,11 @@ async fn build_inner(
         )
         .await?;
     }
-    let mut output = Vec::with_capacity(works.len());
+    let mut output: Vec<(u64, RawPlaneTile)> = Vec::with_capacity(works.len());
     let mut complete = true;
+    let mut incomplete_layers = std::collections::HashSet::new();
+    let mut resident: Vec<(u64, PlaneSampleId)> = Vec::new();
+    let (mut from_cache, mut from_blocks, mut missing) = (0u64, 0u64, 0u64);
     for (i, work) in works.into_iter().enumerate() {
         if i % 32 == 31 {
             gloo_timers::future::TimeoutFuture::new(0).await;
@@ -401,12 +420,17 @@ async fn build_inner(
         cancellation.check()?;
         let cached = state.cache.0.borrow_mut().get_cloned(&work.key);
         let values = if let Some(values) = cached {
+            from_cache += 1;
+            resident.push((work.layer_id, work.key.clone()));
             values
         } else {
             let Some(words) = blocks.get(&work.request) else {
                 complete = false;
+                missing += 1;
+                incomplete_layers.insert(work.layer_id);
                 continue;
             };
+            from_blocks += 1;
             let cropped = crop_chunk_words(
                 &words,
                 work.chunk_origin,
@@ -426,10 +450,11 @@ async fn build_inner(
                 .0
                 .borrow_mut()
                 .preload(work.key.clone(), values.clone());
+            resident.push((work.layer_id, work.key.clone()));
             values
         };
         let [bx, by, bz] = work.spec.box_size;
-        output.push(RawPlaneTile {
+        output.push((work.layer_id, RawPlaneTile {
             key: RawTextureKey::Source {
                 chunk: work.key,
                 local_cut: 0,
@@ -447,12 +472,32 @@ async fn build_inner(
             outline: false,
             label_presentation: None,
             warp: Some(work.spec),
-        });
+        }));
     }
     // Never present a partially loaded warped layer: missing boxes would be indistinguishable
-    // from displaced-out tissue. The prior complete front remains until this one is ready.
-    if !complete {
-        output.clear();
-    }
+    // from displaced-out tissue. Completeness is per layer, so each displaced instance appears as
+    // soon as all of its boxes are resident (and its presented tiles are pinned), instead of every
+    // layer waiting for all others: with many displaced instances their combined working set can
+    // approach the cache budget, and all-or-nothing never completed.
+    let output: Vec<RawPlaneTile> = output
+        .into_iter()
+        .filter(|(layer_id, _)| !incomplete_layers.contains(layer_id))
+        .map(|(_, tile)| tile)
+        .collect();
+    // While a layer is incomplete, keep its resident boxes: otherwise fetching its remaining
+    // boxes can evict the ones already loaded (with many displaced instances their combined
+    // working set approaches the cache budget) and the layer never completes. Pins are held per
+    // pane until that pane's next warp pass; presented tiles are pinned by the controller.
+    let pins: Vec<_> = resident
+        .iter()
+        .filter(|(layer_id, _)| incomplete_layers.contains(layer_id))
+        .map(|(_, key)| state.cache.pin_key(key))
+        .collect();
+    ACQUISITION_PINS.with(|all| {
+        all.borrow_mut().insert(plane, pins);
+    });
+    super::TRANSPORT_DIAGNOSTICS.with(|diagnostics| {
+        diagnostics.borrow_mut().warp_pass = [from_cache, from_blocks, missing, needed_count as u64, requested as u64];
+    });
     Ok((output, complete, warped_layers, planned_boxes))
 }

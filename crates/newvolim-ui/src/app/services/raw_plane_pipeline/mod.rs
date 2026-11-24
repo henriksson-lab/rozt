@@ -64,6 +64,9 @@ pub(in crate::app) struct RawPlaneTransportDiagnostics {
     warp_tiles: u64,
     warp_incomplete: u64,
     warp_plan_ms: f64,
+    /// Last warp pass: boxes from the decoded cache, cropped from fetched chunks, missing;
+    /// chunk fetches needed and requested.
+    pub(super) warp_pass: [u64; 5],
     warp_last_error: Option<String>,
     /// `instance:visible:deformed` of the layers the last warp build saw.
     warp_seen_layers: Vec<String>,
@@ -92,6 +95,7 @@ impl Default for RawPlaneTransportDiagnostics {
             warp_tiles: 0,
             warp_incomplete: 0,
             warp_plan_ms: 0.0,
+            warp_pass: [0; 5],
             warp_last_error: None,
             warp_seen_layers: Vec::new(),
         }
@@ -181,6 +185,11 @@ fn next_decode_authority_nonce() -> u64 {
         nonce.set(current.wrapping_add(1).max(1));
         current
     })
+}
+
+/// Warped boxes the latest warp pass could not draw yet (progress signal for fetch loops).
+pub(in crate::app) fn last_warp_missing() -> u64 {
+    TRANSPORT_DIAGNOSTICS.with(|diagnostics| diagnostics.borrow().warp_pass[2])
 }
 
 pub(in crate::app) fn raw_plane_transport_diagnostics() -> RawPlaneTransportDiagnostics {
