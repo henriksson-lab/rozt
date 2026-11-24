@@ -26,6 +26,21 @@ use std::sync::Arc;
 /// period. Pointer motion otherwise replaces three pane epochs at display refresh rate and turns
 /// useful shared-cache work into cancellation churn.
 const PLANE_FETCH_SETTLE_MS: u32 = 75;
+
+/// Resolves on the next `requestAnimationFrame` callback (immediately without a window).
+async fn next_animation_frame() {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        let resolved = web_sys::window().is_some_and(|window| {
+            window
+                .request_animation_frame(&resolve)
+                .is_ok()
+        });
+        if !resolved {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
 const RAW_FIRST_BATCH_CHUNKS: usize = 4;
 const RAW_BULK_BATCH_CHUNKS: usize = 64;
 /// Fetch passes without new tiles after which a pane stops acquiring (see the fetch loop).
@@ -124,7 +139,10 @@ impl Eq for RawPlaneSemantic {}
 #[derive(Clone)]
 struct PresentedRawPlane {
     identity: RawPlaneIdentity,
-    tiles: Vec<RawPlaneTile>,
+    /// Shared so a camera-only change does not deep-copy every retained tile. Tiles retained
+    /// through camera-only (pan) updates keep the screen frames of the camera they were last
+    /// presented with; they are reprojected before any path that presents them as a scene.
+    tiles: Rc<Vec<RawPlaneTile>>,
     /// True only when every intensity and visible-label resource for `identity` was admitted.
     /// Geometric intensity coverage alone must not suppress unfinished label refinement.
     complete: bool,
@@ -521,7 +539,7 @@ impl RawPlaneController {
                 && identity.same_cut(&presented.identity)
         });
         let mut holding_front = self.desire_semantic_scene(semantic.clone());
-        let mut progressive_fallback = None;
+        let mut progressive_shared: Option<Rc<Vec<RawPlaneTile>>> = None;
         if let Some(mut fallback) = previous
             .clone()
             .filter(|presented| identity.accepts_visual_fallback(&presented.identity))
@@ -541,20 +559,37 @@ impl RawPlaneController {
             let labels_remain_valid = identity.accepts_label_fallback(&fallback.identity);
             let retained_camera = identity.same_cut(&fallback.identity)
                 && identity.display_key == fallback.identity.display_key;
-            fallback.tiles.retain(|tile| {
-                matches!(tile.values, RawTextureValues::Source(_)) || labels_remain_valid
-            });
-            crate::app::services::raw_plane_pipeline::restyle_raw_plane_intensity_tiles(
-                &state,
-                &mut fallback.tiles,
-            );
-            restyle_raw_plane_label_tiles(&state, &mut fallback.tiles);
+            // A pure camera move (same cut, same display key) only changes the camera uniform of
+            // the retained GPU scene: the tiles are neither copied, restyled nor reprojected.
+            // Everything else gets its own copy of the tiles.
+            if !labels_remain_valid
+                && fallback
+                    .tiles
+                    .iter()
+                    .any(|tile| !matches!(tile.values, RawTextureValues::Source(_)))
+            {
+                Rc::make_mut(&mut fallback.tiles)
+                    .retain(|tile| matches!(tile.values, RawTextureValues::Source(_)));
+            }
+            if identity.display_key != fallback.identity.display_key {
+                let tiles = Rc::make_mut(&mut fallback.tiles);
+                crate::app::services::raw_plane_pipeline::restyle_raw_plane_intensity_tiles(
+                    &state, tiles,
+                );
+                restyle_raw_plane_label_tiles(&state, tiles);
+            }
             // Camera-only changes keep the same semantic slice, so its world-space tiles can be
             // reprojected exactly. When another linked pane changes this pane's cut, retain the
             // old pixels only as an explicitly stale placeholder until the first exact tile is
             // ready; never manufacture geometry for a slice those pixels did not come from.
-            if identity.same_cut(&fallback.identity) {
-                reproject_raw_plane_tiles(&state, plane, cut, pane_size, &mut fallback.tiles);
+            if identity.same_cut(&fallback.identity) && !retained_camera {
+                reproject_raw_plane_tiles(
+                    &state,
+                    plane,
+                    cut,
+                    pane_size,
+                    Rc::make_mut(&mut fallback.tiles).as_mut_slice(),
+                );
             }
             let presented = if retained_camera {
                 raw_plane_camera_frame(&state, plane, cut, pane_size)
@@ -616,7 +651,7 @@ impl RawPlaneController {
             // the new scene would create a mixed-cut framebuffer and then falsely tag it as the
             // requested cut.
             if !fallback.tiles.is_empty() && same_cut_fallback {
-                progressive_fallback = Some(fallback.tiles.clone());
+                progressive_shared = Some(fallback.tiles.clone());
             }
             if fallback_is_desired_semantic {
                 self.presented_semantic_scene(&semantic);
@@ -642,7 +677,7 @@ impl RawPlaneController {
                 RawPlaneLoadStatus::Loading
             }));
         }
-        let has_fallback = progressive_fallback.is_some();
+        let has_fallback = progressive_shared.is_some();
         let has_visible_front = has_fallback || holding_front;
         if state.interaction_active && has_visible_front {
             // The retained scene accepted the current camera above. Pointer motion is not an
@@ -651,6 +686,13 @@ impl RawPlaneController {
             self.status.set(None);
             return;
         }
+        // Acquisition composes the retained tiles into new scenes: give it its own reprojected
+        // copy (retained pan updates skipped the per-move reprojection).
+        let mut progressive_fallback = progressive_shared.map(|tiles| {
+            let mut tiles = Rc::unwrap_or_clone(tiles);
+            reproject_raw_plane_tiles(&state, plane, cut, pane_size, &mut tiles);
+            tiles
+        });
         let semantic_swap_coverage = if same_cut_fallback {
             SEMANTIC_SCENE_SWAP_COVERAGE
         } else {
@@ -677,6 +719,14 @@ impl RawPlaneController {
                 // even when every needed byte was resident. One quiet-period boundary now owns
                 // all acquisition work.
                 gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
+                if !self.pane_session.accepts(token, &identity) {
+                    return;
+                }
+            } else {
+                // A new cut (e.g. scrubbing a slice slider) plans at most once per animation
+                // frame: input events arriving within one frame supersede this request before
+                // any planning starts.
+                next_animation_frame().await;
                 if !self.pane_session.accepts(token, &identity) {
                     return;
                 }
@@ -856,7 +906,7 @@ impl RawPlaneController {
     ) {
         self.last_exact.set_value(Some(PresentedRawPlane {
             identity: identity.clone(),
-            tiles,
+            tiles: Rc::new(tiles),
             complete: true,
         }));
         let next_pins = self.last_exact.with_value(|scene| {
@@ -896,7 +946,7 @@ impl RawPlaneController {
         if !exact_tiles.is_empty() {
             self.last_exact.set_value(Some(PresentedRawPlane {
                 identity: identity.clone(),
-                tiles: exact_tiles,
+                tiles: Rc::new(exact_tiles),
                 complete: false,
             }));
         }

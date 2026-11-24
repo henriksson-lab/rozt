@@ -272,3 +272,59 @@ the same values are uploaded as R32UI). 9-instance view, after loading to quiesc
 | CPU decoded cache | 631 MB | 374 MB |
 | texture upload bytes | 746 MB | 374 MB |
 | load to quiescence | 18.4 s | 15.2 s |
+
+### Slice sliders and pure pans (user report: XY "stuck" while dragging Y)
+
+Reproduced on the 9-instance view by scrubbing the Y slider of the XZ pane (40 input events, one
+per animation frame, `slider_profile.py` in the work notes). The XY pane did not re-plan or
+re-fetch (one scene for the whole drag, no requests), but by design the crosshair is every
+pane's centre, so XY and YZ re-centre on every Y step: each step was a pan of both panes and a
+re-cut of XZ. Per step the main thread did:
+
+- the panning panes' controller: copy every retained tile (twice), restyle and reproject them
+  all, rebuild coverage sets (~400 ms per drag);
+- XZ: a full 9-layer warp re-plan for every input event (~170-200 ms), including
+  `planning_margin` re-scanning every control of every field (~80-110 ms);
+- per-frame GL work: resolving each warp tile's volume and field by hashing its key, and
+  re-scanning all warp tiles for missing fields.
+
+Changes:
+
+1. Pure pans (same cut and display key): retained tiles are shared (`Rc`), not copied, restyled or
+   reprojected; the renderer only receives the new camera uniform. Tiles are reprojected only
+   when they are presented as a scene again (a zoom or level change, a new cut, or acquisition
+   after the pan settles).
+2. A new cut plans at most once per animation frame: the request waits for the next frame and is
+   dropped if a newer input superseded it.
+3. `planning_margin` and the warp field resource are memoised per (instance, dataset,
+   deformation revision).
+4. The renderer resolves each pane's warp volumes and fields once per scene or resource change
+   (a generation counter), not per frame.
+5. The linked 3D view follows slider moves at most every 120 ms (as for 2D pans).
+6. Fixed while testing: texture-array banks for plain 2D tiles were sized from the cache budget
+   only, so once displaced instances' warp volumes had filled the budget (balanced profile, XZ
+   zoomed to level 0) the undisplaced primary image was not uploaded and vanished from the pane.
+   Banks for the visible scene now use the same visible-scene ceiling as warp volumes. This is
+   what made per-component culling (5bc324b) fail the balanced check: its thinner boxes let XZ
+   reach level 0 within the budget.
+
+Y slider drag, 9-instance view (two runs each, before = c18e43a):
+
+| | before | after |
+|---|---|---|
+| main-thread script | 1040-1150 ms | 630-750 ms |
+| drag wall time (40 inputs) | 1.17-1.29 s | 0.75-0.88 s |
+| XZ plan builds | 53 | 14 |
+| warp planning | 170 ms | 0 ms during the drag |
+| controller dispatch | 390-410 ms | 220-250 ms |
+
+The X slider is the same (1080-1180 -> 610 ms script).
+
+Still open (larger):
+- Each warp box is its own draw with a full B-spline evaluation per covered fragment, and box
+  quads overlap, so a re-centring pane costs ~576 draws and many redundant displacement
+  evaluations per frame. Options: one displacement pre-pass per layer and pane into a
+  float texture that the box draws sample, or packing boxes into a 3D atlas so a layer draws in
+  one call.
+- XZ shows fewer intermediate cuts during a fast scrub (planning is skipped for superseded
+  frames); the final cut is always built.
