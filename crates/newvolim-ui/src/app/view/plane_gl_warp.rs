@@ -58,10 +58,17 @@ vec3 displacement(vec3 p){
   if(fieldLevels>2) d+=evalLevel(field2,fieldOrigin[2],fieldInvSpacing[2],fieldShape[2],p);
   if(fieldLevels>3) d+=evalLevel(field3,fieldOrigin[3],fieldInvSpacing[3],fieldShape[3],p);
   return d; }
+// The displacement of this fragment: evaluated here, or (sampledField) read from the layer's
+// per-pane pre-pass, which ran this same function at the same pixel centre.
+uniform bool sampledField; uniform int prepass; uniform highp sampler2D displacementMap;
+vec3 fragmentDisplacement(vec3 phys){
+  if(sampledField) return texelFetch(displacementMap, ivec2(gl_FragCoord.xy-glViewport.xy), 0).xyz;
+  vec3 q=vec3(phys[evalAxes.x],phys[evalAxes.y],evalDims==3?phys[evalAxes.z]:0.);
+  return displacement(q); }
 bool locate(out ivec3 at, out vec3 d){
   vec2 pw=fragmentPaneWorld(); vec3 phys=physOrigin+physH*pw.x+physV*pw.y; d=vec3(0.);
-  if(hasField){ vec3 q=vec3(phys[evalAxes.x],phys[evalAxes.y],evalDims==3?phys[evalAxes.z]:0.);
-    d=displacement(q); phys[fieldAxes.x]+=d.x; phys[fieldAxes.y]+=d.y;
+  if(hasField){
+    d=fragmentDisplacement(phys); phys[fieldAxes.x]+=d.x; phys[fieldAxes.y]+=d.y;
     if(fieldDims==3) phys[fieldAxes.z]+=d.z; }
   vec3 vox=voxLinear*phys+voxOffset; at=ivec3(floor(vox))-boxOrigin;
   return !(any(lessThan(at,ivec3(0)))||any(greaterThanEqual(at,boxSize))); }
@@ -87,7 +94,8 @@ fn fragment_source(float: bool) -> String {
         )
     };
     format!(
-        "#version 300 es\nprecision highp float; precision highp int; {sampler}\n{WARP_FRAGMENT_COMMON}\nvoid main(){{ ivec3 at; vec3 d; if(!locate(at,d))discard; {fetch} shade(raw,d); }}\n"
+        "#version 300 es\nprecision highp float; precision highp int; {sampler}\n{WARP_FRAGMENT_COMMON}\nvoid main(){{ if(prepass==1){{ vec2 pw=fragmentPaneWorld(); outputColor=vec4(fragmentDisplacement(physOrigin+physH*pw.x+physV*pw.y),1.); return; }}
+  ivec3 at; vec3 d; if(!locate(at,d))discard; {fetch} shade(raw,d); }}\n"
     )
 }
 
@@ -129,6 +137,9 @@ const UNIFORMS: &[&str] = &[
     "opacity",
     "inverted",
     "magnitudeUm",
+    "sampledField",
+    "prepass",
+    "displacementMap",
 ];
 
 impl WarpProgram {
@@ -388,9 +399,24 @@ pub(super) struct WarpDraw<'a> {
 /// program, camera, mapping, display style and field, so only the per-box values are set (each
 /// WebGL call crosses the wasm/JS boundary; with many displaced instances a frame draws hundreds
 /// of boxes). [`finish`] unbinds the textures once after the pane.
+/// How a warp draw obtains its displacement.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum WarpMode {
+    /// Evaluate the B-spline per fragment (no pre-pass available).
+    Direct,
+    /// Write this layer's displacement for every pane pixel into the bound float target.
+    Prepass,
+    /// Read the displacement written by the layer's pre-pass (texture unit 5).
+    Sampled,
+}
+
+/// Texture unit of the per-pane displacement map.
+pub(super) const DISPLACEMENT_UNIT: u32 = 5;
+
 #[derive(Default)]
 pub(super) struct WarpDrawState {
     program: Option<bool>,
+    mode: Option<(bool, i32)>,
     camera: Option<([f32; 6], [u32; 2], [i32; 4])>,
     mapping: Option<[f64; 21]>,
     style: Option<([f32; 2], [f32; 3], f32, bool)>,
@@ -409,6 +435,7 @@ pub(super) fn draw(
     camera: [f32; 6],
     extent: [u32; 2],
     gl_viewport: [i32; 4],
+    mode: WarpMode,
 ) {
     let program = if volume.float {
         &programs.float
@@ -422,6 +449,13 @@ pub(super) fn draw(
         for l in 0..MAX_FIELD_LEVELS {
             gl.uniform1i(program.at(["field0", "field1", "field2", "field3"][l]), 1 + l as i32);
         }
+        gl.uniform1i(program.at("displacementMap"), DISPLACEMENT_UNIT as i32);
+    }
+    let flags = (mode == WarpMode::Sampled, i32::from(mode == WarpMode::Prepass));
+    if state.mode != Some(flags) {
+        gl.uniform1i(program.at("sampledField"), i32::from(flags.0));
+        gl.uniform1i(program.at("prepass"), flags.1);
+        state.mode = Some(flags);
     }
     if state.camera != Some((camera, extent, gl_viewport)) {
         gl.uniform_matrix3x2fv_with_f32_array(program.at("cameraFrame"), false, &camera);
@@ -550,6 +584,8 @@ pub(super) fn finish(gl: &Gl, state: &WarpDrawState) {
         gl.active_texture(Gl::TEXTURE1 + l as u32);
         gl.bind_texture(Gl::TEXTURE_3D, None);
     }
+    gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
+    gl.bind_texture(Gl::TEXTURE_2D, None);
     gl.active_texture(Gl::TEXTURE0);
     gl.bind_texture(Gl::TEXTURE_3D, None);
 }
@@ -585,4 +621,100 @@ fn js_error(error: JsValue) -> String {
     error
         .as_string()
         .unwrap_or_else(|| format!("browser graphics error: {error:?}"))
+}
+
+/// One float render target holding a layer's displacement for every pixel of a pane.
+pub(super) struct DisplacementTarget {
+    framebuffer: web_sys::WebGlFramebuffer,
+    texture: WebGlTexture,
+    size: [i32; 2],
+}
+
+impl DisplacementTarget {
+    /// A target of at least `size` pixels (reallocated when the pane grows or shrinks).
+    pub(super) fn ensure(gl: &Gl, current: Option<Self>, size: [i32; 2]) -> Result<Self, String> {
+        if let Some(target) = current {
+            if target.size == size {
+                return Ok(target);
+            }
+            target.delete(gl);
+        }
+        let texture = gl
+            .create_texture()
+            .ok_or_else(|| "WebGL could not allocate a displacement target".to_owned())?;
+        gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&texture));
+        nearest_parameters(gl, Gl::TEXTURE_2D);
+        gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA32F, size[0].max(1), size[1].max(1));
+        gl.bind_texture(Gl::TEXTURE_2D, None);
+        gl.active_texture(Gl::TEXTURE0);
+        let framebuffer = gl
+            .create_framebuffer()
+            .ok_or_else(|| "WebGL could not allocate a displacement framebuffer".to_owned())?;
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&framebuffer));
+        gl.framebuffer_texture_2d(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Gl::TEXTURE_2D, Some(&texture), 0);
+        let complete = gl.check_framebuffer_status(Gl::FRAMEBUFFER) == Gl::FRAMEBUFFER_COMPLETE;
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        let target = Self { framebuffer, texture, size };
+        if !complete {
+            target.delete(gl);
+            return Err("float displacement target is not renderable".into());
+        }
+        Ok(target)
+    }
+
+    pub(super) fn delete(self, gl: &Gl) {
+        gl.delete_framebuffer(Some(&self.framebuffer));
+        gl.delete_texture(Some(&self.texture));
+    }
+
+    /// Render into this target (viewport covering it, no blending or scissor).
+    pub(super) fn begin(&self, gl: &Gl) {
+        gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
+        gl.bind_texture(Gl::TEXTURE_2D, None);
+        gl.active_texture(Gl::TEXTURE0);
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.framebuffer));
+        gl.viewport(0, 0, self.size[0], self.size[1]);
+        gl.disable(Gl::SCISSOR_TEST);
+        gl.disable(Gl::BLEND);
+    }
+
+    /// Back to the canvas pane (`gl_viewport`), with its scissor and blending, and bind this
+    /// target for sampling.
+    pub(super) fn end(&self, gl: &Gl, gl_viewport: [i32; 4]) {
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        let [x, y, w, h] = gl_viewport;
+        gl.viewport(x, y, w, h);
+        gl.enable(Gl::SCISSOR_TEST);
+        gl.scissor(x, y, w, h);
+        gl.enable(Gl::BLEND);
+        gl.blend_equation(Gl::FUNC_ADD);
+        gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
+        gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&self.texture));
+        gl.active_texture(Gl::TEXTURE0);
+    }
+}
+
+/// World-space quad covering the whole pane (for the pre-pass): the inverse of the pane camera
+/// applied to the pixel rectangle `[0, extent]`, grown slightly so no edge pixel is missed.
+pub(super) fn pane_world_frame(camera: [f32; 6], extent: [u32; 2]) -> Option<[f64; 6]> {
+    let c = camera.map(f64::from);
+    let determinant = c[2] * c[5] - c[4] * c[3];
+    if !determinant.is_finite() || determinant.abs() < 1e-20 {
+        return None;
+    }
+    let inverse = |pixel: [f64; 2]| {
+        let p = [pixel[0] - c[0], pixel[1] - c[1]];
+        [
+            (c[5] * p[0] - c[4] * p[1]) / determinant,
+            (-c[3] * p[0] + c[2] * p[1]) / determinant,
+        ]
+    };
+    let [w, h] = extent.map(f64::from);
+    let (lo, hi) = (-0.02, 1.02);
+    let origin = inverse([lo * w, lo * h]);
+    let u = inverse([hi * w, lo * h]);
+    let v = inverse([lo * w, hi * h]);
+    Some([origin[0], origin[1], u[0] - origin[0], u[1] - origin[1], v[0] - origin[0], v[1] - origin[1]])
 }

@@ -361,6 +361,7 @@ struct RendererTelemetry {
     warp_volume_uploads: u64,
     warp_field_uploads: u64,
     warp_draw_calls: u64,
+    warp_prepass_draws: u64,
     gpu_bytes_high_water: usize,
     gpu_budget_bytes: usize,
     gpu_pressure_events: u64,
@@ -1374,6 +1375,10 @@ struct PlaneGlRenderer {
     max_texture_size: i32,
     max_array_layers: u32,
     gpu_timer_supported: bool,
+    /// Float render targets are available (EXT_color_buffer_float): displaced layers evaluate
+    /// their B-spline once per pane pixel in a pre-pass instead of in every overlapping box.
+    displacement_prepass: bool,
+    displacement_target: Option<warp_gl::DisplacementTarget>,
     gpu_budget_bytes: usize,
     pending_gpu_queries: VecDeque<WebGlQuery>,
     pending_upload_fences: VecDeque<PendingUploadFence>,
@@ -1415,6 +1420,11 @@ impl PlaneGlRenderer {
             .is_some();
         let gpu_timer_supported = gl
             .get_extension("EXT_disjoint_timer_query_webgl2")
+            .ok()
+            .flatten()
+            .is_some();
+        let displacement_prepass = gl
+            .get_extension("EXT_color_buffer_float")
             .ok()
             .flatten()
             .is_some();
@@ -1485,6 +1495,8 @@ impl PlaneGlRenderer {
             max_texture_size,
             max_array_layers,
             gpu_timer_supported,
+            displacement_prepass,
+            displacement_target: None,
             gpu_budget_bytes,
             pending_gpu_queries: VecDeque::new(),
             pending_upload_fences: VecDeque::new(),
@@ -2507,6 +2519,9 @@ impl PlaneGlRenderer {
         }
         self.record_gpu_high_water();
         let generation = self.warp_generation;
+        let mut displacement_target = self.displacement_target.take();
+        let mut prepass_draws = 0_u64;
+        let mut prepass_failed: Option<String> = None;
         for (surface, pane) in self.panes.iter_mut() {
             if !full_redraw && !self.dirty_panes.contains(surface) {
                 continue;
@@ -2651,6 +2666,8 @@ impl PlaneGlRenderer {
             self.gl.bind_vertex_array(None);
             if let Some(camera) = pane.camera {
                 let mut warp_state = warp_gl::WarpDrawState::default();
+                let gl_viewport = [left, gl_top, pane_width, pane_height];
+                let mut prepass_group: Option<(usize, [u64; 9])> = None;
                 for item in pane.warp_plan.as_ref().map_or(&[][..], |(_, items)| items.as_slice()) {
                     let tile = &pane.scene[item.tile];
                     let Some(spec) = tile.warp.as_deref() else {
@@ -2658,6 +2675,60 @@ impl PlaneGlRenderer {
                     };
                     let volume = &item.volume;
                     let field = item.field.as_ref();
+                    // Consecutive boxes of one layer share its field and pane mapping: evaluate
+                    // the displacement once for every pane pixel, then let the boxes sample it.
+                    let mut mode = warp_gl::WarpMode::Direct;
+                    if self.displacement_prepass && field.is_some() {
+                        if let Some(values) = spec.field.as_ref() {
+                            let mut mapping = [0_u64; 9];
+                            for d in 0..3 {
+                                mapping[d] = spec.phys_origin[d].to_bits();
+                                mapping[3 + d] = spec.phys_h[d].to_bits();
+                                mapping[6 + d] = spec.phys_v[d].to_bits();
+                            }
+                            let group = (std::sync::Arc::as_ptr(values) as usize, mapping);
+                            if prepass_group == Some(group) {
+                                mode = warp_gl::WarpMode::Sampled;
+                            } else if let Some(frame) = warp_gl::pane_world_frame(camera, pane.extent) {
+                                match warp_gl::DisplacementTarget::ensure(
+                                    &self.gl,
+                                    displacement_target.take(),
+                                    [pane_width, pane_height],
+                                ) {
+                                    Ok(target) => {
+                                        target.begin(&self.gl);
+                                        warp_gl::draw(
+                                            &self.gl,
+                                            &self.warp_programs,
+                                            &mut warp_state,
+                                            volume,
+                                            field,
+                                            warp_gl::WarpDraw {
+                                                spec,
+                                                world_frame: frame,
+                                                window: tile.window,
+                                                color: tile.color,
+                                                opacity: tile.opacity,
+                                                inverted: tile.inverted,
+                                            },
+                                            camera,
+                                            pane.extent,
+                                            [0, 0, pane_width, pane_height],
+                                            warp_gl::WarpMode::Prepass,
+                                        );
+                                        target.end(&self.gl, gl_viewport);
+                                        displacement_target = Some(target);
+                                        prepass_group = Some(group);
+                                        mode = warp_gl::WarpMode::Sampled;
+                                        prepass_draws += 1;
+                                    }
+                                    Err(message) => {
+                                        prepass_failed = Some(message);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     warp_gl::draw(
                         &self.gl,
                         &self.warp_programs,
@@ -2674,7 +2745,8 @@ impl PlaneGlRenderer {
                         },
                         camera,
                         pane.extent,
-                        [left, gl_top, pane_width, pane_height],
+                        gl_viewport,
+                        mode,
                     );
                     warp_draws += 1;
                 }
@@ -2694,6 +2766,18 @@ impl PlaneGlRenderer {
             }
         }
         self.gl.disable(Gl::SCISSOR_TEST);
+        self.displacement_target = displacement_target;
+        if let Some(message) = prepass_failed {
+            // Fall back to per-fragment evaluation for the rest of this context.
+            web_sys::console::warn_1(&JsValue::from_str(&format!(
+                "displacement pre-pass disabled: {message}"
+            )));
+            self.displacement_prepass = false;
+        }
+        TELEMETRY.with(|value| {
+            let mut value = value.borrow_mut();
+            value.warp_prepass_draws = value.warp_prepass_draws.saturating_add(prepass_draws);
+        });
         self.dirty_panes.clear();
         self.full_redraw = false;
         if gpu_query.is_some() {
