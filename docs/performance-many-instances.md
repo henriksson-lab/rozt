@@ -359,3 +359,45 @@ Still open (larger):
 The renderer's CPU halves. The whole-pan script time did not drop, because the remaining time is
 outside the renderer (controller, overlays, browser work). Input-to-present rose by ~3 ms,
 probably GPU time for the full-pane pre-passes. Full pixel oracle and balanced check: pass.
+
+### Pre-pass on vs off (interleaved), and its default
+
+Same build, `localStorage["rozt.warpPrepass"]` = on/off, runs interleaved on, off, on, off (4 each)
+on the 9-instance view; medians:
+
+| | pre-pass on | pre-pass off |
+|---|---|---|
+| Y-slider frame gap / input-to-present | 44.7 / 31.3 ms | 41.0 / 28.9 ms |
+| Y-slider script | 738 ms | 718 ms |
+| pan frame gap / input-to-present | 34.6 / 10.0 ms | 33.3 / 10.7 ms |
+| zoom frame gap / input-to-present | 65.0 / 10.4 ms | 67.0 / 11.7 ms |
+| crosshair frame gap / input-to-present | 54.0 / 17.9 ms | 51.0 / 17.1 ms |
+
+The pre-pass does not win consistently (slightly better for zoom/pan latency, slightly worse
+for the slider and crosshair), so it is off by default; `rozt.warpPrepass=on` enables it.
+
+### Slow view open after a server restart (5e02316)
+
+Seen on the test port (12:44-13:38) and once on 9876 (11:59-12:19) on 2026-11-24: after a
+restart the page stayed at "Image display state applied" for 13-20 minutes. Not reproducible
+later (10-16 s to mounted panes), but the mechanism was found: `GET /v1/datasets` resolved
+every entry's publication version separately, and each call re-read and re-parsed
+`dataset-versions.json` under the version store's mutex (1,566 parses, ~1.9 s per listing,
+quadratic in catalog size) on an async runtime thread. With several clients listing the
+catalog (tabs reconnecting after a restart, plus test tooling polling it), every request that
+needs a version queued: a shared-view GET took 20.3 s behind 16 concurrent listings. The
+listing now reads the versions once and runs on a blocking thread: listing 0.16 s, the same
+shared-view GET 0.01 s. The per-entry lookup dates from 2026-11-02/03 (6590505, d434c59), not
+from this round.
+
+Server unit tests that fail independently of this work (checked with the change removed):
+- `features::tests::feature_store_keeps_typed_collaborators_and_exact_child_dependencies`
+  ("overlay service rebuilt a parent-module prelude"): introduced by aa15a89 (2026-11-13,
+  "Add retained mesh annotations and surface editing"), found by `git bisect`.
+- `features::segment_map_tests::*` (2) and 8 `annotation_store::tests::*` ("dataset contains no
+  Zarr metadata to identify"): already failing at 1872e5a (2026-11-02); the commits before it in
+  that refactor series do not compile their tests, so the bisect cannot go further back.
+- `features::table_revision::tests::revision_tracks_table_content_not_only_metadata` is flaky
+  (passes 2 of 3 runs): it rewrites a file with content of the same length immediately, and the
+  revision cache is keyed on file length and modification time, which can be unchanged within
+  the filesystem's timestamp granularity.

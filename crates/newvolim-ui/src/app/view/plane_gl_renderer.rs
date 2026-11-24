@@ -73,6 +73,8 @@ const MAX_INSTANCES_PER_DRAW: usize = 128;
 /// `navigator.deviceMemory` (absent in Firefox: 128 MiB); views with many displaced instances need
 /// several hundred MiB of 3D warp textures to draw at all. Real exhaustion still lowers the budget
 /// through context loss; beyond the ceiling, tiles are skipped rather than failing the frame.
+/// Whether displaced layers use the per-pane displacement pre-pass unless overridden.
+const WARP_PREPASS_DEFAULT: bool = false;
 const VISIBLE_SCENE_FLOOR_BYTES: usize = 1536 * 1024 * 1024;
 
 const VERTEX_SHADER: &str = r#"#version 300 es
@@ -1453,11 +1455,21 @@ impl PlaneGlRenderer {
             .ok()
             .flatten()
             .is_some();
-        let displacement_prepass = gl
-            .get_extension("EXT_color_buffer_float")
-            .ok()
-            .flatten()
-            .is_some();
+        // `localStorage["rozt.warpPrepass"]` = "on" / "off" overrides the default.
+        let prepass_setting = web_sys::window()
+            .and_then(|window| window.local_storage().ok().flatten())
+            .and_then(|storage| storage.get_item("rozt.warpPrepass").ok().flatten());
+        let prepass_wanted = match prepass_setting.as_deref() {
+            Some("on") => true,
+            Some("off") => false,
+            _ => WARP_PREPASS_DEFAULT,
+        };
+        let displacement_prepass = prepass_wanted
+            && gl
+                .get_extension("EXT_color_buffer_float")
+                .ok()
+                .flatten()
+                .is_some();
         let max_viewport = gl.get_parameter(Gl::MAX_VIEWPORT_DIMS).map_err(js_error)?;
         let max_viewport = Int32Array::new(&max_viewport);
         let max_viewport_dims = [
