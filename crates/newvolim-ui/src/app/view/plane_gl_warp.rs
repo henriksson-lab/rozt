@@ -216,7 +216,49 @@ pub(super) fn upload_volume(gl: &Gl, tile: &RawPlaneTile, clock: u64) -> Result<
     nearest_parameters(gl, Gl::TEXTURE_3D);
     gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
     let expected = (x as usize) * (y as usize) * (z as usize);
+    let mut texel_bytes = 4;
     let (float, result) = match values.as_ref() {
+        // 16-bit sources keep half the GPU memory (and upload bandwidth). R16UI is a core
+        // WebGL2 3D format; should a context still refuse it, upload the same values as R32UI.
+        SourceChunkValues::U16(words) if words.len() == expected => {
+            let narrow = unsafe {
+                let view = js_sys::Uint16Array::view(words);
+                gl.tex_image_3d_with_opt_array_buffer_view(
+                    Gl::TEXTURE_3D,
+                    0,
+                    Gl::R16UI as i32,
+                    x,
+                    y,
+                    z,
+                    0,
+                    Gl::RED_INTEGER,
+                    Gl::UNSIGNED_SHORT,
+                    Some(view.unchecked_ref::<Object>()),
+                )
+            };
+            let refused = narrow.is_err() || gl.get_error() != Gl::NO_ERROR;
+            if refused {
+                let wide = words.iter().map(|&value| u32::from(value)).collect::<Vec<_>>();
+                (false, unsafe {
+                    let view = Uint32Array::view(&wide);
+                    gl.tex_image_3d_with_opt_array_buffer_view(
+                        Gl::TEXTURE_3D,
+                        0,
+                        Gl::R32UI as i32,
+                        x,
+                        y,
+                        z,
+                        0,
+                        Gl::RED_INTEGER,
+                        Gl::UNSIGNED_INT,
+                        Some(view.unchecked_ref::<Object>()),
+                    )
+                })
+            } else {
+                texel_bytes = 2;
+                (false, narrow)
+            }
+        }
         SourceChunkValues::U32(words) if words.len() == expected => (false, unsafe {
             let view = Uint32Array::view(words);
             gl.tex_image_3d_with_opt_array_buffer_view(
@@ -259,7 +301,7 @@ pub(super) fn upload_volume(gl: &Gl, tile: &RawPlaneTile, clock: u64) -> Result<
     }
     Ok(ResidentVolume {
         value: texture,
-        bytes: expected * 4,
+        bytes: expected * texel_bytes,
         used: clock,
         float,
     })

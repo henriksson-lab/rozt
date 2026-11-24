@@ -446,6 +446,12 @@ async fn build_inner(
                 newvolim_protocol::SourceChunkValues::F32(
                     cropped.into_iter().map(f32::from_bits).collect(),
                 )
+            } else if cropped.iter().all(|&word| word <= u32::from(u16::MAX)) {
+                // 16-bit sources (and any box whose values fit): half the CPU cache and GPU
+                // texture memory of 32-bit words; the renderer uploads them as R16UI.
+                newvolim_protocol::SourceChunkValues::U16(
+                    cropped.into_iter().map(|word| word as u16).collect(),
+                )
             } else {
                 newvolim_protocol::SourceChunkValues::U32(cropped)
             });

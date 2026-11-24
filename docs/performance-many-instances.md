@@ -243,3 +243,26 @@ planner keeps per-component support for when that is understood.
 Zooming 8 steps into a new region at 16 instances did not finish loading within 90 s in either
 build (380-430 MB of chunks on the wire); that is the next 2D bottleneck for many instances
 (warp boxes keep whole chunks in-plane).
+
+### Small per-move leftovers (tried, not kept)
+
+Caching the raw-plane pane size (ResizeObserver instead of `clientWidth` per camera change),
+skipping the tile restyle when the display key is unchanged, and redrawing the slice cube only
+on crosshair/layout changes (not on every presented 3D frame) were measured on the 1-instance
+view: main-thread busy for a pan 418 -> 423 ms, crosshair 381 -> 381 ms. The forced layout moved
+to the next reader (`getBoundingClientRect` 54 -> 69 ms) instead of disappearing, and the restyle
+was already negligible. Not committed; removing the remaining forced layout needs all
+per-move DOM reads to happen before the overlays write (one read phase per frame).
+
+### Step 4: 16-bit warp textures
+
+Warp boxes whose values fit in 16 bits (all of these uint16 sources) are kept as 16-bit words in
+the CPU cache and uploaded as R16UI 3D textures (a core WebGL2 format; if a context refuses it,
+the same values are uploaded as R32UI). 9-instance view, after loading to quiescence:
+
+| | before | after |
+|---|---|---|
+| GPU texture high water | 747 MB | 375 MB |
+| CPU decoded cache | 631 MB | 374 MB |
+| texture upload bytes | 746 MB | 374 MB |
+| load to quiescence | 18.4 s | 15.2 s |
