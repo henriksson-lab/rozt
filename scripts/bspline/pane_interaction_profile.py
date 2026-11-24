@@ -64,6 +64,8 @@ def main() -> int:
     parser.add_argument("--cpu-profile", action="store_true",
                         help="sample the main thread during each interaction (top self/inclusive functions)")
     parser.add_argument("--repeat", type=int, default=1, help="run each interaction this many times")
+    parser.add_argument("--local-storage", action="append", default=[], metavar="KEY=VALUE",
+                        help="set a localStorage entry before the app loads (e.g. rozt.warpPrepass=off)")
     parser.add_argument("--report", required=True)
     arguments = parser.parse_args()
     origin = arguments.origin.rstrip("/")
@@ -87,6 +89,10 @@ def main() -> int:
             const done=()=>{ entry[2]=performance.now(); };
             return fetch0(input,init).then(r=>{ r.clone().arrayBuffer().then(done,done); return r; }, e=>{ done(); throw e; }); };
         })();"""})
+        for entry in arguments.local_storage:
+            key, value = entry.split("=", 1)
+            client.command("Page.addScriptToEvaluateOnNewDocument", {"source":
+                f"try{{localStorage.setItem({json.dumps(key)},{json.dumps(value)})}}catch(e){{}}"})
         client.command("Page.navigate", {"url": f"{origin}/?sharedView={arguments.shared_view}"})
         out["ready"] = acc.wait_until_ready(client, arguments.timeout)
         acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)

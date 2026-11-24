@@ -25,12 +25,11 @@ impl Session {
     }
     pub(in crate::app) fn annotation_image(self) -> Option<LayerChannelSummary> {
         let instance = self.resources.annotations().instance.get_untracked();
+        // Clone only the matching layer (layers carry whole displacement fields).
         self.resources
             .workspace()
             .layers
-            .get_untracked()
-            .into_iter()
-            .find(|l| l.instance_id == instance)
+            .with_untracked(|layers| layers.iter().find(|l| l.instance_id == instance).cloned())
     }
     pub(in crate::app) fn annotation_dataset_id(self) -> Option<String> {
         self.annotation_image()

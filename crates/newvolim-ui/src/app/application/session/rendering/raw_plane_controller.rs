@@ -146,6 +146,9 @@ struct PresentedRawPlane {
     /// True only when every intensity and visible-label resource for `identity` was admitted.
     /// Geometric intensity coverage alone must not suppress unfinished label refinement.
     complete: bool,
+    /// Coverage index of `tiles`, built on first use and shared with clones of this scene
+    /// (replaced whenever the tiles change).
+    coverage: Rc<std::cell::OnceCell<CoverageIndex>>,
 }
 
 fn raw_plane_coverage(
@@ -208,52 +211,57 @@ fn frame_contains_screen_point(frame: [f32; 6], point: [f32; 2]) -> bool {
 /// Pane corners are deliberately not the authority: a fitted image is commonly letterboxed, and
 /// requiring tiles in that empty area made every tiny camera gesture rebuild a tile plan.
 fn retained_tiles_cover_viewport(tiles: &[RawPlaneTile], viewport: PlaneViewport) -> bool {
-    let passes = tiles
-        .iter()
-        .filter_map(|tile| match &tile.key {
-            RawTextureKey::Source { chunk, .. } => {
-                Some((chunk.source_identity().clone(), chunk.source_index()))
-            }
-            RawTextureKey::Label { .. } => None,
-        })
-        .collect::<HashSet<_>>();
-    if passes.is_empty() {
-        return false;
+    CoverageIndex::new(tiles).covers(viewport)
+}
+
+/// Per-source-pass tile rectangles of one retained scene, built once per tile set: a camera move
+/// only re-tests the new viewport instead of re-collecting (and cloning) every tile's source
+/// identity on each pointer move.
+#[derive(Debug)]
+struct CoverageIndex {
+    derived_or_comparison: bool,
+    passes: Vec<Vec<[f64; 4]>>,
+}
+
+impl CoverageIndex {
+    fn new(tiles: &[RawPlaneTile]) -> Self {
+        let mut pass_index = std::collections::HashMap::new();
+        let mut passes: Vec<Vec<[f64; 4]>> = Vec::new();
+        let mut derived = false;
+        for tile in tiles {
+            let RawTextureKey::Source { chunk, .. } = &tile.key else {
+                continue;
+            };
+            derived |= matches!(
+                chunk,
+                crate::plane_loading::PlaneSampleId::Reslice(_)
+                    | crate::plane_loading::PlaneSampleId::Warp(_)
+            );
+            let index = *pass_index
+                .entry((chunk.source_identity().clone(), chunk.source_index()))
+                .or_insert_with(|| {
+                    passes.push(Vec::new());
+                    passes.len() - 1
+                });
+            passes[index].push(world_frame_bounds(tile.world_frame));
+        }
+        Self { derived_or_comparison: passes.len() > 1 || derived, passes }
     }
-    let derived_or_comparison = passes.len() > 1
-        || tiles.iter().any(|tile| {
-            matches!(
-                &tile.key,
-                RawTextureKey::Source {
-                    chunk: crate::plane_loading::PlaneSampleId::Reslice(_)
-                        | crate::plane_loading::PlaneSampleId::Warp(_),
-                    ..
-                }
-            )
-        });
-    let visible = if derived_or_comparison {
-        viewport.unclipped_bounds()
-    } else {
-        viewport.visible_bounds()
-    };
-    if visible[2] <= visible[0] || visible[3] <= visible[1] {
-        return true;
+
+    fn covers(&self, viewport: PlaneViewport) -> bool {
+        if self.passes.is_empty() {
+            return false;
+        }
+        let visible = if self.derived_or_comparison {
+            viewport.unclipped_bounds()
+        } else {
+            viewport.visible_bounds()
+        };
+        if visible[2] <= visible[0] || visible[3] <= visible[1] {
+            return true;
+        }
+        self.passes.iter().all(|rectangles| rectangles_cover(rectangles, visible))
     }
-    passes.into_iter().all(|pass| {
-        let rectangles = tiles
-            .iter()
-            .filter_map(|tile| {
-                let same_pass = match &tile.key {
-                    RawTextureKey::Source { chunk, .. } => {
-                        (chunk.source_identity().clone(), chunk.source_index()) == pass
-                    }
-                    RawTextureKey::Label { .. } => false,
-                };
-                same_pass.then(|| world_frame_bounds(tile.world_frame))
-            })
-            .collect::<Vec<_>>();
-        rectangles_cover(rectangles.as_slice(), visible)
-    })
 }
 
 fn world_frame_bounds(frame: [f64; 6]) -> [f64; 4] {
@@ -634,7 +642,9 @@ impl RawPlaneController {
                 && fallback.complete
                 && !fallback.tiles.is_empty()
                 && (fallback_is_exact_viewport
-                    || PlaneViewport::new(
+                    // During a pointer gesture no acquisition starts anyway (see below); test
+                    // coverage once the gesture settles instead of on every move.
+                    || !state.interaction_active && PlaneViewport::new(
                         plane,
                         cut,
                         pane_size.map(f64::from),
@@ -644,7 +654,10 @@ impl RawPlaneController {
                         state.zoom,
                     )
                     .is_some_and(|viewport| {
-                        retained_tiles_cover_viewport(&fallback.tiles, viewport)
+                        fallback
+                            .coverage
+                            .get_or_init(|| CoverageIndex::new(&fallback.tiles))
+                            .covers(viewport)
                     }));
             // Coarse/fine resources from the same slice are compatible progressive coverage.
             // Pixels from a different cut are only a stale admitted front; putting them inside
@@ -662,6 +675,7 @@ impl RawPlaneController {
                     identity,
                     tiles: fallback.tiles,
                     complete: true,
+                    coverage: fallback.coverage,
                 }));
                 self.status.set(None);
                 return;
@@ -908,6 +922,7 @@ impl RawPlaneController {
             identity: identity.clone(),
             tiles: Rc::new(tiles),
             complete: true,
+            coverage: Default::default(),
         }));
         let next_pins = self.last_exact.with_value(|scene| {
             scene
@@ -948,6 +963,7 @@ impl RawPlaneController {
                 identity: identity.clone(),
                 tiles: Rc::new(exact_tiles),
                 complete: false,
+                coverage: Default::default(),
             }));
         }
         let next_pins = presented_tiles
