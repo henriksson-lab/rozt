@@ -16,10 +16,14 @@ use web_sys::{WebGl2RenderingContext as Gl, WebGlProgram, WebGlTexture, WebGlUni
 
 const WARP_VERTEX: &str = r#"#version 300 es
 precision highp float;
-uniform mat3x2 cameraFrame; uniform vec2 viewport; uniform vec2 quadOrigin; uniform vec2 quadU; uniform vec2 quadV;
+precision highp int;
+uniform mat3x2 cameraFrame; uniform vec2 viewport;
+// Per box instance: its conservative pane quad, its first level voxel and its slot in the bank.
+layout(location=0) in vec2 quadOrigin; layout(location=1) in vec2 quadU; layout(location=2) in vec2 quadV;
+layout(location=3) in ivec4 boxSlot;
 const vec2 points[4] = vec2[4](vec2(0.,0.),vec2(1.,0.),vec2(0.,1.),vec2(1.,1.));
-out vec2 paneWorld;
-void main(){ vec2 p=points[gl_VertexID]; vec2 w=quadOrigin+quadU*p.x+quadV*p.y; paneWorld=w;
+out vec2 paneWorld; flat out ivec4 box;
+void main(){ vec2 p=points[gl_VertexID]; vec2 w=quadOrigin+quadU*p.x+quadV*p.y; paneWorld=w; box=boxSlot;
   vec2 pixel=cameraFrame[0]+cameraFrame[1]*w.x+cameraFrame[2]*w.y;
   gl_Position=vec4(pixel.x/viewport.x*2.-1.,1.-pixel.y/viewport.y*2.,0.,1.); }
 "#;
@@ -27,7 +31,7 @@ void main(){ vec2 p=points[gl_VertexID]; vec2 w=quadOrigin+quadU*p.x+quadV*p.y; 
 const WARP_FRAGMENT_COMMON: &str = r#"
 uniform highp sampler3D field0; uniform highp sampler3D field1; uniform highp sampler3D field2; uniform highp sampler3D field3;
 uniform vec3 physOrigin; uniform vec3 physH; uniform vec3 physV;
-uniform mat3 voxLinear; uniform vec3 voxOffset; uniform ivec3 boxOrigin; uniform ivec3 boxSize;
+uniform mat3 voxLinear; uniform vec3 voxOffset; uniform ivec3 boxSize; flat in ivec4 box;
 uniform bool hasField; uniform int fieldDims; uniform int fieldLevels; uniform ivec3 fieldAxes;
 uniform int evalDims; uniform ivec3 evalAxes;
 uniform vec3 fieldOrigin[4]; uniform vec3 fieldInvSpacing[4]; uniform ivec3 fieldShape[4];
@@ -60,9 +64,9 @@ vec3 displacement(vec3 p){
   return d; }
 // The displacement of this fragment: evaluated here, or (sampledField) read from the layer's
 // per-pane pre-pass, which ran this same function at the same pixel centre.
-uniform bool sampledField; uniform int prepass; uniform highp sampler2D displacementMap;
+uniform bool sampledField; uniform int prepass; uniform highp sampler2DArray displacementMap; uniform int displacementLayer;
 vec3 fragmentDisplacement(vec3 phys){
-  if(sampledField) return texelFetch(displacementMap, ivec2(gl_FragCoord.xy-glViewport.xy), 0).xyz;
+  if(sampledField) return texelFetch(displacementMap, ivec3(ivec2(gl_FragCoord.xy-glViewport.xy), displacementLayer), 0).xyz;
   vec3 q=vec3(phys[evalAxes.x],phys[evalAxes.y],evalDims==3?phys[evalAxes.z]:0.);
   return displacement(q); }
 bool locate(out ivec3 at, out vec3 d){
@@ -70,8 +74,10 @@ bool locate(out ivec3 at, out vec3 d){
   if(hasField){
     d=fragmentDisplacement(phys); phys[fieldAxes.x]+=d.x; phys[fieldAxes.y]+=d.y;
     if(fieldDims==3) phys[fieldAxes.z]+=d.z; }
-  vec3 vox=voxLinear*phys+voxOffset; at=ivec3(floor(vox))-boxOrigin;
-  return !(any(lessThan(at,ivec3(0)))||any(greaterThanEqual(at,boxSize))); }
+  vec3 vox=voxLinear*phys+voxOffset; at=ivec3(floor(vox))-box.xyz;
+  bool inside=!(any(lessThan(at,ivec3(0)))||any(greaterThanEqual(at,boxSize)));
+  // Boxes of one class are stacked along z in their bank, one slot of boxSize.z each.
+  at.z+=box.w*boxSize.z; return inside; }
 void shade(float raw, vec3 d){ float span=max(abs(windowRange.y-windowRange.x),1e-20);
   float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
   float alpha=value*opacity; vec3 color=channelColor*alpha;
@@ -108,9 +114,6 @@ const UNIFORMS: &[&str] = &[
     "cameraFrame",
     "viewport",
     "glViewport",
-    "quadOrigin",
-    "quadU",
-    "quadV",
     "volume",
     "field0",
     "field1",
@@ -121,7 +124,6 @@ const UNIFORMS: &[&str] = &[
     "physV",
     "voxLinear",
     "voxOffset",
-    "boxOrigin",
     "boxSize",
     "hasField",
     "fieldDims",
@@ -140,6 +142,7 @@ const UNIFORMS: &[&str] = &[
     "sampledField",
     "prepass",
     "displacementMap",
+    "displacementLayer",
 ];
 
 impl WarpProgram {
@@ -190,12 +193,164 @@ impl WarpPrograms {
     }
 }
 
+/// A resident warp box: one slot of a bank of same-shaped boxes.
 #[derive(Clone)]
 pub(super) struct ResidentVolume {
-    pub(super) value: WebGlTexture,
-    pub(super) bytes: usize,
+    pub(super) bank: u64,
+    pub(super) slot: u32,
     pub(super) used: u64,
-    pub(super) float: bool,
+}
+
+/// Texel format of a warp bank.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum WarpFormat {
+    U16,
+    U32,
+    F32,
+}
+
+impl WarpFormat {
+    fn texel_bytes(self) -> usize {
+        match self {
+            Self::U16 => 2,
+            Self::U32 | Self::F32 => 4,
+        }
+    }
+
+    fn gl(self) -> (u32, u32, u32) {
+        match self {
+            Self::U16 => (Gl::R16UI, Gl::RED_INTEGER, Gl::UNSIGNED_SHORT),
+            Self::U32 => (Gl::R32UI, Gl::RED_INTEGER, Gl::UNSIGNED_INT),
+            Self::F32 => (Gl::R32F, Gl::RED, Gl::FLOAT),
+        }
+    }
+
+    pub(super) fn float(self) -> bool {
+        self == Self::F32
+    }
+}
+
+/// Boxes of one exact shape and format share banks: one 3D texture stacking `capacity` boxes
+/// along z, so all of a layer's boxes in a bank draw as one instanced call.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct WarpClass {
+    pub(super) size: [u32; 3],
+    pub(super) format: WarpFormat,
+}
+
+impl WarpClass {
+    pub(super) fn of(tile: &RawPlaneTile) -> Result<Self, String> {
+        let spec = tile.warp.as_ref().ok_or("tile is not warped")?;
+        let crate::app::services::raw_plane_pipeline::RawTextureValues::Source(values) = &tile.values
+        else {
+            return Err("warped tile has no scalar values".into());
+        };
+        let format = match values.as_ref() {
+            SourceChunkValues::U16(_) => WarpFormat::U16,
+            SourceChunkValues::U32(_) => WarpFormat::U32,
+            SourceChunkValues::F32(_) => WarpFormat::F32,
+            SourceChunkValues::U8(_) => return Err("8-bit warp boxes are not supported".into()),
+        };
+        Ok(Self { size: spec.box_size, format })
+    }
+
+    pub(super) fn slot_bytes(&self) -> usize {
+        self.size.iter().map(|value| *value as usize).product::<usize>() * self.format.texel_bytes()
+    }
+}
+
+pub(super) struct WarpBank {
+    pub(super) texture: WebGlTexture,
+    pub(super) class: WarpClass,
+    pub(super) free: Vec<u32>,
+    pub(super) live: u32,
+    pub(super) bytes: usize,
+}
+
+impl WarpBank {
+    pub(super) fn new(gl: &Gl, class: WarpClass, capacity: u32) -> Result<Self, String> {
+        let [x, y, z] = class.size.map(|value| value as i32);
+        let texture = gl
+            .create_texture()
+            .ok_or_else(|| "WebGL could not allocate a warp bank".to_owned())?;
+        gl.active_texture(Gl::TEXTURE0);
+        gl.bind_texture(Gl::TEXTURE_3D, Some(&texture));
+        nearest_parameters(gl, Gl::TEXTURE_3D);
+        let (internal, _, _) = class.format.gl();
+        while gl.get_error() != Gl::NO_ERROR {}
+        gl.tex_storage_3d(Gl::TEXTURE_3D, 1, internal, x, y, z * capacity as i32);
+        let failed = gl.get_error() != Gl::NO_ERROR;
+        gl.bind_texture(Gl::TEXTURE_3D, None);
+        if failed {
+            gl.delete_texture(Some(&texture));
+            return Err(format!("WebGL refused a {:?} warp bank", class.format));
+        }
+        Ok(Self {
+            texture,
+            class,
+            free: (0..capacity).rev().collect(),
+            live: 0,
+            bytes: class.slot_bytes() * capacity as usize,
+        })
+    }
+
+    /// Upload one box into `slot` (values converted to the bank's format when they differ, e.g.
+    /// 16-bit values in a 32-bit fallback bank).
+    pub(super) fn upload(&self, gl: &Gl, slot: u32, tile: &RawPlaneTile) -> Result<(), String> {
+        let crate::app::services::raw_plane_pipeline::RawTextureValues::Source(values) = &tile.values
+        else {
+            return Err("warped tile has no scalar values".into());
+        };
+        let [x, y, z] = self.class.size.map(|value| value as i32);
+        let expected = (x * y * z) as usize;
+        if values.len() != expected {
+            return Err("warped tile values do not match their box".into());
+        }
+        let (_, format, kind) = self.class.format.gl();
+        gl.active_texture(Gl::TEXTURE0);
+        gl.bind_texture(Gl::TEXTURE_3D, Some(&self.texture));
+        gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
+        let upload = |view: &Object| {
+            gl.tex_sub_image_3d_with_opt_array_buffer_view(
+                Gl::TEXTURE_3D,
+                0,
+                0,
+                0,
+                z * slot as i32,
+                x,
+                y,
+                z,
+                format,
+                kind,
+                Some(view),
+            )
+        };
+        let result = match (values.as_ref(), self.class.format) {
+            (SourceChunkValues::U16(words), WarpFormat::U16) => unsafe {
+                upload(js_sys::Uint16Array::view(words).unchecked_ref())
+            },
+            (SourceChunkValues::U16(words), WarpFormat::U32) => {
+                let wide = words.iter().map(|&value| u32::from(value)).collect::<Vec<_>>();
+                unsafe { upload(Uint32Array::view(&wide).unchecked_ref()) }
+            }
+            (SourceChunkValues::U32(words), WarpFormat::U32) => unsafe {
+                upload(Uint32Array::view(words).unchecked_ref())
+            },
+            (SourceChunkValues::F32(words), WarpFormat::F32) => unsafe {
+                upload(Float32Array::view(words).unchecked_ref())
+            },
+            _ => {
+                gl.bind_texture(Gl::TEXTURE_3D, None);
+                return Err("warped tile values do not match their bank format".into());
+            }
+        };
+        gl.bind_texture(Gl::TEXTURE_3D, None);
+        result.map_err(js_error)
+    }
+
+    pub(super) fn delete(self, gl: &Gl) {
+        gl.delete_texture(Some(&self.texture));
+    }
 }
 
 /// Largest number of summed control grids the warp shader evaluates.
@@ -219,113 +374,6 @@ fn nearest_parameters(gl: &Gl, target: u32) {
     }
     gl.tex_parameteri(target, Gl::TEXTURE_BASE_LEVEL, 0);
     gl.tex_parameteri(target, Gl::TEXTURE_MAX_LEVEL, 0);
-}
-
-/// Upload one warped tile's 3D sub-box.
-pub(super) fn upload_volume(gl: &Gl, tile: &RawPlaneTile, clock: u64) -> Result<ResidentVolume, String> {
-    let spec = tile.warp.as_ref().ok_or("tile is not warped")?;
-    let [x, y, z] = spec.box_size.map(|value| value as i32);
-    let crate::app::services::raw_plane_pipeline::RawTextureValues::Source(values) = &tile.values
-    else {
-        return Err("warped tile has no scalar values".into());
-    };
-    let texture = gl
-        .create_texture()
-        .ok_or_else(|| "WebGL could not allocate a warp volume texture".to_owned())?;
-    gl.active_texture(Gl::TEXTURE0);
-    gl.bind_texture(Gl::TEXTURE_3D, Some(&texture));
-    nearest_parameters(gl, Gl::TEXTURE_3D);
-    gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
-    let expected = (x as usize) * (y as usize) * (z as usize);
-    let mut texel_bytes = 4;
-    let (float, result) = match values.as_ref() {
-        // 16-bit sources keep half the GPU memory (and upload bandwidth). R16UI is a core
-        // WebGL2 3D format; should a context still refuse it, upload the same values as R32UI.
-        SourceChunkValues::U16(words) if words.len() == expected => {
-            let narrow = unsafe {
-                let view = js_sys::Uint16Array::view(words);
-                gl.tex_image_3d_with_opt_array_buffer_view(
-                    Gl::TEXTURE_3D,
-                    0,
-                    Gl::R16UI as i32,
-                    x,
-                    y,
-                    z,
-                    0,
-                    Gl::RED_INTEGER,
-                    Gl::UNSIGNED_SHORT,
-                    Some(view.unchecked_ref::<Object>()),
-                )
-            };
-            let refused = narrow.is_err() || gl.get_error() != Gl::NO_ERROR;
-            if refused {
-                let wide = words.iter().map(|&value| u32::from(value)).collect::<Vec<_>>();
-                (false, unsafe {
-                    let view = Uint32Array::view(&wide);
-                    gl.tex_image_3d_with_opt_array_buffer_view(
-                        Gl::TEXTURE_3D,
-                        0,
-                        Gl::R32UI as i32,
-                        x,
-                        y,
-                        z,
-                        0,
-                        Gl::RED_INTEGER,
-                        Gl::UNSIGNED_INT,
-                        Some(view.unchecked_ref::<Object>()),
-                    )
-                })
-            } else {
-                texel_bytes = 2;
-                (false, narrow)
-            }
-        }
-        SourceChunkValues::U32(words) if words.len() == expected => (false, unsafe {
-            let view = Uint32Array::view(words);
-            gl.tex_image_3d_with_opt_array_buffer_view(
-                Gl::TEXTURE_3D,
-                0,
-                Gl::R32UI as i32,
-                x,
-                y,
-                z,
-                0,
-                Gl::RED_INTEGER,
-                Gl::UNSIGNED_INT,
-                Some(view.unchecked_ref::<Object>()),
-            )
-        }),
-        SourceChunkValues::F32(words) if words.len() == expected => (true, unsafe {
-            let view = Float32Array::view(words);
-            gl.tex_image_3d_with_opt_array_buffer_view(
-                Gl::TEXTURE_3D,
-                0,
-                Gl::R32F as i32,
-                x,
-                y,
-                z,
-                0,
-                Gl::RED,
-                Gl::FLOAT,
-                Some(view.unchecked_ref::<Object>()),
-            )
-        }),
-        _ => {
-            gl.delete_texture(Some(&texture));
-            return Err("warped tile values do not match their box".into());
-        }
-    };
-    gl.bind_texture(Gl::TEXTURE_3D, None);
-    if let Err(error) = result {
-        gl.delete_texture(Some(&texture));
-        return Err(js_error(error));
-    }
-    Ok(ResidentVolume {
-        value: texture,
-        bytes: expected * texel_bytes,
-        used: clock,
-        float,
-    })
 }
 
 pub(super) fn upload_field(gl: &Gl, field: &RawWarpField) -> Result<ResidentField, String> {
@@ -374,10 +422,6 @@ pub(super) fn upload_field(gl: &Gl, field: &RawWarpField) -> Result<ResidentFiel
     Ok(ResidentField { levels, bytes })
 }
 
-pub(super) fn delete_volume(gl: &Gl, volume: ResidentVolume) {
-    gl.delete_texture(Some(&volume.value));
-}
-
 pub(super) fn delete_field(gl: &Gl, field: ResidentField) {
     for texture in &field.levels {
         gl.delete_texture(Some(texture));
@@ -387,7 +431,6 @@ pub(super) fn delete_field(gl: &Gl, field: ResidentField) {
 /// Per-draw inputs of one warped tile.
 pub(super) struct WarpDraw<'a> {
     pub(super) spec: &'a RawWarpSpec,
-    pub(super) world_frame: [f64; 6],
     pub(super) window: [f32; 2],
     pub(super) color: [f32; 3],
     pub(super) opacity: f32,
@@ -406,8 +449,8 @@ pub(super) enum WarpMode {
     Direct,
     /// Write this layer's displacement for every pane pixel into the bound float target.
     Prepass,
-    /// Read the displacement written by the layer's pre-pass (texture unit 5).
-    Sampled,
+    /// Read the displacement written by the layer's pre-pass (layer of the array on unit 5).
+    Sampled(i32),
 }
 
 /// Texture unit of the per-pane displacement map.
@@ -416,7 +459,7 @@ pub(super) const DISPLACEMENT_UNIT: u32 = 5;
 #[derive(Default)]
 pub(super) struct WarpDrawState {
     program: Option<bool>,
-    mode: Option<(bool, i32)>,
+    mode: Option<(bool, i32, i32)>,
     camera: Option<([f32; 6], [u32; 2], [i32; 4])>,
     mapping: Option<[f64; 21]>,
     style: Option<([f32; 2], [f32; 3], f32, bool)>,
@@ -429,32 +472,36 @@ pub(super) fn draw(
     gl: &Gl,
     programs: &WarpPrograms,
     state: &mut WarpDrawState,
-    volume: &ResidentVolume,
+    bank: &WebGlTexture,
+    float: bool,
+    box_size: [u32; 3],
     field: Option<&ResidentField>,
     item: WarpDraw<'_>,
+    instances: WarpInstances<'_>,
     camera: [f32; 6],
     extent: [u32; 2],
     gl_viewport: [i32; 4],
     mode: WarpMode,
 ) {
-    let program = if volume.float {
-        &programs.float
-    } else {
-        &programs.uint
-    };
-    if state.program != Some(volume.float) {
+    let program = if float { &programs.float } else { &programs.uint };
+    if state.program != Some(float) {
         gl.use_program(Some(&program.value));
-        *state = WarpDrawState { program: Some(volume.float), ..WarpDrawState::default() };
+        *state = WarpDrawState { program: Some(float), ..WarpDrawState::default() };
         gl.uniform1i(program.at("volume"), 0);
         for l in 0..MAX_FIELD_LEVELS {
             gl.uniform1i(program.at(["field0", "field1", "field2", "field3"][l]), 1 + l as i32);
         }
         gl.uniform1i(program.at("displacementMap"), DISPLACEMENT_UNIT as i32);
     }
-    let flags = (mode == WarpMode::Sampled, i32::from(mode == WarpMode::Prepass));
+    let layer = match mode {
+        WarpMode::Sampled(layer) => layer,
+        _ => -1,
+    };
+    let flags = (layer >= 0, i32::from(mode == WarpMode::Prepass), layer);
     if state.mode != Some(flags) {
         gl.uniform1i(program.at("sampledField"), i32::from(flags.0));
         gl.uniform1i(program.at("prepass"), flags.1);
+        gl.uniform1i(program.at("displacementLayer"), layer.max(0));
         state.mode = Some(flags);
     }
     if state.camera != Some((camera, extent, gl_viewport)) {
@@ -464,10 +511,6 @@ pub(super) fn draw(
         gl.uniform4f(program.at("glViewport"), x, y, w.max(1.0), h.max(1.0));
         state.camera = Some((camera, extent, gl_viewport));
     }
-    let frame = item.world_frame;
-    gl.uniform2f(program.at("quadOrigin"), frame[0] as f32, frame[1] as f32);
-    gl.uniform2f(program.at("quadU"), frame[2] as f32, frame[3] as f32);
-    gl.uniform2f(program.at("quadV"), frame[4] as f32, frame[5] as f32);
     let spec = item.spec;
     let linear = spec.vox_linear;
     let mut mapping = [0.0_f64; 21];
@@ -501,18 +544,7 @@ pub(super) fn draw(
         gl.uniform_matrix3fv_with_f32_array(program.at("voxLinear"), false, &columns);
         state.mapping = Some(mapping);
     }
-    gl.uniform3i(
-        program.at("boxOrigin"),
-        spec.box_origin[0] as i32,
-        spec.box_origin[1] as i32,
-        spec.box_origin[2] as i32,
-    );
-    gl.uniform3i(
-        program.at("boxSize"),
-        spec.box_size[0] as i32,
-        spec.box_size[1] as i32,
-        spec.box_size[2] as i32,
-    );
+    gl.uniform3i(program.at("boxSize"), box_size[0] as i32, box_size[1] as i32, box_size[2] as i32);
     let style = (item.window, item.color, item.opacity, item.inverted);
     if state.style != Some(style) {
         gl.uniform2f(program.at("windowRange"), item.window[0], item.window[1]);
@@ -523,7 +555,7 @@ pub(super) fn draw(
     }
     gl.uniform1f(program.at("magnitudeUm"), spec.magnitude_um);
     gl.active_texture(Gl::TEXTURE0);
-    gl.bind_texture(Gl::TEXTURE_3D, Some(&volume.value));
+    gl.bind_texture(Gl::TEXTURE_3D, Some(bank));
     // Field levels on units 1..=4. Every sampler gets a 3D float texture bound (the first
     // level's when a level is absent): a sampler left on unit 0 would alias the volume sampler.
     let resident = match (spec.field.as_deref(), field) {
@@ -571,8 +603,88 @@ pub(super) fn draw(
         state.field_present = Some(resident.is_some());
         state.field = identity;
     }
-    gl.bind_vertex_array(None);
-    gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
+    match instances {
+        WarpInstances::Single { frame, box_slot } => {
+            // One quad from the generic (non-array) attribute values.
+            gl.bind_vertex_array(None);
+            for location in 0..4 {
+                gl.disable_vertex_attrib_array(location);
+            }
+            gl.vertex_attrib2f(0, frame[0] as f32, frame[1] as f32);
+            gl.vertex_attrib2f(1, frame[2] as f32, frame[3] as f32);
+            gl.vertex_attrib2f(2, frame[4] as f32, frame[5] as f32);
+            gl.vertex_attrib_i4i(3, box_slot[0], box_slot[1], box_slot[2], box_slot[3]);
+            gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
+        }
+        WarpInstances::Batch(batch) => {
+            gl.bind_vertex_array(Some(&batch.vertex_array));
+            gl.draw_arrays_instanced(Gl::TRIANGLE_STRIP, 0, 4, batch.count);
+            gl.bind_vertex_array(None);
+        }
+    }
+}
+
+/// The box instances of one warp draw.
+pub(super) enum WarpInstances<'a> {
+    /// One quad (the displacement pre-pass covering the pane).
+    Single { frame: [f64; 6], box_slot: [i32; 4] },
+    /// Every box of one layer that lives in one bank.
+    Batch(&'a WarpBatch),
+}
+
+/// Per-instance vertex data of a layer's boxes in one bank: quad frames (6 floats) and
+/// `[origin x, y, z, slot]` (4 ints).
+pub(super) struct WarpBatch {
+    vertex_array: web_sys::WebGlVertexArrayObject,
+    frames: web_sys::WebGlBuffer,
+    boxes: web_sys::WebGlBuffer,
+    count: i32,
+}
+
+impl WarpBatch {
+    pub(super) fn new(gl: &Gl, frames: &[[f64; 6]], boxes: &[[i32; 4]]) -> Result<Self, String> {
+        let vertex_array = gl
+            .create_vertex_array()
+            .ok_or_else(|| "WebGL could not allocate a warp batch".to_owned())?;
+        let frame_values = frames.iter().flatten().map(|value| *value as f32).collect::<Vec<_>>();
+        let box_values = boxes.iter().flatten().copied().collect::<Vec<_>>();
+        let (Some(frame_buffer), Some(box_buffer)) = (gl.create_buffer(), gl.create_buffer()) else {
+            gl.delete_vertex_array(Some(&vertex_array));
+            return Err("WebGL could not allocate warp batch buffers".into());
+        };
+        gl.bind_vertex_array(Some(&vertex_array));
+        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&frame_buffer));
+        unsafe {
+            let view = Float32Array::view(&frame_values);
+            gl.buffer_data_with_array_buffer_view(Gl::ARRAY_BUFFER, &view, Gl::STATIC_DRAW);
+        }
+        for location in 0..3_u32 {
+            gl.enable_vertex_attrib_array(location);
+            gl.vertex_attrib_pointer_with_i32(location, 2, Gl::FLOAT, false, 24, 8 * location as i32);
+            gl.vertex_attrib_divisor(location, 1);
+        }
+        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&box_buffer));
+        unsafe {
+            let view = js_sys::Int32Array::view(&box_values);
+            gl.buffer_data_with_array_buffer_view(Gl::ARRAY_BUFFER, &view, Gl::STATIC_DRAW);
+        }
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_i_pointer_with_i32(3, 4, Gl::INT, 16, 0);
+        gl.vertex_attrib_divisor(3, 1);
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(Gl::ARRAY_BUFFER, None);
+        Ok(Self { vertex_array, frames: frame_buffer, boxes: box_buffer, count: boxes.len() as i32 })
+    }
+
+    pub(super) fn delete(self, gl: &Gl) {
+        gl.delete_vertex_array(Some(&self.vertex_array));
+        gl.delete_buffer(Some(&self.frames));
+        gl.delete_buffer(Some(&self.boxes));
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.count as usize * 40
+    }
 }
 
 /// Unbind the warp textures after a pane's warp draws.
@@ -585,7 +697,7 @@ pub(super) fn finish(gl: &Gl, state: &WarpDrawState) {
         gl.bind_texture(Gl::TEXTURE_3D, None);
     }
     gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
-    gl.bind_texture(Gl::TEXTURE_2D, None);
+    gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
     gl.active_texture(Gl::TEXTURE0);
     gl.bind_texture(Gl::TEXTURE_3D, None);
 }
@@ -623,39 +735,47 @@ fn js_error(error: JsValue) -> String {
         .unwrap_or_else(|| format!("browser graphics error: {error:?}"))
 }
 
-/// One float render target holding a layer's displacement for every pixel of a pane.
+/// Float render targets holding each displaced layer's displacement for every pixel of a pane
+/// (one array layer per layer group). All of a pane's pre-passes render in one framebuffer
+/// binding: switching between the canvas and an offscreen target per layer was expensive.
 pub(super) struct DisplacementTarget {
     framebuffer: web_sys::WebGlFramebuffer,
     texture: WebGlTexture,
-    size: [i32; 2],
+    size: [i32; 3],
 }
 
 impl DisplacementTarget {
-    /// A target of at least `size` pixels (reallocated when the pane grows or shrinks).
-    pub(super) fn ensure(gl: &Gl, current: Option<Self>, size: [i32; 2]) -> Result<Self, String> {
+    /// A target of at least `size` pixels and `layers` layers, shared by every pane (each pane
+    /// renders into its own `[0, size)` corner). Reallocating per pane size re-validated the
+    /// framebuffer every frame, which stalls.
+    pub(super) fn ensure(gl: &Gl, current: Option<Self>, size: [i32; 2], layers: i32) -> Result<Self, String> {
+        let mut size = size;
         if let Some(target) = current {
-            if target.size == size {
+            if target.size[0] >= size[0] && target.size[1] >= size[1] && target.size[2] >= layers {
                 return Ok(target);
             }
+            size = [size[0].max(target.size[0]), size[1].max(target.size[1])];
             target.delete(gl);
         }
+        // Grow in steps so adding a displaced instance does not reallocate every time.
+        let capacity = (layers.max(1) as u32).next_power_of_two() as i32;
         let texture = gl
             .create_texture()
             .ok_or_else(|| "WebGL could not allocate a displacement target".to_owned())?;
         gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
-        gl.bind_texture(Gl::TEXTURE_2D, Some(&texture));
-        nearest_parameters(gl, Gl::TEXTURE_2D);
-        gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA32F, size[0].max(1), size[1].max(1));
-        gl.bind_texture(Gl::TEXTURE_2D, None);
+        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&texture));
+        nearest_parameters(gl, Gl::TEXTURE_2D_ARRAY);
+        gl.tex_storage_3d(Gl::TEXTURE_2D_ARRAY, 1, Gl::RGBA32F, size[0].max(1), size[1].max(1), capacity);
+        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
         gl.active_texture(Gl::TEXTURE0);
         let framebuffer = gl
             .create_framebuffer()
             .ok_or_else(|| "WebGL could not allocate a displacement framebuffer".to_owned())?;
         gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&framebuffer));
-        gl.framebuffer_texture_2d(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Gl::TEXTURE_2D, Some(&texture), 0);
+        gl.framebuffer_texture_layer(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Some(&texture), 0, 0);
         let complete = gl.check_framebuffer_status(Gl::FRAMEBUFFER) == Gl::FRAMEBUFFER_COMPLETE;
         gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
-        let target = Self { framebuffer, texture, size };
+        let target = Self { framebuffer, texture, size: [size[0], size[1], capacity] };
         if !complete {
             target.delete(gl);
             return Err("float displacement target is not renderable".into());
@@ -668,15 +788,20 @@ impl DisplacementTarget {
         gl.delete_texture(Some(&self.texture));
     }
 
-    /// Render into this target (viewport covering it, no blending or scissor).
-    pub(super) fn begin(&self, gl: &Gl) {
+    /// Render into the `size` corner of this target (no blending or scissor).
+    pub(super) fn begin(&self, gl: &Gl, size: [i32; 2]) {
         gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
-        gl.bind_texture(Gl::TEXTURE_2D, None);
+        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
         gl.active_texture(Gl::TEXTURE0);
         gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.framebuffer));
-        gl.viewport(0, 0, self.size[0], self.size[1]);
+        gl.viewport(0, 0, size[0], size[1]);
         gl.disable(Gl::SCISSOR_TEST);
         gl.disable(Gl::BLEND);
+    }
+
+    /// Direct the following pre-pass into array layer `layer`.
+    pub(super) fn layer(&self, gl: &Gl, layer: i32) {
+        gl.framebuffer_texture_layer(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Some(&self.texture), 0, layer);
     }
 
     /// Back to the canvas pane (`gl_viewport`), with its scissor and blending, and bind this
@@ -691,7 +816,7 @@ impl DisplacementTarget {
         gl.blend_equation(Gl::FUNC_ADD);
         gl.blend_func(Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA);
         gl.active_texture(Gl::TEXTURE0 + DISPLACEMENT_UNIT);
-        gl.bind_texture(Gl::TEXTURE_2D, Some(&self.texture));
+        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&self.texture));
         gl.active_texture(Gl::TEXTURE0);
     }
 }

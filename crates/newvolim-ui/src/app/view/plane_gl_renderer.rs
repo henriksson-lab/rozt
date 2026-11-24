@@ -1295,13 +1295,37 @@ struct PaneRenderState {
     draw_plan_dirty: bool,
     /// Resident warp volumes (and fields) of this scene in draw order, resolved once per scene or
     /// resource change (`warp_generation`) instead of hashing every tile key on every frame.
-    warp_plan: Option<(u64, Vec<WarpPlanItem>)>,
+    warp_plan: Option<WarpPlan>,
+}
+
+struct WarpPlan {
+    generation: u64,
+    items: Vec<WarpPlanItem>,
+    /// Consecutive items of one layer (field, mapping and style) in one bank, drawn instanced.
+    batches: Vec<PaneWarpBatch>,
+}
+
+impl WarpPlan {
+    fn delete(self, gl: &Gl) {
+        for batch in self.batches {
+            batch.batch.delete(gl);
+        }
+    }
 }
 
 struct WarpPlanItem {
     tile: usize,
-    volume: warp_gl::ResidentVolume,
+    bank: u64,
+    bank_texture: WebGlTexture,
+    class: warp_gl::WarpClass,
+    slot: u32,
     field: Option<warp_gl::ResidentField>,
+}
+
+struct PaneWarpBatch {
+    /// First plan item (its tile supplies the layer's uniforms).
+    first: usize,
+    batch: warp_gl::WarpBatch,
 }
 
 struct RetainedDrawBatch {
@@ -1351,6 +1375,12 @@ struct PlaneGlRenderer {
     warp_programs: WarpPrograms,
     /// 3D source boxes of B-spline displaced layers, keyed like ordinary scalar textures.
     volumes: KeyMap<ResidentVolume>,
+    warp_banks: HashMap<u64, warp_gl::WarpBank>,
+    warp_banks_by_class: HashMap<warp_gl::WarpClass, Vec<u64>>,
+    next_warp_bank: u64,
+    max_3d_texture_size: u32,
+    /// The context refused an R16UI warp bank: 16-bit boxes use 32-bit banks.
+    u16_warp_banks_refused: bool,
     /// Bumped whenever a warp volume or field becomes resident or is released.
     warp_generation: u64,
     /// Control grids keyed by `instance:dataset:revision`.
@@ -1440,6 +1470,12 @@ impl PlaneGlRenderer {
             .and_then(|value| value.as_f64())
             .unwrap_or(4096.0)
             .max(1.0) as i32;
+        let max_3d_texture_size = gl
+            .get_parameter(Gl::MAX_3D_TEXTURE_SIZE)
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(256.0)
+            .max(1.0) as u32;
         let max_array_layers = gl
             .get_parameter(Gl::MAX_ARRAY_TEXTURE_LAYERS)
             .ok()
@@ -1475,6 +1511,11 @@ impl PlaneGlRenderer {
             overlay_programs,
             warp_programs,
             volumes: KeyMap::default(),
+            warp_banks: HashMap::new(),
+            warp_banks_by_class: HashMap::new(),
+            next_warp_bank: 1,
+            max_3d_texture_size,
+            u16_warp_banks_refused: false,
             warp_generation: 0,
             warp_fields: HashMap::new(),
             textures: KeyMap::default(),
@@ -1521,11 +1562,20 @@ impl PlaneGlRenderer {
     }
 
     fn instance_bytes(&self) -> usize {
-        self.panes
+        let tiles = self
+            .panes
             .values()
             .flat_map(|pane| pane.draw_batches.iter())
             .map(|batch| batch.bytes)
-            .sum()
+            .sum::<usize>();
+        let warps = self
+            .panes
+            .values()
+            .filter_map(|pane| pane.warp_plan.as_ref())
+            .flat_map(|plan| plan.batches.iter())
+            .map(|batch| batch.batch.bytes())
+            .sum::<usize>();
+        tiles + warps
     }
 
     fn gpu_bytes(&self) -> usize {
@@ -1596,6 +1646,9 @@ impl PlaneGlRenderer {
             for batch in pane.draw_batches.drain(..) {
                 self.gl.delete_buffer(Some(&batch.buffer));
                 self.gl.delete_vertex_array(Some(&batch.vertex_array));
+            }
+            if let Some(plan) = pane.warp_plan.take() {
+                plan.delete(&self.gl);
             }
         }
         let overlays = previous.map(|pane| pane.overlays).unwrap_or_default();
@@ -1746,6 +1799,9 @@ impl PlaneGlRenderer {
                 self.gl.delete_buffer(Some(&batch.buffer));
                 self.gl.delete_vertex_array(Some(&batch.vertex_array));
             }
+            if let Some(plan) = pane.warp_plan.take() {
+                plan.delete(&self.gl);
+            }
             for (_, mut overlay) in std::mem::take(&mut pane.overlays) {
                 overlay.delete(&self.gl);
             }
@@ -1813,15 +1869,84 @@ impl PlaneGlRenderer {
         self.textures.contains_key(key) || self.volumes.contains_key(key)
     }
 
+    /// A free slot for `tile`'s box in a bank of its exact shape and format; a new bank is
+    /// admitted against the GPU budget like any other visible resource.
+    fn allocate_warp_slot(&mut self, tile: &RawPlaneTile) -> Result<(u64, u32), String> {
+        let mut class = warp_gl::WarpClass::of(tile)?;
+        if class.format == warp_gl::WarpFormat::U16 && self.u16_warp_banks_refused {
+            class.format = warp_gl::WarpFormat::U32;
+        }
+        let existing = self
+            .warp_banks_by_class
+            .get(&class)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|id| self.warp_banks.get(id).is_some_and(|bank| !bank.free.is_empty()));
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                const WARP_BANK_SLOTS: u32 = 16;
+                let capacity = (self.max_3d_texture_size / class.size[2].max(1)).clamp(1, WARP_BANK_SLOTS);
+                self.admit_auxiliary_bytes(class.slot_bytes() * capacity as usize)?;
+                let bank = match warp_gl::WarpBank::new(&self.gl, class, capacity) {
+                    Ok(bank) => bank,
+                    Err(_) if class.format == warp_gl::WarpFormat::U16 => {
+                        // R16UI is core WebGL2; should a context still refuse it, keep 16-bit
+                        // boxes in 32-bit banks.
+                        self.u16_warp_banks_refused = true;
+                        class.format = warp_gl::WarpFormat::U32;
+                        warp_gl::WarpBank::new(&self.gl, class, capacity)?
+                    }
+                    Err(message) => return Err(message),
+                };
+                let id = self.next_warp_bank;
+                self.next_warp_bank = self.next_warp_bank.wrapping_add(1).max(1);
+                self.texture_bytes = self.texture_bytes.saturating_add(bank.bytes);
+                self.warp_banks.insert(id, bank);
+                self.warp_banks_by_class.entry(class).or_default().push(id);
+                id
+            }
+        };
+        let bank = self.warp_banks.get_mut(&id).expect("bank present");
+        let slot = bank.free.pop().expect("bank has a free slot");
+        bank.live += 1;
+        Ok((id, slot))
+    }
+
+    fn release_warp_slot(&mut self, id: u64, slot: u32) {
+        let Some(bank) = self.warp_banks.get_mut(&id) else {
+            return;
+        };
+        bank.free.push(slot);
+        bank.live = bank.live.saturating_sub(1);
+        if bank.live == 0 {
+            let bank = self.warp_banks.remove(&id).expect("bank present");
+            self.texture_bytes = self.texture_bytes.saturating_sub(bank.bytes);
+            if let Some(ids) = self.warp_banks_by_class.get_mut(&bank.class) {
+                ids.retain(|value| *value != id);
+            }
+            bank.delete(&self.gl);
+        }
+    }
+
     fn upload_warp_volume(&mut self, tile: &RawPlaneTile) -> Result<(), String> {
         let byte_len = texture_bytes(tile);
-        self.admit_auxiliary_bytes(byte_len)?;
         let reupload = self.uploaded_texture_keys.contains(&tile.key);
         let explained_reupload = reupload && self.evicted_texture_keys.remove(&tile.key);
         self.clock = self.clock.wrapping_add(1);
-        let volume = warp_gl::upload_volume(&self.gl, tile, self.clock)?;
-        self.texture_bytes = self.texture_bytes.saturating_add(volume.bytes);
-        self.volumes.insert(tile.key.clone(), volume);
+        let (bank, slot) = self.allocate_warp_slot(tile)?;
+        let uploaded = self
+            .warp_banks
+            .get(&bank)
+            .ok_or("warp bank vanished")
+            .map_err(str::to_owned)
+            .and_then(|resident| resident.upload(&self.gl, slot, tile));
+        if let Err(message) = uploaded {
+            self.release_warp_slot(bank, slot);
+            return Err(message);
+        }
+        self.volumes.insert(tile.key.clone(), ResidentVolume { bank, slot, used: self.clock });
         self.warp_generation = self.warp_generation.wrapping_add(1);
         for (surface, pane) in &mut self.panes {
             if pane.scene.iter().any(|item| item.key == tile.key) {
@@ -2269,8 +2394,7 @@ impl PlaneGlRenderer {
     fn evict(&mut self, key: &RawTextureKey) {
         if let Some(volume) = self.volumes.remove(key) {
             self.warp_generation = self.warp_generation.wrapping_add(1);
-            self.texture_bytes = self.texture_bytes.saturating_sub(volume.bytes);
-            warp_gl::delete_volume(&self.gl, volume);
+            self.release_warp_slot(volume.bank, volume.slot);
             self.evicted_texture_keys.insert(key.clone());
             TELEMETRY.with(|value| value.borrow_mut().evictions += 1);
             return;
@@ -2499,7 +2623,9 @@ impl PlaneGlRenderer {
             .collect::<Vec<_>>();
         for surface in dirty_draw_plans {
             if let Some(pane) = self.panes.get_mut(&surface) {
-                pane.warp_plan = None;
+                if let Some(plan) = pane.warp_plan.take() {
+                    plan.delete(&self.gl);
+                }
                 for batch in pane.draw_batches.drain(..) {
                     self.gl.delete_buffer(Some(&batch.buffer));
                     self.gl.delete_vertex_array(Some(&batch.vertex_array));
@@ -2526,8 +2652,11 @@ impl PlaneGlRenderer {
             if !full_redraw && !self.dirty_panes.contains(surface) {
                 continue;
             }
-            if pane.warp_plan.as_ref().is_some_and(|(built, _)| *built == generation) {
+            if pane.warp_plan.as_ref().is_some_and(|plan| plan.generation == generation) {
                 continue;
+            }
+            if let Some(plan) = pane.warp_plan.take() {
+                plan.delete(&self.gl);
             }
             let items = pane
                 .scene
@@ -2535,14 +2664,64 @@ impl PlaneGlRenderer {
                 .enumerate()
                 .filter_map(|(index, tile)| {
                     let spec = tile.warp.as_deref()?;
-                    let volume = self.volumes.get(&tile.key)?.clone();
+                    let volume = self.volumes.get(&tile.key)?;
+                    let bank = self.warp_banks.get(&volume.bank)?;
                     let field = warp_gl::field_key(spec)
                         .and_then(|key| self.warp_fields.get(key))
                         .cloned();
-                    Some(WarpPlanItem { tile: index, volume, field })
+                    Some(WarpPlanItem {
+                        tile: index,
+                        bank: volume.bank,
+                        bank_texture: bank.texture.clone(),
+                        class: bank.class,
+                        slot: volume.slot,
+                        field,
+                    })
                 })
-                .collect();
-            pane.warp_plan = Some((generation, items));
+                .collect::<Vec<_>>();
+            // One instanced batch per run of items sharing a layer (field, mapping, style)
+            // and a bank.
+            let batch_key = |item: &WarpPlanItem| {
+                let tile = &pane.scene[item.tile];
+                let spec = tile.warp.as_deref().expect("warp item");
+                let mut key = Vec::with_capacity(32);
+                key.push(item.bank);
+                key.push(spec.field.as_ref().map_or(0, |field| std::sync::Arc::as_ptr(field) as u64));
+                for value in spec.phys_origin.iter().chain(&spec.phys_h).chain(&spec.phys_v).chain(&spec.vox_offset).chain(spec.vox_linear.iter().flatten()) {
+                    key.push(value.to_bits());
+                }
+                key.extend(tile.window.iter().chain(&tile.color).map(|value| u64::from(value.to_bits())));
+                key.push(u64::from(tile.opacity.to_bits()));
+                key.push(u64::from(tile.inverted));
+                key.push(u64::from(spec.magnitude_um.to_bits()));
+                key
+            };
+            let mut batches = Vec::new();
+            let mut start = 0;
+            while start < items.len() {
+                let key = batch_key(&items[start]);
+                let mut end = start + 1;
+                while end < items.len() && batch_key(&items[end]) == key {
+                    end += 1;
+                }
+                let frames = items[start..end]
+                    .iter()
+                    .map(|item| pane.scene[item.tile].world_frame)
+                    .collect::<Vec<_>>();
+                let boxes = items[start..end]
+                    .iter()
+                    .map(|item| {
+                        let origin = pane.scene[item.tile].warp.as_deref().expect("warp item").box_origin;
+                        [origin[0] as i32, origin[1] as i32, origin[2] as i32, item.slot as i32]
+                    })
+                    .collect::<Vec<_>>();
+                match warp_gl::WarpBatch::new(&self.gl, &frames, &boxes) {
+                    Ok(batch) => batches.push(PaneWarpBatch { first: start, batch }),
+                    Err(message) => web_sys::console::warn_1(&JsValue::from_str(&message)),
+                }
+                start = end;
+            }
+            pane.warp_plan = Some(WarpPlan { generation, items, batches });
         }
         for (surface, pane) in &self.panes {
             if !full_redraw && !self.dirty_panes.contains(surface) {
@@ -2565,7 +2744,7 @@ impl PlaneGlRenderer {
                 .iter()
                 .map(|batch| batch.instances as usize)
                 .sum::<usize>();
-            let resident_warps = pane.warp_plan.as_ref().map_or(0, |(_, items)| items.len());
+            let resident_warps = pane.warp_plan.as_ref().map_or(0, |plan| plan.items.len());
             texture_misses += pane
                 .scene
                 .len()
@@ -2667,82 +2846,113 @@ impl PlaneGlRenderer {
             if let Some(camera) = pane.camera {
                 let mut warp_state = warp_gl::WarpDrawState::default();
                 let gl_viewport = [left, gl_top, pane_width, pane_height];
-                let mut prepass_group: Option<(usize, [u64; 9])> = None;
-                for item in pane.warp_plan.as_ref().map_or(&[][..], |(_, items)| items.as_slice()) {
+                let empty_plan = WarpPlan { generation: 0, items: Vec::new(), batches: Vec::new() };
+                let plan = pane.warp_plan.as_ref().unwrap_or(&empty_plan);
+                // A layer group: one displacement field with one pane mapping.
+                let group_of = |batch: &PaneWarpBatch| -> Option<(usize, [u64; 9])> {
+                    let item = &plan.items[batch.first];
+                    item.field.as_ref()?;
+                    let spec = pane.scene[item.tile].warp.as_deref()?;
+                    let values = spec.field.as_ref()?;
+                    let mut mapping = [0_u64; 9];
+                    for d in 0..3 {
+                        mapping[d] = spec.phys_origin[d].to_bits();
+                        mapping[3 + d] = spec.phys_h[d].to_bits();
+                        mapping[6 + d] = spec.phys_v[d].to_bits();
+                    }
+                    Some((std::sync::Arc::as_ptr(values) as usize, mapping))
+                };
+                // Evaluate every displaced layer's B-spline once per pane pixel, all in one
+                // offscreen binding, before any box draws (the boxes then sample it).
+                let mut groups: Vec<((usize, [u64; 9]), usize)> = Vec::new();
+                if self.displacement_prepass {
+                    for (index, batch) in plan.batches.iter().enumerate() {
+                        if let Some(group) = group_of(batch) {
+                            if !groups.iter().any(|(known, _)| *known == group) {
+                                groups.push((group, index));
+                            }
+                        }
+                    }
+                }
+                let frame = warp_gl::pane_world_frame(camera, pane.extent);
+                let mut prepassed = false;
+                if let (false, Some(frame)) = (groups.is_empty(), frame) {
+                    match warp_gl::DisplacementTarget::ensure(
+                        &self.gl,
+                        displacement_target.take(),
+                        [pane_width, pane_height],
+                        groups.len() as i32,
+                    ) {
+                        Ok(target) => {
+                            target.begin(&self.gl, [pane_width, pane_height]);
+                            for (layer, (_, index)) in groups.iter().enumerate() {
+                                let batch = &plan.batches[*index];
+                                let item = &plan.items[batch.first];
+                                let tile = &pane.scene[item.tile];
+                                let spec = tile.warp.as_deref().expect("warp item");
+                                target.layer(&self.gl, layer as i32);
+                                warp_gl::draw(
+                                    &self.gl,
+                                    &self.warp_programs,
+                                    &mut warp_state,
+                                    &item.bank_texture,
+                                    item.class.format.float(),
+                                    item.class.size,
+                                    item.field.as_ref(),
+                                    warp_gl::WarpDraw {
+                                        spec,
+                                        window: tile.window,
+                                        color: tile.color,
+                                        opacity: tile.opacity,
+                                        inverted: tile.inverted,
+                                    },
+                                    warp_gl::WarpInstances::Single { frame, box_slot: [0; 4] },
+                                    camera,
+                                    pane.extent,
+                                    [0, 0, pane_width, pane_height],
+                                    warp_gl::WarpMode::Prepass,
+                                );
+                                prepass_draws += 1;
+                            }
+                            target.end(&self.gl, gl_viewport);
+                            displacement_target = Some(target);
+                            prepassed = true;
+                        }
+                        Err(message) => prepass_failed = Some(message),
+                    }
+                }
+                for batch in &plan.batches {
+                    let item = &plan.items[batch.first];
                     let tile = &pane.scene[item.tile];
                     let Some(spec) = tile.warp.as_deref() else {
                         continue;
                     };
-                    let volume = &item.volume;
                     let field = item.field.as_ref();
-                    // Consecutive boxes of one layer share its field and pane mapping: evaluate
-                    // the displacement once for every pane pixel, then let the boxes sample it.
-                    let mut mode = warp_gl::WarpMode::Direct;
-                    if self.displacement_prepass && field.is_some() {
-                        if let Some(values) = spec.field.as_ref() {
-                            let mut mapping = [0_u64; 9];
-                            for d in 0..3 {
-                                mapping[d] = spec.phys_origin[d].to_bits();
-                                mapping[3 + d] = spec.phys_h[d].to_bits();
-                                mapping[6 + d] = spec.phys_v[d].to_bits();
-                            }
-                            let group = (std::sync::Arc::as_ptr(values) as usize, mapping);
-                            if prepass_group == Some(group) {
-                                mode = warp_gl::WarpMode::Sampled;
-                            } else if let Some(frame) = warp_gl::pane_world_frame(camera, pane.extent) {
-                                match warp_gl::DisplacementTarget::ensure(
-                                    &self.gl,
-                                    displacement_target.take(),
-                                    [pane_width, pane_height],
-                                ) {
-                                    Ok(target) => {
-                                        target.begin(&self.gl);
-                                        warp_gl::draw(
-                                            &self.gl,
-                                            &self.warp_programs,
-                                            &mut warp_state,
-                                            volume,
-                                            field,
-                                            warp_gl::WarpDraw {
-                                                spec,
-                                                world_frame: frame,
-                                                window: tile.window,
-                                                color: tile.color,
-                                                opacity: tile.opacity,
-                                                inverted: tile.inverted,
-                                            },
-                                            camera,
-                                            pane.extent,
-                                            [0, 0, pane_width, pane_height],
-                                            warp_gl::WarpMode::Prepass,
-                                        );
-                                        target.end(&self.gl, gl_viewport);
-                                        displacement_target = Some(target);
-                                        prepass_group = Some(group);
-                                        mode = warp_gl::WarpMode::Sampled;
-                                        prepass_draws += 1;
-                                    }
-                                    Err(message) => {
-                                        prepass_failed = Some(message);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let float = item.class.format.float();
+                    let style = warp_gl::WarpDraw {
+                        spec,
+                        window: tile.window,
+                        color: tile.color,
+                        opacity: tile.opacity,
+                        inverted: tile.inverted,
+                    };
+                    let mode = match group_of(batch).filter(|_| prepassed) {
+                        Some(group) => groups
+                            .iter()
+                            .position(|(known, _)| *known == group)
+                            .map_or(warp_gl::WarpMode::Direct, |layer| warp_gl::WarpMode::Sampled(layer as i32)),
+                        None => warp_gl::WarpMode::Direct,
+                    };
                     warp_gl::draw(
                         &self.gl,
                         &self.warp_programs,
                         &mut warp_state,
-                        volume,
+                        &item.bank_texture,
+                        float,
+                        item.class.size,
                         field,
-                        warp_gl::WarpDraw {
-                            spec,
-                            world_frame: tile.world_frame,
-                            window: tile.window,
-                            color: tile.color,
-                            opacity: tile.opacity,
-                            inverted: tile.inverted,
-                        },
+                        style,
+                        warp_gl::WarpInstances::Batch(&batch.batch),
                         camera,
                         pane.extent,
                         gl_viewport,
