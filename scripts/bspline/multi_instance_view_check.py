@@ -14,6 +14,7 @@ import argparse
 import base64
 import json
 import pathlib
+import urllib.request
 import sys
 import time
 
@@ -106,6 +107,18 @@ def main() -> int:
             return {"tag": tag, "panes": panes,
                     "warp": {k: counters.get(k) for k in ("warpSeenLayers", "warpLastError", "warpLayers", "warpTiles", "warpIncomplete")}}
 
+        # A server that just restarted may still be loading its catalog: wait for the workspace
+        # (orthogonal panes and every instance's layer card) before measuring.
+        expected = len(json.loads(urllib.request.urlopen(
+            f"{origin}/v1/shared-views/{arguments.shared_view}").read())["snapshot"]["imageInstances"])
+        deadline = time.monotonic() + 4 * arguments.timeout
+        while time.monotonic() < deadline:
+            mounted = js("[document.querySelectorAll('.pane.ortho').length, document.querySelectorAll('.card-title').length]")
+            if mounted and mounted[0] > 0 and mounted[1] >= expected:
+                break
+            time.sleep(1.0)
+        out["mounted"] = mounted
+        out["expectedInstances"] = expected
         acc.wait_for_renderer_quiescence(client, 3, arguments.timeout)
         time.sleep(arguments.settle)
         # Visible channels and their display colours, from the layer cards.
@@ -176,8 +189,9 @@ def main() -> int:
             problems.append("no visible image channel found in the layer cards")
         cards = js("document.querySelectorAll('.card-title').length")
         out["layerCards"] = cards
-        if cards and len({name.rsplit(' ', 1)[0] for name in colours}) < cards:
-            problems.append(f"{cards} layer cards but visible channels found for {len(colours)}")
+        instances = len({name.rsplit(' ', 1)[0] for name in colours})
+        if instances < max(cards or 0, expected):
+            problems.append(f"{expected} instances in the view, {cards} layer cards, visible channels for {instances}")
         for step in out["steps"]:
             # Every visible instance channel shows in some pane (a pane may legitimately miss
             # an image that its cut does not cross).
