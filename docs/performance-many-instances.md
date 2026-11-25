@@ -434,3 +434,111 @@ Next steps:
    measured before and after the drag (crossing into new chunk rows). Profile the server's
    chunk read and decode; a server-side cache of raw chunks for 2D (not the displaced-brick
    cache for 3D) may follow from that.
+
+### 41-instance whole-organ view: `/chunks`, view open after restarts, scrub, 3D (2026-11-25)
+
+View `sv_ba4c3254...` (whole-organ layout v2d, 41 instances of 23 datasets, 2×2 review). Every
+instance is a full 688×800×648 u16 canvas at 80 µm with 3 channels and one piece in it; ~98 % of
+the level-0 chunks (32×128×128) are absent on disk and read as fill.
+
+**What one view load asks for.** Captured from a headless load on 9876: 413 `/chunks` replies
+(level 0 only, 22 layers, mostly 16 chunks each) carrying 10.1 GB of u32 words (225 MB gzip:
+the words are mostly zero), 5,604 chunk fetches of 4,313 distinct chunks, over 235 s of
+continuous fetching. A reply took 0.34 s p50 / 0.59 s p90 in the browser (0.18 s to the
+first byte, 0.13 s body). A larger `rozt.cacheProfile` did not help: the raw-chunk cache that
+warp boxes draw from was fixed at 64 Mi words (256 MiB, 128 such chunks; see below).
+
+**Where the server time went** (`/chunks` now reports `Server-Timing`; replay of the 413 recorded
+bodies outside the browser, fresh view session, concurrency 6, gzip, test server on a copy of
+the state):
+
+| per reply, p50 | before (ad060c3) | read path only | after |
+|---|---|---|---|
+| queueing for a blocking thread | - | 0.0 ms | 0.0 ms |
+| session lookup | - | 5 ms | 6 ms |
+| request validation (`prepare`) | - | 128 ms | 0.0 ms |
+| planning + byte admission | - | 1 ms | 0.8 ms |
+| read (cache, reorder, widen, encode) | - | 20 ms | 19 ms |
+| reply, first byte / complete | 331 / 349 ms | 161 / 176 ms | 35 / 54 ms |
+| all 413 replies (wall) | 23.5 s | | 3.8 s (4.5 s cold) |
+
+- Queueing was not the problem (blocking-pool wait 0.0 ms; the browser queued 1.6 ms p50).
+- File read and decode were not the problem either: the decoded source cache missed often but
+  the missing chunks are fill and the rest is in the page cache (cold vs warm read: 24.5 vs
+  18.9 ms p50). A bigger server cache therefore changes little for this view.
+- Before, per reply: validating the request called `layer_channels()`, which summarises every
+  layer of the 41-instance scene (cloning B-spline fields, judging storage budgets): ~120 ms.
+  Chunk planning and budgeting planned every layer, re-reading each layer's level metadata,
+  several times per request. The per-voxel XYZ reorder (34 % of server CPU in a production
+  profile), then a clone of every chunk's words and a per-word re-serialisation (~30 % in
+  copies) followed.
+- gzip of the u32 reply is the remaining body cost (~20 ms p50 per 16-chunk reply); browsers
+  offer only gzip/deflate over plain http.
+
+Changes (a41271b): validation reads one layer's channel count; planning and budgeting resolve
+only the requested source channel; the reorder copies whole X rows (one copy for z,y,x storage);
+the reply body is written from the cached native bytes (widened in place, no word vectors) and
+the chunks of one request are read in parallel on the decode pool. New flag
+`--source-cache-bytes` (default unchanged, 512 MiB) sizes the decoded source cache; 9876 now
+runs with 8 GiB, and with `--palace-cpu-cache-bytes` 32 GiB (was 4 GiB); the GPU cache is
+unchanged.
+
+**Client chunk cache (7a50093).** All-fill chunks now share one allocation per (length, value)
+and are charged 64 words, so the ~4,200 zero chunks of this view no longer evict each other and
+the real chunks from the 256 MiB block cache.
+
+**View open after a restart (54dc24a).** The snapshot restored at startup has no metadata
+fingerprints, and the first catalog scan treated every missing fingerprint as a metadata change:
+it evicted and version-bumped all ~1,570 datasets on every restart (test copy: 108,689 ->
+110,285 for one dataset after one restart). Shared views pin the previous versions, so their
+layer restore failed ("source revision changed", 409) and the page stayed at "Image display
+state applied". This is the likely cause of the 13-20 minute stalls described above. Missing
+old fingerprints now count as "not computed yet"; a restart of the test server kept every
+version (next version 107,488 before and after), and the shared view opened without a 409.
+
+**Scrub (0cab09d, 18a7dda, 6d0455d).** A new cut no longer cancels the acquisition in flight. A
+newer cut of the same plane, level and viewport waits as the single pending request; the
+in-flight acquisition finishes (including the fetches it needs: an undisplaced primary image
+always needs server plane tiles for a new cut, so a cache-only build was never complete) and
+presents, then the newest pending cut starts. An acquisition that stalls hands over instead of
+retrying. Camera, level and display changes still cancel as before.
+
+Y slider scrubbed one input per animation frame (711 -> 751) on the 9-instance view in XZ-only
+layout, after loading settled, headless Chromium with SwiftShader at 800×500 (test server):
+
+| | XZ cuts presented during the scrub | XZ plan builds during the scrub |
+|---|---|---|
+| before (31a4a3d UI) | 711 only; 751 ~1 s after the last input | 0 |
+| after | 711, 712, 734, then 751 | 9 |
+
+At 1600×985 SwiftShader needs ~1.4 s per frame and one acquisition spans ~20 frames (the build
+yields between groups of 32 boxes), so only one intermediate cut (712) appeared, after the
+scrub. With hardware rendering (33 ms frames in the earlier profile) an acquisition should take
+well under a second; not measured here (see the test notes).
+
+**Block (raw-chunk) cache sized by profile (4900d50).** Warped boxes and browser 3D share one
+raw-chunk cache, which was fixed at 64 Mi words (256 MiB) for every `rozt.cacheProfile`; this
+is why the large profile did not help. After loading the 41-instance view the XZ pane still
+missed 818 of 2,904 warp boxes (2,086 were in the cache). The block budget is now: low
+128 MiB, balanced and auto 256 MiB, auto on 8 GiB+ devices 384 MiB, large 768 MiB.
+
+**3D stays at the coarse preview.** Not caused by the 2D load. Palace cannot resolve the final
+frame: its live set for this scene exceeds the 4 GiB GPU cache. The 9876 log shows six
+"Execution appears to be stuck" dumps with VRAM at 4.2-4.9 GiB of a 4.0 GiB budget, each followed
+by a renderer rebuild; a test server logged "Palace executor made no progress for five seconds;
+the live set may exceed its cache budget" for the 23-source render of this view. Growth to the
+6 GiB ceiling never triggers because the rule budgets 160 MiB per source (23 × 160 MiB =
+3.6 GiB < 4 GiB), and the card has ~0.7 GB free beside ~10 GB of training, so growth would fail
+anyway. The client keeps showing the preview because every final frame fails. Not changed: the
+GPU cache stays at 4 GiB until the training jobs free the card.
+
+**On 9876 after the restart** (same headless load as the first capture, SwiftShader): the shared
+view opened with no failed request (no 409) and the version counter stayed at 107,488. `/chunks`
+first byte p50 30 ms / p90 60 ms (before: 180 / 250 ms; Server-Timing p50: session 3.5, admit
+0.9, read 18 ms); 376 replies, 8.7 GB of words (before: 413, 10.1 GB). The load as a whole is
+now bound by the software-rendered client (main thread busy), not by the server.
+
+Test notes: browser runs used SwiftShader (`--disable-gpu`), because the shared GPU had no
+memory left for a hardware WebGL context (`GL_OUT_OF_MEMORY`, context lost); the 2D timings
+above are server-side and the replay does not involve a browser. `chunk_cache_serves_repeat_frames...`
+in newvolim-portable fails at its first cache-statistics assertion, before any code touched here.
