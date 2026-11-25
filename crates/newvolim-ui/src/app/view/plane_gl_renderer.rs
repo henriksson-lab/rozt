@@ -3158,53 +3158,38 @@ fn build_draw_batches(
     scene: &[RetainedTile],
     textures: &KeyMap<ResidentTexture>,
 ) -> Result<Vec<RetainedDrawBatch>, String> {
-    let mut styles = Vec::<BatchStyleKey>::new();
-    for tile in scene {
-        let style = batch_style_key(tile);
-        if !styles.contains(&style) {
-            styles.push(style);
+    // One style key per tile, then tiles grouped by (style, bank) in first-appearance order.
+    // Comparing every tile's freshly built key against every style was quadratic and cloned the
+    // source identity strings each time: ~70 s of a 23-instance view load.
+    let mut style_groups = HashMap::<BatchStyleKey, usize>::new();
+    // Per style group: banks in first-appearance order with their tile indices in scene order.
+    let mut groups = Vec::<Vec<(u64, Vec<usize>)>>::new();
+    for (index, tile) in scene.iter().enumerate() {
+        let next = style_groups.len();
+        let group = *style_groups.entry(batch_style_key(tile)).or_insert(next);
+        if group == groups.len() {
+            groups.push(Vec::new());
+        }
+        let Some(resident) = textures.get(&tile.key) else {
+            continue;
+        };
+        let banks = &mut groups[group];
+        match banks.iter_mut().find(|(bank, _)| *bank == resident.bank) {
+            Some((_, indices)) => indices.push(index),
+            None => banks.push((resident.bank, vec![index])),
         }
     }
     let mut batches = Vec::new();
-    for (style_group, style) in styles.into_iter().enumerate() {
-        let mut banks = Vec::<u64>::new();
-        for tile in scene.iter().filter(|tile| batch_style_key(tile) == style) {
-            let Some(resident) = textures.get(&tile.key) else {
-                continue;
-            };
-            if !banks.contains(&resident.bank) {
-                banks.push(resident.bank);
-            }
-        }
-        for bank in banks {
-            let mut indices = Vec::with_capacity(MAX_INSTANCES_PER_DRAW);
-            for (index, tile) in scene.iter().enumerate() {
-                if batch_style_key(tile) != style
-                    || textures.get(&tile.key).map(|texture| texture.bank) != Some(bank)
-                {
-                    continue;
-                }
-                indices.push(index);
-                if indices.len() == MAX_INSTANCES_PER_DRAW {
-                    batches.push(upload_draw_batch(
-                        gl,
-                        scene,
-                        textures,
-                        bank,
-                        style_group,
-                        &indices,
-                    )?);
-                    indices = Vec::with_capacity(MAX_INSTANCES_PER_DRAW);
-                }
-            }
-            if !indices.is_empty() {
+    for (style_group, banks) in groups.into_iter().enumerate() {
+        for (bank, indices) in banks {
+            for indices in indices.chunks(MAX_INSTANCES_PER_DRAW) {
                 batches.push(upload_draw_batch(
                     gl,
                     scene,
                     textures,
                     bank,
                     style_group,
-                    &indices,
+                    indices,
                 )?);
             }
         }

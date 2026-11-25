@@ -243,7 +243,7 @@ struct ProgressivePlaneFetchPolicy {
 const MAX_FULL_CHUNK_OVERFETCH: u64 = 4;
 
 impl ProgressivePlaneFetchPolicy {
-    const SHARED: Self = Self { concurrency: 4 };
+    const SHARED: Self = Self { concurrency: 8 };
     fn count(self, available: usize, limit: Option<usize>) -> usize {
         limit.unwrap_or(available).min(available)
     }
@@ -363,14 +363,21 @@ pub(in crate::app) fn progressive_raw_plane_tiles(
         .cloned()
         .collect::<Vec<_>>();
     let mut labels = Vec::new();
+    // Keyed lookup: a linear scan per tile was quadratic in the tile count (~40 s of a
+    // 23-instance view load).
+    let mut positions = HashMap::with_capacity(intensity.len());
+    for (index, tile) in intensity.iter().enumerate() {
+        positions.entry(tile.key.clone()).or_insert(index);
+    }
     for tile in preferred {
         if matches!(tile.values, RawTextureValues::Label(_)) {
             labels.push(tile.clone());
-        } else if let Some(existing) = intensity.iter_mut().find(|old| old.key == tile.key) {
+        } else if let Some(&index) = positions.get(&tile.key) {
             // Exact cache identities represent the same scalar footprint. Replacing instead of
             // appending prevents opacity/LUT blending the same source values twice.
-            *existing = tile.clone();
+            intensity[index] = tile.clone();
         } else {
+            positions.insert(tile.key.clone(), intensity.len());
             intensity.push(tile.clone());
         }
     }

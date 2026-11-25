@@ -42,7 +42,7 @@ async fn next_animation_frame() {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 const RAW_FIRST_BATCH_CHUNKS: usize = 4;
-const RAW_BULK_BATCH_CHUNKS: usize = 64;
+const RAW_BULK_BATCH_CHUNKS: usize = 256;
 /// Fetch passes without new tiles after which a pane stops acquiring (see the fetch loop).
 const RAW_MAX_STALLED_PASSES: u32 = 8;
 /// Wait before retrying a stalled pane.
