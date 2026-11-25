@@ -32,8 +32,10 @@ server_args=(
   --job-output-root teresa=/husky/otherdataset/teresa \
   --job-cpus-per-node 8 \
   --job-max-memory-per-node 34359738368 \
-  --palace-cpu-cache-bytes 4294967296 \
+  --palace-cpu-cache-bytes 34359738368 \
   --palace-gpu-cache-bytes 4294967296 \
+  --palace-gpu-cache-max-bytes 6442450944 \
+  --source-cache-bytes 8589934592 \
   --palace-device 0
 )
 
