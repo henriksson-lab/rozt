@@ -158,7 +158,23 @@ pub(crate) async fn rescan_datasets_impl(
             .collect::<HashMap<_, _>>();
         let mut changed_roots = HashSet::new();
         let mut changed_datasets = Vec::new();
-        let old_publications = publication_signatures(&old_datasets, &old_catalog.fingerprints);
+        // The snapshot restored at startup has no fingerprints. Treating that absence as a
+        // metadata change evicted and version-bumped every dataset on the first scan after each
+        // restart, so every shared view (pinned to the previous versions) failed its restore with
+        // "source revision changed". A missing old fingerprint means "not computed yet": compare
+        // such roots by path only. Metadata edited while the server was down still changes the
+        // source revision, which includes the metadata hash.
+        let old_fingerprints = old_datasets
+            .keys()
+            .filter_map(|name| {
+                old_catalog
+                    .fingerprints
+                    .get(name)
+                    .or_else(|| fingerprints.get(name))
+                    .map(|fingerprint| (name.clone(), fingerprint.clone()))
+            })
+            .collect::<HashMap<_, _>>();
+        let old_publications = publication_signatures(&old_datasets, &old_fingerprints);
         let new_publications = publication_signatures(&datasets, &fingerprints);
         for identity in old_publications
             .keys()
