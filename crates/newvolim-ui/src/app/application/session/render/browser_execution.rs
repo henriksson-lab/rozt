@@ -14,7 +14,7 @@ use crate::app::services::{
     chunk_transport::fetch_chunks,
     http_client::{get_route, get_route_bytes, post_route},
     measurement_store::{MeasurementCommand, MeasurementDomainStore, ObjectMarkerCacheKey},
-    render_store::{RenderStore, CHUNK_CACHE_WORDS},
+    render_store::{chunk_cache_words, RenderStore},
 };
 use crate::dataset_workspace::DatasetTabId;
 use crate::lifecycle::RequestToken;
@@ -122,7 +122,7 @@ impl BrowserFrameExecution {
         let cache = self
             .render
             .chunk_cache()
-            .unwrap_or_else(|| ChunkCache::new(CHUNK_CACHE_WORDS));
+            .unwrap_or_else(|| ChunkCache::new(chunk_cache_words()));
         let mut client = ClientResidency::new(plan, &ray_words, cache)?;
         // Filled imported surfaces belong in the ray march: volume in front attenuates them and
         // they attenuate volume behind. Other primitives remain screen overlays.

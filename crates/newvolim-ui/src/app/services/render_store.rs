@@ -21,8 +21,18 @@ use crate::app::core::render_policy::INTERACTION_SCALE_RANGE;
 use crate::app::services::socket::Socket;
 use crate::scene_requests::{SceneMutation, SceneMutationTicket};
 
-/// The browser renderer's decoded scene cache, retained across camera moves.
-pub(in crate::app) const CHUNK_CACHE_WORDS: usize = 64 * 1024 * 1024;
+/// Words of the browser's raw source-chunk cache (3D residency and warped 2D boxes), retained
+/// across camera moves. Sized by the client cache profile (`rozt.cacheProfile`).
+pub(in crate::app) fn chunk_cache_words() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::client_cache_budget::block_cache_words()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        64 * 1024 * 1024
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::app) struct CachedVolumeFrame {
@@ -852,7 +862,7 @@ impl RenderStore {
             interaction: InteractionTelemetry::new(),
             nodes: PresentationNodes::new(),
             chunk_cache: StoredValue::new(Some(newvolim_residency::ChunkCache::new(
-                CHUNK_CACHE_WORDS,
+                chunk_cache_words(),
             ))),
             browser_status: RwSignal::new(BrowserRendererStatus::Idle),
             browser_presented_key: RwSignal::new(None),
@@ -909,7 +919,7 @@ impl RenderStore {
         self.invalidation.settings_inflight.set_value(false);
         self.invalidation.settings_dirty.set_value(None);
         self.chunk_cache
-            .set_value(Some(newvolim_residency::ChunkCache::new(CHUNK_CACHE_WORDS)));
+            .set_value(Some(newvolim_residency::ChunkCache::new(chunk_cache_words())));
     }
 }
 
