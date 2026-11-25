@@ -466,10 +466,11 @@ pub(in crate::app) struct RawPlaneController {
     last_input: StoredValue<Option<RawPlaneIdentity>, LocalStorage>,
     semantic_scene: StoredValue<SemanticFrontBuilding<RawPlaneSemantic>, LocalStorage>,
     active_stream: StoredValue<Option<ActiveSourceStream>, LocalStorage>,
-    /// A new-cut acquisition still in its cache-only first build. A newer cut of the same plane
-    /// does not cancel it: it finishes and presents ("latest completed wins"), then the newest
+    /// A new-cut acquisition in flight. A newer cut of the same plane does not cancel it: it
+    /// finishes (fetching what it lacks) and presents ("latest completed wins"), then the newest
     /// pending cut starts. Cancelling instead meant that scrubbing a slider, with one input per
-    /// frame, never completed a build until the scrub stopped.
+    /// frame, never completed a build until the scrub stopped. An acquisition that stalls
+    /// (its working set does not fit the caches) hands over to the pending cut instead.
     scrub_inflight: StoredValue<Option<RawPlaneIdentity>, LocalStorage>,
     scrub_pending: StoredValue<Option<PendingRawPlaneRender>, LocalStorage>,
     status: RwSignal<Option<RawPlaneLoadStatus>>,
@@ -914,13 +915,15 @@ impl RawPlaneController {
                     return;
                 }
             }
-            if hand_off() || !self.pane_session.accepts(token, &identity) {
+            if !self.pane_session.accepts(token, &identity) {
+                hand_off();
                 return;
             }
             if !(has_fallback && same_cut_fallback) {
                 gloo_timers::future::TimeoutFuture::new(PLANE_FETCH_SETTLE_MS).await;
             }
             if !self.pane_session.accepts(token, &identity) {
+                hand_off();
                 return;
             }
             let mut batch_chunks = RAW_FIRST_BATCH_CHUNKS;
@@ -946,15 +949,35 @@ impl RawPlaneController {
                 )
                 .await;
                 if !self.pane_session.accepts(token, &identity) {
+                    hand_off();
                     return;
                 }
                 let (width, height, tiles, desired, complete) = match result {
                     Ok(value) => value,
                     Err(message) => {
                         self.fail(token, &identity, message);
+                        hand_off();
                         return;
                     }
                 };
+                // A newer scrub cut is waiting: hand over once this acquisition stops making
+                // progress (its working set does not fit), rather than retrying indefinitely.
+                let missing = crate::app::services::raw_plane_pipeline::last_warp_missing();
+                let progressed = tiles.len() > best_tiles || missing < fewest_missing;
+                if progressed {
+                    best_tiles = best_tiles.max(tiles.len());
+                    fewest_missing = fewest_missing.min(missing);
+                    stalled_passes = 0;
+                } else {
+                    stalled_passes += 1;
+                }
+                if !complete
+                    && stalled_passes >= RAW_MAX_STALLED_PASSES
+                    && self.scrub_pending.with_value(Option::is_some)
+                {
+                    hand_off();
+                    return;
+                }
                 let draw_tiles =
                     progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, complete);
                 if holding_front
@@ -972,6 +995,7 @@ impl RawPlaneController {
                     presentation.present(width, height, &draw_tiles, &desired_scene_tag, true)
                 {
                     self.fail(token, &identity, message);
+                    hand_off();
                     return;
                 }
                 self.presented_semantic_scene(&semantic);
@@ -981,15 +1005,8 @@ impl RawPlaneController {
                 }
                 if complete {
                     self.accept_complete(token, identity, tiles, desired, &draw_cache);
+                    hand_off();
                     return;
-                }
-                let missing = crate::app::services::raw_plane_pipeline::last_warp_missing();
-                if tiles.len() > best_tiles || missing < fewest_missing {
-                    best_tiles = best_tiles.max(tiles.len());
-                    fewest_missing = fewest_missing.min(missing);
-                    stalled_passes = 0;
-                } else {
-                    stalled_passes += 1;
                 }
                 self.accept_progress(token, identity.clone(), tiles, &draw_tiles, &draw_cache);
                 progressive_fallback = Some(draw_tiles);
@@ -1000,6 +1017,7 @@ impl RawPlaneController {
                     fewest_missing = u64::MAX;
                     gloo_timers::future::TimeoutFuture::new(RAW_STALL_BACKOFF_MS).await;
                     if !self.pane_session.accepts(token, &identity) {
+                        hand_off();
                         return;
                     }
                 }
