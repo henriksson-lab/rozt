@@ -22,7 +22,8 @@ thread_local! {
     static ACQUISITION_PINS: std::cell::RefCell<std::collections::HashMap<Plane, Vec<AcquisitionPin>>> =
         Default::default();
 }
-const FETCH_BATCH: usize = 16;
+/// Raw chunks fetched per warp pass, nearest the viewport centre first across all instances.
+const FETCH_BATCH: usize = 64;
 
 thread_local! {
     /// |D| tint in micrometres per full colour; 0 disables. A presentation-only uniform.
@@ -378,6 +379,12 @@ async fn build_inner(
                 else {
                     continue;
                 };
+                // Chunks absent on disk are zero fill: no box to fetch, crop or draw.
+                if layer.occupancy.as_ref().is_some_and(|occupancy| {
+                    !occupancy.may_hold_data(channel.source_index, planned.chunk_xyz)
+                }) {
+                    continue;
+                }
                 let request = ChunkRequest {
                     layer_id: layer.layer_id,
                     source: layer.source.clone(),
@@ -399,7 +406,11 @@ async fn build_inner(
                 let cached = state.cache.0.borrow_mut().get_cloned(&key).is_some();
                 if !cached && !blocks.contains(&request) && seen.insert(ChunkCache::key(&request))
                 {
-                    needed.push(request.clone());
+                    let [h0, v0, h1, v1] = planned.pane_bounds;
+                    let centre = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+                    let priority = ((h0 + h1) * 0.5 - centre[0]).powi(2)
+                        + ((v0 + v1) * 0.5 - centre[1]).powi(2);
+                    needed.push((priority, request.clone()));
                 }
                 let window = state
                     .windows
@@ -424,6 +435,12 @@ async fn build_inner(
             }
         }
     }
+    // Centre-first across instances: per-layer order starved the instances listed last.
+    needed.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let needed = needed
+        .into_iter()
+        .map(|(_, request)| request)
+        .collect::<Vec<_>>();
     let needed_count = needed.len();
     let mut requested = 0usize;
     if fetch_missing && !needed.is_empty() {

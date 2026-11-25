@@ -31,7 +31,7 @@ pub use renderer_context_disabled::PortableRendererContext;
 
 pub(crate) use chunks::{portable_dtype_width, portable_scalar_type};
 pub use chunks::{
-    ChunkTransportBudget, LoadedLocalChunk, LocalChunkAddress, LocalLayerChunkPlan,
+    chunk_occupancy, ChunkTransportBudget, LoadedLocalChunk, LocalChunkAddress, LocalLayerChunkPlan,
     LocalLayerRenderRequest, NativeChunkScalar, SpatialChunkRegion,
 };
 

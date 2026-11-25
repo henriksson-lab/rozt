@@ -100,6 +100,67 @@ pub struct SourcePlanLayer {
     #[serde(default = "identity_voxel_to_world")]
     pub voxel_to_world: [[f64; 4]; 3],
     pub channels: Vec<SourcePlanChannel>,
+    /// Which chunks of this level exist on disk. Absent chunks hold the array's fill value, which
+    /// is zero whenever this is present, so they are neither requested nor drawn. `None` when
+    /// unknown (sharded or non-zero fill), in which case every chunk is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupancy: Option<SourceChunkOccupancy>,
+}
+
+/// Chunk occupancy of one source level: per channel a bitset over the XYZ chunk grid
+/// (`x + nx * (y + ny * z)`, 32 chunks per word) and the inclusive chunk bounds of what exists.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceChunkOccupancy {
+    pub counts_xyz: [u32; 3],
+    pub channels: Vec<ChannelChunkOccupancy>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelChunkOccupancy {
+    pub source_index: u32,
+    pub present: Vec<u32>,
+    /// `[minimum, maximum]` chunk coordinates (inclusive) of the present chunks; `None` when the
+    /// channel has no chunk on disk at all.
+    pub bounds: Option<[[u32; 3]; 2]>,
+}
+
+impl SourceChunkOccupancy {
+    /// Whether a chunk may hold non-fill data. Unknown channels and coordinates count as present.
+    pub fn may_hold_data(&self, source_index: u32, chunk_xyz: [u32; 3]) -> bool {
+        let Some(channel) = self
+            .channels
+            .iter()
+            .find(|channel| channel.source_index == source_index)
+        else {
+            return true;
+        };
+        let [nx, ny, nz] = self.counts_xyz;
+        let [x, y, z] = chunk_xyz;
+        if x >= nx || y >= ny || z >= nz {
+            return true;
+        }
+        let index = x as usize + nx as usize * (y as usize + ny as usize * z as usize);
+        channel
+            .present
+            .get(index / 32)
+            .is_none_or(|word| word & (1 << (index % 32)) != 0)
+    }
+
+    /// Whether any chunk of the channel intersects the inclusive chunk box `[minimum, maximum]`.
+    pub fn may_intersect(&self, source_index: u32, minimum: [u32; 3], maximum: [u32; 3]) -> bool {
+        let Some(channel) = self
+            .channels
+            .iter()
+            .find(|channel| channel.source_index == source_index)
+        else {
+            return true;
+        };
+        channel.bounds.is_some_and(|[low, high]| {
+            (0..3).all(|axis| low[axis] <= maximum[axis] && minimum[axis] <= high[axis])
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

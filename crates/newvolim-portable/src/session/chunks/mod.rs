@@ -2,10 +2,12 @@
 
 mod io;
 mod model;
+mod occupancy;
 mod plans;
 mod session;
 
 pub use io::DatasetPixels;
+pub use occupancy::chunk_occupancy;
 pub(in crate::session) use model::portable_words;
 #[cfg(test)]
 pub(in crate::session) use model::{

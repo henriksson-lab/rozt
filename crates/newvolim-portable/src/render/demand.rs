@@ -167,6 +167,14 @@ pub fn source_chunk_plan_only(
                 });
                 [basis[0], basis[1], basis[2], origin[row]]
             });
+            let occupancy = crate::session::chunk_occupancy(
+                &request.source,
+                &channels
+                    .iter()
+                    .map(|channel| channel.source_index)
+                    .collect::<Vec<_>>(),
+                &identity.source_revision,
+            );
             Ok(newvolim_residency::SourcePlanLayer {
                 layer_id: request.layer.layer_id.0,
                 source: identity,
@@ -182,6 +190,7 @@ pub fn source_chunk_plan_only(
                     request.source.spatial_chunk_shape(axis) as u32
                 }),
                 voxel_to_world,
+                occupancy,
                 channels,
             })
         })

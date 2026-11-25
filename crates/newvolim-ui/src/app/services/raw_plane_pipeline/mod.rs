@@ -848,6 +848,12 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                             ) {
                                 continue;
                             }
+                            // Chunks absent on disk are zero fill: nothing to fetch or draw.
+                            if layer.occupancy.as_ref().is_some_and(|occupancy| {
+                                !occupancy.may_hold_data(channel.source_index, xyz)
+                            }) {
+                                continue;
+                            }
                             let request = RawChunkRequest {
                                 source: newvolim_residency::ChunkRequest {
                                     layer_id: layer.layer_id,

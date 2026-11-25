@@ -169,8 +169,8 @@ pub use render::movie::{
 };
 pub use render::plates::{PlateDetail, PlateField, PlateTrackingResult, PlateWell};
 pub use render::scene::{
-    PlanChannel, PlanLayer, RayCamera, ScenePlan, ScenePlanParameters, ScenePlanRequest,
-    SourcePlan, SourcePlanChannel, SourcePlanLayer,
+    ChannelChunkOccupancy, PlanChannel, PlanLayer, RayCamera, ScenePlan, ScenePlanParameters,
+    ScenePlanRequest, SourceChunkOccupancy, SourcePlan, SourcePlanChannel, SourcePlanLayer,
 };
 pub use render::segment::{
     SegmentDetachRequest, SegmentInfo, SegmentMapEdit, SegmentMapEditResponse, SegmentMapStatus,
