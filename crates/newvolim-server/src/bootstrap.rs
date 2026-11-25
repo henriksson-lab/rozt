@@ -607,8 +607,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         crate::jobs::application::store_service::JobApplicationStore::new(jobs.clone())
             .publication_coordinator()
             .subscribe();
-    let pixel_cache_capacity = (maximum_memory / 4).min(512 * 1024 * 1024);
-    let pixels = DatasetPixels::new(maximum_memory, pixel_cache_capacity);
+    let pixel_cache_capacity = if args.source_cache_bytes == 0 {
+        (maximum_memory / 4).min(512 * 1024 * 1024)
+    } else {
+        args.source_cache_bytes
+    };
+    // The cache is admitted against this budget; keep room for job pixel reads beside it.
+    let pixels = DatasetPixels::new(
+        maximum_memory.max(pixel_cache_capacity.saturating_mul(2)),
+        pixel_cache_capacity,
+    );
     let sam_masks = match &state_root {
         Some(root) => SamMaskStore::open(root.join("sam-work-areas"))?,
         None => SamMaskStore::default(),

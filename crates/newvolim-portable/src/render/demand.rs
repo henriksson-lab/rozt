@@ -382,6 +382,88 @@ pub fn layer_chunk_native(
     source_index: u32,
     chunks_xyz: &[Xyz<u32>],
 ) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    layer_chunk_native_shared(session, layer_id, level, source_index, chunks_xyz).map(
+        |(scalar, chunks)| {
+            (
+                scalar,
+                chunks.iter().map(|bytes| bytes.as_ref().clone()).collect(),
+            )
+        },
+    )
+}
+
+/// The `/chunks` reply body for the named chunks, in request order: per chunk a little-endian
+/// `u32` word count, then its words (each scalar widened to `u32`, X fastest). Equal to framing
+/// [`layer_chunk_words`], but written straight from the cached native bytes without building
+/// intermediate word vectors.
+pub fn layer_chunk_words_le_bytes(
+    session: &LocalSession,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    chunks_xyz: &[Xyz<u32>],
+) -> Result<Vec<u8>, String> {
+    use crate::session::NativeChunkScalar;
+    if chunks_xyz.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (scalar, chunks) =
+        layer_chunk_native_shared(session, layer_id, level, source_index, chunks_xyz)?;
+    let width = scalar.bytes();
+    let mut total = 0_usize;
+    for bytes in &chunks {
+        if !bytes.len().is_multiple_of(width) {
+            return Err(format!(
+                "native {scalar:?} chunk has {} incomplete bytes",
+                bytes.len()
+            ));
+        }
+        total = (bytes.len() / width)
+            .checked_mul(4)
+            .and_then(|words| words.checked_add(4))
+            .and_then(|words| total.checked_add(words))
+            .ok_or("chunk reply size overflows usize")?;
+    }
+    let mut out = vec![0_u8; total];
+    let mut at = 0_usize;
+    for bytes in &chunks {
+        let count = bytes.len() / width;
+        let count_word = u32::try_from(count).map_err(|_| "chunk word count exceeds u32")?;
+        out[at..at + 4].copy_from_slice(&count_word.to_le_bytes());
+        at += 4;
+        let target = &mut out[at..at + count * 4];
+        match scalar {
+            NativeChunkScalar::U8 => {
+                for (word, &value) in target.chunks_exact_mut(4).zip(bytes.iter()) {
+                    word[0] = value;
+                }
+            }
+            NativeChunkScalar::U16 => {
+                for (word, value) in target.chunks_exact_mut(4).zip(bytes.chunks_exact(2)) {
+                    word[0] = value[0];
+                    word[1] = value[1];
+                }
+            }
+            NativeChunkScalar::U32 | NativeChunkScalar::F32 => target.copy_from_slice(bytes),
+        }
+        at += count * 4;
+    }
+    Ok(out)
+}
+
+fn layer_chunk_native_shared(
+    session: &LocalSession,
+    layer_id: u64,
+    level: u32,
+    source_index: u32,
+    chunks_xyz: &[Xyz<u32>],
+) -> Result<
+    (
+        crate::session::NativeChunkScalar,
+        Vec<std::sync::Arc<Vec<u8>>>,
+    ),
+    String,
+> {
     if chunks_xyz.is_empty() {
         return Err("native chunk request is empty".into());
     }
@@ -415,12 +497,6 @@ pub fn layer_chunk_native(
             source_index,
             &indices,
         )
-        .map(|(scalar, chunks)| {
-            (
-                scalar,
-                chunks.iter().map(|bytes| bytes.as_ref().clone()).collect(),
-            )
-        })
         .map_err(|error| error.to_string())
 }
 

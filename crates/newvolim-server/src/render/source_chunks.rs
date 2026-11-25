@@ -17,7 +17,7 @@ use axum::body::{Body, Bytes};
 use http_body::{Frame, SizeHint};
 use newvolim_portable::{
     render::demand::{
-        layer_chunk_native_plane, layer_chunk_native_plane_regions, layer_chunk_words,
+        layer_chunk_native_plane, layer_chunk_native_plane_regions, layer_chunk_words_le_bytes,
     },
     session::{LocalSession, NativeChunkScalar},
 };
@@ -272,6 +272,16 @@ impl<T> AdmittedSourceBatch<T> {
     }
 }
 
+impl AdmittedSourceBatch<Vec<u8>> {
+    /// A batch whose value already is the response body.
+    pub fn into_body_bytes(self) -> AdmittedSourceBytes {
+        AdmittedSourceBytes {
+            bytes: self.value,
+            lease: self._lease,
+        }
+    }
+}
+
 impl AdmittedSourceBytes {
     /// The body stream retains admission after yielding its data frame and releases it only when
     /// Hyper polls completion or drops the body. Response buffering therefore remains inside the
@@ -515,6 +525,19 @@ impl ChunkScheduler {
     }
 }
 
+/// Phase times of one `/chunks` batch, reported to the browser as `Server-Timing`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WordsTiming {
+    /// Scheduling, source validation, byte admission and single-flight locks.
+    pub(crate) admit_ms: f64,
+    /// Of `admit_ms`: scheduling and source validation.
+    pub(crate) prepare_ms: f64,
+    /// Of `admit_ms`: chunk planning and byte admission (the rest is single-flight waiting).
+    pub(crate) budget_ms: f64,
+    /// Cached read, XYZ reorder and widening to words.
+    pub(crate) read_ms: f64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceSelector {
     pub layer_id: u64,
@@ -561,16 +584,10 @@ pub fn prepare(session: &mut LocalSession, selector: &SourceSelector) -> Result<
     session
         .set_timepoint(selector.source.timepoint)
         .map_err(|error| error.to_string())?;
-    let source = session
-        .layer_channels()
-        .into_iter()
-        .find(|layer| layer.layer_id == selector.layer_id)
+    let channels = session
+        .image_layer_channel_count(newvolim_scene::LayerId(selector.layer_id))
         .ok_or("chunk source instance is absent")?;
-    if !source
-        .channels
-        .iter()
-        .any(|channel| channel.source_index as u32 == selector.source_index)
-    {
+    if selector.source_index as usize >= channels {
         return Err("chunk source channel is absent".into());
     }
     let actual = session
@@ -601,7 +618,9 @@ impl SourceChunkService {
         &self,
         session: &mut LocalSession,
         request: &SceneChunksRequest,
-    ) -> Result<AdmittedSourceBatch<Vec<Vec<u32>>>, SourceChunkError> {
+        timing: &mut WordsTiming,
+    ) -> Result<AdmittedSourceBatch<Vec<u8>>, SourceChunkError> {
+        let started = Instant::now();
         validate_chunk_count(request.chunks.len()).map_err(SourceChunkError::Invalid)?;
         let selector = SourceSelector::from(request);
         let batch = self
@@ -615,11 +634,14 @@ impl SourceChunkService {
             )
             .map_err(SourceChunkError::scheduler)?;
         prepare(session, &selector).map_err(SourceChunkError::Invalid)?;
+        let prepared = Instant::now();
+        timing.prepare_ms = (prepared - started).as_secs_f64() * 1_000.0;
         let lease = admit_bytes(
             &self.state.admission,
             transport_budget(session, &selector, &request.chunks)
                 .map_err(SourceChunkError::Invalid)?,
         )?;
+        timing.budget_ms = prepared.elapsed().as_secs_f64() * 1_000.0;
         let flights = self
             .state
             .scheduler
@@ -635,14 +657,43 @@ impl SourceChunkService {
             .collect::<Result<Vec<_>, _>>()
             .map_err(SourceChunkError::Internal)?;
         batch.current().map_err(SourceChunkError::scheduler)?;
-        let value = layer_chunk_words(
-            session,
-            request.layer_id,
-            request.level,
-            request.source_index,
-            &request.chunks,
-        )
-        .map_err(SourceChunkError::Internal)?;
+        let read_started = Instant::now();
+        timing.admit_ms = (read_started - started).as_secs_f64() * 1_000.0;
+        // Chunks are independent: read, reorder and widen them on the decode pool, then frame
+        // them in request order.
+        let pool = &self.state.decode_pool;
+        let group_size = request
+            .chunks
+            .len()
+            .div_ceil(pool.current_num_threads())
+            .max(1);
+        let groups = pool
+            .install(|| {
+                request
+                    .chunks
+                    .par_chunks(group_size)
+                    .map(|group| {
+                        layer_chunk_words_le_bytes(
+                            session,
+                            request.layer_id,
+                            request.level,
+                            request.source_index,
+                            group,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(SourceChunkError::Internal)?;
+        let value = if groups.len() == 1 {
+            groups.into_iter().next().unwrap_or_default()
+        } else {
+            let mut value = Vec::with_capacity(groups.iter().map(Vec::len).sum());
+            for group in groups {
+                value.extend_from_slice(&group);
+            }
+            value
+        };
+        timing.read_ms = read_started.elapsed().as_secs_f64() * 1_000.0;
         Ok(AdmittedSourceBatch {
             value,
             _lease: lease,

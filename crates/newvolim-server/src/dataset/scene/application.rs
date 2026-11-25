@@ -1,7 +1,7 @@
 use crate::{
     dataset::imaging::apply_tile_recipe,
     render::{
-        source_chunks::{AdmittedSourceBytes, SourceChunkError, SourceChunkService},
+        source_chunks::{AdmittedSourceBytes, SourceChunkError, SourceChunkService, WordsTiming},
         validation::validate_render_extent,
     },
     scene_projection::scene_settings,
@@ -79,6 +79,18 @@ pub(crate) struct EncodedSourceChunks {
     pub(crate) source_ms: f64,
     pub(crate) encode_ms: f64,
     pub(crate) chunk_count: usize,
+}
+
+/// One `/chunks` reply and its server phase times (milliseconds): waiting for a blocking
+/// thread, session lookup, admission, and reading/encoding the chunks.
+pub(crate) struct EncodedSceneChunks {
+    pub(crate) body: AdmittedSourceBytes,
+    pub(crate) wait_ms: f64,
+    pub(crate) session_ms: f64,
+    pub(crate) admit_ms: f64,
+    pub(crate) prepare_ms: f64,
+    pub(crate) budget_ms: f64,
+    pub(crate) read_ms: f64,
 }
 
 #[derive(Clone)]
@@ -187,25 +199,34 @@ impl SceneApplication {
         dataset: String,
         root: PathBuf,
         request: SceneChunksRequest,
-    ) -> Result<AdmittedSourceBytes, SceneError> {
+    ) -> Result<EncodedSceneChunks, SceneError> {
+        let queued = Instant::now();
         let sessions = self.sessions.clone();
         let source_chunks = self.source_chunks.clone();
-        let batch = scoped_blocking(move || {
+        let (batch, timing) = scoped_blocking(move || {
+            let started = Instant::now();
+            let mut timing = WordsTiming::default();
             let mut session = sessions
                 .session_for(&dataset, &root)
                 .map_err(SceneError::internal)?;
-            source_chunks
-                .read_words(&mut session, &request)
-                .map_err(SceneError::source)
+            let session_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            let batch = source_chunks
+                .read_words(&mut session, &request, &mut timing)
+                .map_err(SceneError::source)?;
+            Ok::<_, SceneError>((batch, (started - queued, session_ms, timing)))
         })
         .await
         .map_err(|_| SceneError::task_failed("chunks"))??;
-        let mut bytes = Vec::new();
-        for words in &batch.value {
-            bytes.extend_from_slice(&(words.len() as u32).to_le_bytes());
-            bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
-        }
-        Ok(batch.into_bytes(bytes))
+        let (wait, session_ms, words) = timing;
+        Ok(EncodedSceneChunks {
+            body: batch.into_body_bytes(),
+            wait_ms: wait.as_secs_f64() * 1_000.0,
+            session_ms,
+            admit_ms: words.admit_ms,
+            prepare_ms: words.prepare_ms,
+            budget_ms: words.budget_ms,
+            read_ms: words.read_ms,
+        })
     }
 
     pub(crate) async fn source_chunks(

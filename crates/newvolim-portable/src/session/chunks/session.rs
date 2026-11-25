@@ -17,30 +17,14 @@ impl ChunkSessionView<'_> {
     /// Native-width X-fastest XYZ chunks from the shared decoded source cache.
     pub fn layer_chunk_native_cached(
         &self,
-        limits: LayerRenderLimits,
+        // Unused: chunk access resolves one source channel, independent of the render plan.
+        _limits: LayerRenderLimits,
         layer_id: LayerId,
         level: u32,
         channel: u32,
         chunk_indices: &[u32],
     ) -> Result<(NativeChunkScalar, Vec<Arc<Vec<u8>>>), SessionError> {
-        let requests = self.local_layer_render_requests(limits)?;
-        let levels = requests
-            .iter()
-            .map(|r| {
-                if r.layer.layer_id == layer_id {
-                    level
-                } else {
-                    0
-                }
-            })
-            .collect::<Vec<_>>();
-        let request = self
-            .local_layer_render_requests_at_levels(limits, &levels)?
-            .into_iter()
-            .find(|request| request.layer.layer_id == layer_id)
-            .ok_or_else(|| {
-                SessionError::LayerSource(format!("layer {} is not in the render plan", layer_id.0))
-            })?;
+        let request = self.local_layer_source_request_at_level(layer_id, level, channel)?;
         let source = &request.source;
         let scalar = native_chunk_scalar(&source.dtype)?;
         let counts: [u64; 3] = std::array::from_fn(|axis| {
@@ -59,13 +43,12 @@ impl ChunkSessionView<'_> {
                 ]
             })
             .collect::<Vec<_>>();
-        let plan = self.layer_chunk_plan_for_chunks_at_level(
-            limits,
-            layer_id,
-            level,
-            &coordinates,
-            4_096,
-        )?;
+        let plan = self
+            .chunk_plan_for_chunks(vec![request.clone()], &coordinates, 4_096)?
+            .pop()
+            .ok_or_else(|| {
+                SessionError::LayerSource("layer chunk planning produced no plan".into())
+            })?;
         let root = self.layer_dataset(layer_id)?.0.to_path_buf();
         let cache_publication = self
             .layers
@@ -203,22 +186,9 @@ impl ChunkSessionView<'_> {
         channel: u32,
         chunks_xyz: &[[u64; 3]],
     ) -> Result<ChunkTransportBudget, SessionError> {
-        let limits = LayerRenderLimits::new(usize::MAX, usize::MAX);
-        let requests = self.local_layer_render_requests(limits)?;
-        let levels = requests
-            .iter()
-            .map(|request| u32::from(request.layer.layer_id == layer_id) * level)
-            .collect::<Vec<_>>();
-        let request = self
-            .local_layer_render_requests_at_levels(limits, &levels)?
-            .into_iter()
-            .find(|request| request.layer.layer_id == layer_id)
-            .ok_or_else(|| {
-                SessionError::LayerSource(format!("layer {} is not in the render plan", layer_id.0))
-            })?;
+        let plan = self.source_chunk_plan_at_level(layer_id, level, channel, chunks_xyz, 4_096)?;
+        let request = &plan.request;
         let scalar = native_chunk_scalar(&request.source.dtype)?;
-        let plan =
-            self.layer_chunk_plan_for_chunks_at_level(limits, layer_id, level, chunks_xyz, 4_096)?;
         let mut decoded_bytes = 0_usize;
         // Both binary chunk routes carry a fixed envelope plus a per-chunk length record. Charge
         // a conservative common framing bound in addition to the widest scalar representation.

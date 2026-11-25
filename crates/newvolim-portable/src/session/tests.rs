@@ -14,7 +14,10 @@ use newvolim_scene::{
 use super::*;
 use super::{
     annotations::MAX_ANNOTATION_VERTICES,
-    chunks::{assemble_portable_xyz_tiles, linear_chunk_index, portable_words, portable_words_xyz},
+    chunks::{
+        assemble_portable_xyz_tiles, linear_chunk_index, portable_native_bytes_xyz, portable_words,
+        portable_words_xyz,
+    },
     open::VIRTUAL_SPATIAL_AXIS,
 };
 
@@ -1350,6 +1353,62 @@ fn portable_words_reorders_declared_non_xyz_storage_axes() {
     assert_eq!(assembled, vec![0, 4, 1, 5, 2, 6, 3, 7]);
     assert_eq!(dimensions, [2, 2, 2]);
     assert_eq!(origin, [0, 0, 0]);
+}
+
+#[test]
+fn native_xyz_bytes_match_word_reorder_for_every_axis_order() {
+    // Element-by-element reference: the word reorder, narrowed back to u16.
+    let orders: [(&[&str], [u32; 3]); 4] = [
+        (&["c", "z", "y", "x"], [3, 2, 1]),
+        (&["x", "z", "y"], [0, 2, 1]),
+        (&["y", "z", "x"], [2, 0, 1]),
+        (&["z", "x", "y"], [1, 2, 0]),
+    ];
+    for (axes, spatial_axes_xyz) in orders {
+        let extent: Vec<u64> = axes
+            .iter()
+            .map(|axis| match *axis {
+                "x" => 5,
+                "y" => 3,
+                "z" => 2,
+                _ => 1,
+            })
+            .collect();
+        let source = LocalOmeZarrSource {
+            root: "fixture".into(),
+            multiscale_index: 0,
+            level: 0,
+            array_path: "0".into(),
+            axes: axes.iter().map(|axis| (*axis).into()).collect(),
+            shape: extent.clone(),
+            chunk_shape: extent.clone(),
+            dtype: "uint16".into(),
+            chunk_key_encoding: LocalChunkKeyEncoding::V3Slash,
+            spatial_axes_xyz,
+            channel_axis: (axes[0] == "c").then_some(0),
+            time_axis: None,
+            timepoint: 0,
+        };
+        let address = LocalChunkAddress {
+            asset_path: "0/c/0/0/0".into(),
+            coordinates: vec![0; axes.len()],
+            channel: 0,
+            timepoint: 0,
+            spatial_chunk_xyz: [0, 0, 0],
+            logical_extent: extent,
+        };
+        let bytes = (0_u16..30).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let expected = portable_words_xyz(&bytes, &address, &source)
+            .unwrap()
+            .into_iter()
+            .flat_map(|word| (word as u16).to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            portable_native_bytes_xyz(&bytes, &address, &source, NativeChunkScalar::U16).unwrap(),
+            expected,
+            "axes {axes:?}"
+        );
+    }
 }
 
 #[test]

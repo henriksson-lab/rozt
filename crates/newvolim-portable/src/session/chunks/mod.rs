@@ -9,7 +9,7 @@ pub use io::DatasetPixels;
 pub(in crate::session) use model::portable_words;
 #[cfg(test)]
 pub(in crate::session) use model::{
-    assemble_portable_xyz_tiles, linear_chunk_index, portable_words_xyz,
+    assemble_portable_xyz_tiles, linear_chunk_index, portable_native_bytes_xyz, portable_words_xyz,
 };
 pub(crate) use model::{portable_dtype_width, portable_scalar_type};
 pub use model::{

@@ -32,7 +32,7 @@ use std::{
 pub use crate::render::demand::{
     demand_scene_plan, demand_scene_plan_only, full_level_scene_inputs_fitting, layer_chunk_native,
     layer_chunk_native_plane, layer_chunk_native_plane_regions, layer_chunk_words,
-    source_chunk_plan_only,
+    layer_chunk_words_le_bytes, source_chunk_plan_only,
 };
 pub use crate::render::demand_runtime::assemble::assemble_demand_scene;
 pub use crate::render::demand_runtime::execute::{

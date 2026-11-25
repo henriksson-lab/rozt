@@ -132,17 +132,34 @@ pub(crate) async fn browser_scene_chunks(
         ])
         .await
         .map_err(|message| CanonicalApiError::new(StatusCode::SERVICE_UNAVAILABLE, message))?;
-    let body = application(&state)
+    let encoded = application(&state)
         .scene_chunks(dataset, root, body)
         .await
-        .map_err(application_error)?
-        .into_body();
+        .map_err(application_error)?;
+    let server_timing = HeaderValue::try_from(format!(
+        "wait;dur={:.3}, session;dur={:.3}, admit;dur={:.3}, prepare;dur={:.3}, budget;dur={:.3}, read;dur={:.3}",
+        encoded.wait_ms,
+        encoded.session_ms,
+        encoded.admit_ms,
+        encoded.prepare_ms,
+        encoded.budget_ms,
+        encoded.read_ms,
+    ))
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not encode chunk timing header".to_owned(),
+        )
+    })?;
     BinaryRouteResponse::<endpoints::PortableChunks>::from_body_parts(
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        )],
-        body,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (HeaderName::from_static("server-timing"), server_timing),
+        ],
+        encoded.body.into_body(),
     )
 }
 

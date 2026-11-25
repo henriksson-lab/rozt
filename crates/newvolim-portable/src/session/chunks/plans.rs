@@ -265,6 +265,27 @@ impl ChunkSessionView<'_> {
         })
     }
 
+    /// One source channel's chunk plan at one level, for the browser chunk routes. Unlike
+    /// [`Self::layer_chunk_plan_for_chunks_at_level`] this resolves only the named layer and
+    /// channel: planning every layer of a 41-instance scene (and re-reading each layer's level
+    /// metadata) cost tens of milliseconds per request. Source access does not depend on display
+    /// visibility or enablement (see [`Self::local_layer_source_request_at_level`]).
+    pub fn source_chunk_plan_at_level(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+        channel: u32,
+        chunks_xyz: &[[u64; 3]],
+        max_chunk_addresses: usize,
+    ) -> Result<LocalLayerChunkPlan, SessionError> {
+        let request = self.local_layer_source_request_at_level(layer_id, level, channel)?;
+        self.chunk_plan_for_chunks(vec![request], chunks_xyz, max_chunk_addresses)?
+            .pop()
+            .ok_or_else(|| {
+                SessionError::LayerSource("layer chunk planning produced no plan".into())
+            })
+    }
+
     /// Plan an explicit chunk set against a chosen pyramid level.
     pub fn local_layer_chunk_plan_for_chunks_at_level(
         &self,

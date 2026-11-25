@@ -452,17 +452,29 @@ pub(in crate::session) fn portable_native_bytes_xyz(
     let axes = source
         .spatial_axes_xyz
         .map(|axis| (axis != VIRTUAL_SPATIAL_AXIS).then_some(axis as usize));
+    // Per-XYZ-axis element strides into the array-order chunk (0 for a virtual axis).
+    let xyz_strides: [usize; 3] =
+        std::array::from_fn(|xyz| axes[xyz].map_or(0, |axis| strides[axis]));
+    let [width_x, height_y, depth_z] = dimensions.map(|value| value as usize);
+    let spatial_only = width_x
+        .checked_mul(height_y)
+        .and_then(|count| count.checked_mul(depth_z))
+        == Some(expected);
+    // The common OME-Zarr layout (..., z, y, x) with unit C/T extents is already X-fastest XYZ.
+    if spatial_only && xyz_strides == [1, width_x, width_x * height_y] {
+        return Ok(bytes.to_vec());
+    }
     let mut result = Vec::with_capacity(expected * width);
-    for z in 0..dimensions[2] as usize {
-        for y in 0..dimensions[1] as usize {
-            for x in 0..dimensions[0] as usize {
-                let coordinate = [x, y, z];
-                let index: usize = axes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(xyz, axis)| axis.map(|axis| coordinate[xyz] * strides[axis]))
-                    .sum();
-                result.extend_from_slice(&bytes[index * width..(index + 1) * width]);
+    for z in 0..depth_z {
+        for y in 0..height_y {
+            let row = z * xyz_strides[2] + y * xyz_strides[1];
+            if xyz_strides[0] == 1 {
+                result.extend_from_slice(&bytes[row * width..(row + width_x) * width]);
+            } else {
+                for x in 0..width_x {
+                    let index = row + x * xyz_strides[0];
+                    result.extend_from_slice(&bytes[index * width..(index + 1) * width]);
+                }
             }
         }
     }

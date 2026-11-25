@@ -131,6 +131,47 @@ fn scene_step_fits_long_oblique_rays_without_coarsening_short_views() {
 /// read nothing from disk; a zoomed-out camera picks the level that fits without trying the
 /// ones that cannot, while a zoomed-in camera keeps the camera's level.
 #[test]
+fn chunk_words_le_bytes_frame_the_chunk_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chunked_two_level_store(
+        dir.path(),
+        [(256, 256, 96), (128, 128, 48)],
+        [1, 32, 64, 64],
+    );
+    let mut session = LocalSession::default();
+    session.open_local_omezarr(&root).unwrap();
+    session.prepare_default_portable_image_layer().unwrap();
+    let layer_id = session
+        .local_layer_render_requests(LayerRenderLimits::new(4, 4))
+        .unwrap()[0]
+        .layer
+        .layer_id;
+    // Includes the half-height last z chunk.
+    let chunks = [
+        Xyz::from([1, 1, 0]),
+        Xyz::from([0, 1, 1]),
+        Xyz::from([1, 0, 1]),
+    ];
+    let words = layer_chunk_words(&session, layer_id.0, 1, 0, &chunks).unwrap();
+    assert!(words
+        .iter()
+        .any(|chunk| chunk.iter().any(|&word| word != 0)));
+    let framed = words
+        .iter()
+        .flat_map(|words| {
+            std::iter::once(words.len() as u32)
+                .chain(words.iter().copied())
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        layer_chunk_words_le_bytes(&session, layer_id.0, 1, 0, &chunks).unwrap(),
+        framed
+    );
+}
+
+#[test]
 fn chunk_cache_serves_repeat_frames_and_level_choice_skips_levels_that_cannot_fit() {
     let dir = tempfile::tempdir().unwrap();
     // Level 0 is 256×256×96 = 6.3 M words, beyond the four pages (4.2 M); level 1 is

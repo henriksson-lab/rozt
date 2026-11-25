@@ -933,6 +933,18 @@ impl LocalSession {
 }
 
 impl LocalSession {
+    /// The number of source channels of one image layer, or `None` when the layer is absent or
+    /// not an image. A cheap check for request validation: [`Self::layer_channels`] summarises
+    /// every layer (cloning deformation fields and judging storage budgets), which cost ~0.1 s
+    /// per chunk request in a 41-instance scene.
+    pub fn image_layer_channel_count(&self, layer_id: LayerId) -> Option<usize> {
+        self.annotation_scene
+            .scene
+            .layer(layer_id)
+            .filter(|layer| layer.kind == newvolim_scene::LayerKind::Image)
+            .map(|layer| layer.channels.len())
+    }
+
     pub fn layer_channels(&self) -> Vec<LayerChannelSummary> {
         let transform = |value: LayerTransform| newvolim_protocol::LayerTransformValue {
             scale: value.scale,

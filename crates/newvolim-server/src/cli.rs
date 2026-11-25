@@ -26,6 +26,11 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 0_u64)]
     pub(crate) palace_gpu_cache_max_bytes: u64,
 
+    /// Bytes of decoded source chunks kept for the browser chunk routes (2D planes and warp
+    /// boxes, 3D client residency). 0 = a quarter of `--job-max-memory-per-node`, at most 512 MiB.
+    #[arg(long, default_value_t = 0_u64)]
+    pub(crate) source_cache_bytes: u64,
+
     /// Maximum number of Palace dataset operator graphs retained by the render worker.
     #[arg(long, default_value_t = 32)]
     pub(crate) palace_cached_datasets: usize,
