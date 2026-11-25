@@ -813,6 +813,15 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         maximum[h_axis] = source_bounds[2].saturating_sub(1) / chunks[h_axis];
         maximum[v_axis] = source_bounds[3].saturating_sub(1) / chunks[v_axis];
         maximum[cut_axis] = minimum[cut_axis];
+        // Cull instances with no stored chunk in the visible slab before enumerating chunks.
+        if layer.occupancy.as_ref().is_some_and(|occupancy| {
+            layer
+                .channels
+                .iter()
+                .all(|channel| !occupancy.may_intersect(channel.source_index, minimum, maximum))
+        }) {
+            continue;
+        }
         let counts = std::array::from_fn::<_, 3, _>(|axis| dims[axis].div_ceil(chunks[axis]));
         let visible_area = u64::from(source_bounds[2] - source_bounds[0])
             * u64::from(source_bounds[3] - source_bounds[1]);
