@@ -577,11 +577,14 @@ After (9876, same harness):
 | plain `sv_555d77b6...`, before | 2,759 `source-chunks` | 73 MB / 2.3 MB | 227 s | |
 | plain, after | | | renders; final 3D frame in 5.2 s server time | final frame |
 
-Known issue, not fixed: the first page load right after a server restart can stay at "Image
-display state applied" with no panes. The catalogue's provisional (empty-fingerprint) authority
-is upgraded by the first image descriptor; the shared view is then applied and layout readiness
-is dispatched (`raf accepts=true` in a debug build), yet the panes do not mount. A second load
-works. Reproduced on a fresh test server every time.
+Fixed afterwards: the first page load right after a server restart stayed at "Image display
+state applied" with no panes. The catalogue's provisional (empty-fingerprint) authority is
+upgraded by the first image descriptor to a new owner under the same catalogue key; the
+workspace components were keyed on the key only and kept reading the provisional owner's
+runtime, so the layout readiness set on the exact owner never showed. A debug build logged the
+readiness on store 1620 while the workspace read store 922. The workspace now also depends on an
+owner generation; a fresh test server opened the 41-instance view on the first load (last 2D
+chunk at 9.9 s).
 
 Palace (palace-dev `e6b3142` .. `1f71baa`: per-source constant-brick tables, byte-bounded feedback
 rounds, LOD pressure, preview deadline) is committed but not deployed: on a CPU-Vulkan test
