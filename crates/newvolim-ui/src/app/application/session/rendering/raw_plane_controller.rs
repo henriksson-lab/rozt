@@ -891,6 +891,7 @@ impl RawPlaneController {
                             true,
                         ) {
                             self.fail(token, &identity, message);
+                            hand_off();
                             return;
                         }
                         self.accept_progress(
