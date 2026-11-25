@@ -105,6 +105,20 @@ impl RawPlaneIdentity {
         self.cut == previous.cut
     }
 
+    /// The next cut of a slice scrub over `inflight`: only the cut differs (same plane, source,
+    /// display content, level and viewport).
+    fn continues_scrub_of(&self, inflight: &Self) -> bool {
+        !self.same_cut(inflight)
+            && self.accepts_visual_fallback(inflight)
+            && self.level == inflight.level
+            && self.pane_size == inflight.pane_size
+            && self.zoom == inflight.zoom
+            && self.focus_in_plane == inflight.focus_in_plane
+            && self.batch_generation == inflight.batch_generation
+            && self.render_client == inflight.render_client
+            && self.interaction_active == inflight.interaction_active
+    }
+
     fn accepts_label_fallback(&self, previous: &Self) -> bool {
         self.same_cut(previous) && self.display_key.same_label_content(&previous.display_key)
     }
@@ -452,7 +466,38 @@ pub(in crate::app) struct RawPlaneController {
     last_input: StoredValue<Option<RawPlaneIdentity>, LocalStorage>,
     semantic_scene: StoredValue<SemanticFrontBuilding<RawPlaneSemantic>, LocalStorage>,
     active_stream: StoredValue<Option<ActiveSourceStream>, LocalStorage>,
+    /// A new-cut acquisition still in its cache-only first build. A newer cut of the same plane
+    /// does not cancel it: it finishes and presents ("latest completed wins"), then the newest
+    /// pending cut starts. Cancelling instead meant that scrubbing a slider, with one input per
+    /// frame, never completed a build until the scrub stopped.
+    scrub_inflight: StoredValue<Option<RawPlaneIdentity>, LocalStorage>,
+    scrub_pending: StoredValue<Option<PendingRawPlaneRender>, LocalStorage>,
     status: RwSignal<Option<RawPlaneLoadStatus>>,
+}
+
+/// The newest cut that arrived while a scrub acquisition was in flight.
+struct PendingRawPlaneRender {
+    state: RawPlaneState,
+    plane: Plane,
+    cut: u32,
+    pane_size: [u32; 2],
+    presentation: RawPlanePresentationPort,
+}
+
+/// Clears the in-flight scrub marker however its acquisition task ends.
+struct ScrubInflightGuard {
+    controller: RawPlaneController,
+    identity: RawPlaneIdentity,
+}
+
+impl Drop for ScrubInflightGuard {
+    fn drop(&mut self) {
+        let _ = self.controller.scrub_inflight.try_update_value(|inflight| {
+            if inflight.as_ref() == Some(&self.identity) {
+                *inflight = None;
+            }
+        });
+    }
 }
 
 impl RawPlaneController {
@@ -464,6 +509,8 @@ impl RawPlaneController {
             last_input: StoredValue::new_local(None),
             semantic_scene: StoredValue::new_local(SemanticFrontBuilding::default()),
             active_stream: StoredValue::new_local(None),
+            scrub_inflight: StoredValue::new_local(None),
+            scrub_pending: StoredValue::new_local(None),
             status: RwSignal::new(None),
         }
     }
@@ -539,6 +586,23 @@ impl RawPlaneController {
         if self.last_input.get_value().as_ref() == Some(&identity) {
             return;
         }
+        if self.scrub_inflight.with_value(|inflight| {
+            inflight
+                .as_ref()
+                .is_some_and(|inflight| identity.continues_scrub_of(inflight))
+        }) {
+            // Do not cancel the in-flight cut; it presents first and then starts this one.
+            self.last_input.set_value(Some(identity));
+            self.scrub_pending.set_value(Some(PendingRawPlaneRender {
+                state,
+                plane,
+                cut,
+                pane_size,
+                presentation,
+            }));
+            return;
+        }
+        self.scrub_pending.set_value(None);
         let desired_scene_tag = identity.scene_tag();
         self.last_input.set_value(Some(identity.clone()));
         let semantic = RawPlaneSemantic(identity.clone());
@@ -714,7 +778,35 @@ impl RawPlaneController {
         };
         let token = self.pane_session.request(identity.clone(), "webgl-plane");
         let cancellation = self.pane_session.begin();
+        let new_cut = !(has_fallback && same_cut_fallback);
+        let scrub_guard = new_cut.then(|| {
+            self.scrub_inflight.set_value(Some(identity.clone()));
+            ScrubInflightGuard {
+                controller: self,
+                identity: identity.clone(),
+            }
+        });
         spawn_local(async move {
+            let mut scrub_guard = scrub_guard;
+            // Ends this cut's scrub phase; when a newer cut waited for it, start that one and
+            // report true (this task then stops: its cut is no longer the latest).
+            let mut hand_off = move || {
+                if scrub_guard.take().is_none() {
+                    return false;
+                }
+                let Some(next) = self.scrub_pending.try_update_value(Option::take).flatten() else {
+                    return false;
+                };
+                self.last_input.set_value(None);
+                self.render(
+                    next.state,
+                    next.plane,
+                    next.cut,
+                    next.pane_size,
+                    next.presentation,
+                );
+                true
+            };
             let draw_cache = state.cache.clone();
             let resident = |key: &RawTextureKey| presentation.texture_resident(key);
             let retrying = || {
@@ -742,6 +834,7 @@ impl RawPlaneController {
                 // any planning starts.
                 next_animation_frame().await;
                 if !self.pane_session.accepts(token, &identity) {
+                    hand_off();
                     return;
                 }
             }
@@ -776,9 +869,13 @@ impl RawPlaneController {
                         }
                         Err(message) => self.fail(token, &identity, message),
                     }
+                    hand_off();
                     return;
                 }
-                Ok((_, _, _, _, true)) => return,
+                Ok((_, _, _, _, true)) => {
+                    hand_off();
+                    return;
+                }
                 Ok((width, height, tiles, desired, false)) => {
                     let draw_tiles =
                         progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, false);
@@ -812,10 +909,11 @@ impl RawPlaneController {
                     if self.pane_session.accepts(token, &identity) {
                         self.fail(token, &identity, message);
                     }
+                    hand_off();
                     return;
                 }
             }
-            if !self.pane_session.accepts(token, &identity) {
+            if hand_off() || !self.pane_session.accepts(token, &identity) {
                 return;
             }
             if !(has_fallback && same_cut_fallback) {
@@ -1041,6 +1139,8 @@ impl RawPlaneController {
     }
 
     fn suspend(self) {
+        self.scrub_pending.set_value(None);
+        self.scrub_inflight.set_value(None);
         self.retire_active_stream();
         self.pane_session.cancel();
         self.last_input.set_value(None);
