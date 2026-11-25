@@ -166,9 +166,32 @@ fn chunk_words_le_bytes_frame_the_chunk_words() {
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        layer_chunk_words_le_bytes(&session, layer_id.0, 1, 0, &chunks).unwrap(),
+        layer_chunk_words_le_bytes(&session, layer_id.0, 1, 0, &chunks, false).unwrap(),
         framed
     );
+    // Compact records change only uniform chunks; expanding them restores the same words.
+    let compact = layer_chunk_words_le_bytes(&session, layer_id.0, 1, 0, &chunks, true).unwrap();
+    let words_of = |bytes: &[u8]| {
+        bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let compact = words_of(&compact);
+    let mut expanded = Vec::new();
+    let mut at = 0;
+    while at < compact.len() {
+        if compact[at] == newvolim_protocol::UNIFORM_CHUNK_MARKER {
+            expanded.push(compact[at + 1]);
+            expanded.extend(std::iter::repeat_n(compact[at + 2], compact[at + 1] as usize));
+            at += 3;
+        } else {
+            let count = compact[at] as usize;
+            expanded.extend_from_slice(&compact[at..at + 1 + count]);
+            at += 1 + count;
+        }
+    }
+    assert_eq!(expanded, words_of(&framed));
 }
 
 #[test]

@@ -64,7 +64,16 @@ pub struct SceneChunksRequest {
     pub level: u32,
     pub source_index: u32,
     pub chunks: Vec<Xyz<u32>>,
+    /// The client accepts [`UNIFORM_CHUNK_MARKER`] records for chunks whose words are all equal
+    /// (typically absent, fill-value chunks). Absent from older clients, which get full words.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_uniform: bool,
 }
+
+/// In a `/chunks` reply to a `compactUniform` request, a chunk record that starts with this word
+/// instead of a word count is `[marker, count, value]`: `count` copies of `value`. A real word
+/// count never reaches it (replies are bounded far below 2^32 words).
+pub const UNIFORM_CHUNK_MARKER: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]

@@ -395,13 +395,15 @@ pub fn layer_chunk_native(
 /// The `/chunks` reply body for the named chunks, in request order: per chunk a little-endian
 /// `u32` word count, then its words (each scalar widened to `u32`, X fastest). Equal to framing
 /// [`layer_chunk_words`], but written straight from the cached native bytes without building
-/// intermediate word vectors.
+/// intermediate word vectors. With `compact_uniform`, a chunk whose scalars are all equal
+/// (absent chunks read as fill) is sent as `[UNIFORM_CHUNK_MARKER, count, value]`.
 pub fn layer_chunk_words_le_bytes(
     session: &LocalSession,
     layer_id: u64,
     level: u32,
     source_index: u32,
     chunks_xyz: &[Xyz<u32>],
+    compact_uniform: bool,
 ) -> Result<Vec<u8>, String> {
     use crate::session::NativeChunkScalar;
     if chunks_xyz.is_empty() {
@@ -410,25 +412,55 @@ pub fn layer_chunk_words_le_bytes(
     let (scalar, chunks) =
         layer_chunk_native_shared(session, layer_id, level, source_index, chunks_xyz)?;
     let width = scalar.bytes();
+    let word = |value: &[u8]| -> u32 {
+        let mut le = [0_u8; 4];
+        le[..value.len()].copy_from_slice(value);
+        u32::from_le_bytes(le)
+    };
+    // The uniform value of each chunk, when compact records were asked for.
+    let uniform = chunks
+        .iter()
+        .map(|bytes| {
+            let first = bytes.get(..width)?;
+            (compact_uniform
+                && bytes.len() / width > 3
+                && bytes.chunks_exact(width).all(|value| value == first))
+            .then(|| word(first))
+        })
+        .collect::<Vec<_>>();
     let mut total = 0_usize;
-    for bytes in &chunks {
+    for (bytes, uniform) in chunks.iter().zip(&uniform) {
         if !bytes.len().is_multiple_of(width) {
             return Err(format!(
                 "native {scalar:?} chunk has {} incomplete bytes",
                 bytes.len()
             ));
         }
-        total = (bytes.len() / width)
-            .checked_mul(4)
-            .and_then(|words| words.checked_add(4))
-            .and_then(|words| total.checked_add(words))
+        let words = if uniform.is_some() {
+            Some(3)
+        } else {
+            (bytes.len() / width).checked_add(1)
+        };
+        total = words
+            .and_then(|words| words.checked_mul(4))
+            .and_then(|bytes| total.checked_add(bytes))
             .ok_or("chunk reply size overflows usize")?;
     }
     let mut out = vec![0_u8; total];
     let mut at = 0_usize;
-    for bytes in &chunks {
+    for (bytes, uniform) in chunks.iter().zip(&uniform) {
         let count = bytes.len() / width;
-        let count_word = u32::try_from(count).map_err(|_| "chunk word count exceeds u32")?;
+        let count_word = u32::try_from(count)
+            .ok()
+            .filter(|&count| count != newvolim_protocol::UNIFORM_CHUNK_MARKER)
+            .ok_or("chunk word count exceeds u32")?;
+        if let Some(value) = uniform {
+            for word in [newvolim_protocol::UNIFORM_CHUNK_MARKER, count_word, *value] {
+                out[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                at += 4;
+            }
+            continue;
+        }
         out[at..at + 4].copy_from_slice(&count_word.to_le_bytes());
         at += 4;
         let target = &mut out[at..at + count * 4];

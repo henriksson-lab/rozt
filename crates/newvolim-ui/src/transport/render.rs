@@ -162,13 +162,23 @@ pub(crate) fn words_from_le_bytes(bytes: &[u8]) -> Result<Vec<u32>, String> {
         .collect())
 }
 
-/// The chunk route's reply: per chunk a word count then the words, in request order.
+/// The chunk route's reply: per chunk a word count then the words, in request order. A uniform
+/// chunk may instead be `[UNIFORM_CHUNK_MARKER, count, value]`.
 pub(crate) fn chunks_from_le_bytes(bytes: &[u8], expected: usize) -> Result<Vec<Vec<u32>>, String> {
     let words = words_from_le_bytes(bytes)?;
     let mut chunks = Vec::with_capacity(expected);
     let mut at = 0_usize;
     while chunks.len() < expected {
-        let count = *words.get(at).ok_or("chunk reply ended before its count")? as usize;
+        let count = *words.get(at).ok_or("chunk reply ended before its count")?;
+        if count == newvolim_protocol::UNIFORM_CHUNK_MARKER {
+            let record = words
+                .get(at + 1..at + 3)
+                .ok_or("chunk reply ended inside a uniform record")?;
+            chunks.push(vec![record[1]; record[0] as usize]);
+            at += 3;
+            continue;
+        }
+        let count = count as usize;
         let end = at + 1 + count;
         let body = words
             .get(at + 1..end)

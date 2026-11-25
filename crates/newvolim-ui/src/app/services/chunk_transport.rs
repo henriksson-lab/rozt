@@ -41,6 +41,7 @@ async fn fetch_claimed_chunks(
             .iter()
             .map(|(request, _)| request.chunk_xyz)
             .collect(),
+        compact_uniform: true,
     };
     let seed = (batch_generation as u32)
         ^ first.chunk_index

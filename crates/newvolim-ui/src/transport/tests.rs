@@ -387,6 +387,7 @@ mod tests {
             level: 2,
             source_index: 0,
             chunks: vec![newvolim_protocol::Xyz::new(0, 0, 5)],
+            compact_uniform: false,
         })
         .unwrap();
         assert_eq!(
@@ -404,6 +405,15 @@ mod tests {
             vec![vec![7, 9], vec![4]]
         );
         assert!(chunks_from_le_bytes(&bytes, 3).is_err());
+        let uniform = [newvolim_protocol::UNIFORM_CHUNK_MARKER, 4, 7, 1, 9]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            chunks_from_le_bytes(&uniform, 2).unwrap(),
+            vec![vec![7; 4], vec![9]]
+        );
+        assert!(chunks_from_le_bytes(&uniform[..8], 1).is_err());
         assert!(chunks_from_le_bytes(&bytes[..7], 1).is_err());
 
         let mut native = b"RZC1\x02\0\0\0\x02\0\0\0".to_vec();

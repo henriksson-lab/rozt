@@ -59,7 +59,7 @@ pub use coordinates::bspline::{
     bspline_basis, bspline_weights, BSplineDisplacementV1, BSplineFoldViolation, LayerDeformation,
     LayerDeformationEdit, LayerDeformationExport, LayerDeformationsResponse, SavedLayerDeformation,
     BSPLINE_DISPLACEMENT_V1, BSPLINE_MAX_GRIDS, BSPLINE_MAX_JACOBIAN_ENTRY, BSPLINE_READER_VERSION,
-    BSplineLevel, ControlGrid, KnotIndex,
+    BSplineLevel, ControlGrid, KnotIndex, IDENTITY_DISPLACEMENT_UM,
 };
 pub use coordinates::placement::{ImageAnnotationOwner, ImageInstanceOverlays, RigidPlacement};
 pub use coordinates::plane::{OrthogonalPlane, PerPlane, PlaneFrame, SamPlane};
@@ -142,7 +142,7 @@ pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, SceneChunksRequest,
     SourceChunkScalar, SourceChunkValues, SourcePlaneChunkRegion, SourcePlaneChunksRequest,
     MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
-    SOURCE_CHUNK_BUDGET_HEADER_BYTES, SOURCE_CHUNK_BUDGET_RECORD_BYTES,
+    SOURCE_CHUNK_BUDGET_HEADER_BYTES, SOURCE_CHUNK_BUDGET_RECORD_BYTES, UNIFORM_CHUNK_MARKER,
 };
 pub use render::dataset::{
     AnnotationLayerWire, ChannelEdit, ChannelStateInput, ChannelSummary, DatasetImageDescriptor,

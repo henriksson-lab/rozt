@@ -679,6 +679,7 @@ impl SourceChunkService {
                             request.level,
                             request.source_index,
                             group,
+                            request.compact_uniform,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()
