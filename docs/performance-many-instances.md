@@ -542,3 +542,51 @@ Test notes: browser runs used SwiftShader (`--disable-gpu`), because the shared 
 memory left for a hardware WebGL context (`GL_OUT_OF_MEMORY`, context lost); the 2D timings
 above are server-side and the replay does not involve a browser. `chunk_cache_serves_repeat_frames...`
 in newvolim-portable fails at its first cache-statistics assertion, before any code touched here.
+
+### Identity fields, occupancy and client hot spots (07efb52 .. f46e62b)
+
+The v2d sidecars are all-zero B-spline fields; a sidecar-free copy (`sv_555d77b6...`, 23
+instances) was still slow, so both views were measured (headless Chromium, SwiftShader, 9876).
+
+Plain view `sv_555d77b6...` before (UI 6d0455d): 2,759 `source-chunks` requests (73 MB decoded,
+2.3 MB on the wire), all at level 0; the last chunk arrived after 227 s with gaps of up to 5 s;
+the main thread was busy 220 of 231 s (script 191 s). A CPU profile of that load:
+
+| main-thread cost | time |
+|---|---|
+| `build_draw_batches`: a freshly built style key (cloning source identity strings) compared for every tile against every style | ~70 s |
+| `progressive_raw_plane_tiles`: linear key search per tile | ~40 s |
+
+Changes:
+- `07efb52`: an all-zero field (bounded displacement < 1e-6 µm) renders through the plain 2D and
+  3D paths; the field stays attached for editing.
+- `3339600`: `/chunks` sends a uniform chunk as `[marker, count, value]` when the client asks.
+- `d967325`: batches grouped in one pass, keyed merge, fetch passes of 256 chunks at 8 concurrent
+  requests (were 64 at 4).
+- `e3640d1`, `f46e62b`: chunk occupancy (stored-chunk bitset and bounds per layer and channel,
+  from a listing of the array, only when absent chunks read as zero) in the source plan; 2D plain
+  and warp planning skip absent chunks and cull instances whose stored chunks miss the visible
+  slab; warp fetches centre-first across instances, 64 per pass.
+
+After (9876, same harness):
+
+| view | requests | bytes (decoded / wire) | last 2D chunk | 3D |
+|---|---|---|---|---|
+| v2d `sv_ba4c3254...`, before | 413 `/chunks` | 10.1 GB / 225 MB | 235 s | stays at preview |
+| v2d, after | 65 `source-chunks` | 6.6 MB / 1.5 MB | 19 s (8 s warm on a test server) | final frame |
+| plain `sv_555d77b6...`, before | 2,759 `source-chunks` | 73 MB / 2.3 MB | 227 s | |
+| plain, after | | | renders; final 3D frame in 5.2 s server time | final frame |
+
+Known issue, not fixed: the first page load right after a server restart can stay at "Image
+display state applied" with no panes. The catalogue's provisional (empty-fingerprint) authority
+is upgraded by the first image descriptor; the shared view is then applied and layout readiness
+is dispatched (`raf accepts=true` in a debug build), yet the panes do not mount. A second load
+works. Reproduced on a fresh test server every time.
+
+Palace (palace-dev `e6b3142` .. `1f71baa`: per-source constant-brick tables, byte-bounded feedback
+rounds, LOD pressure, preview deadline) is committed but not deployed: on a CPU-Vulkan test
+server the 23-source scene stalls with only 256 MiB of the 4 GiB cache allocated, so it is a
+scheduling regression, being fixed. 9876 runs a build without those commits complete.
+
+`chunk_cache_serves_repeat_frames_and_level_choice_skips_levels_that_cannot_fit` fails identically
+at ad060c3 (worktree, release build), so it predates this work.

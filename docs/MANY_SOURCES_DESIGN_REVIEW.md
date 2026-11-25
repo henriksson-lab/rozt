@@ -1,0 +1,101 @@
+# Many-source views: design review and plan
+
+Status: 2026-11-25. Motivating views: the whole-organ layout v2d (`sv_ba4c3254...`, 41 instances
+of 23 datasets) and its sidecar-free copy (`sv_555d77b6...`, 23 instances). Every source is a
+688×800×648 u16 canvas (3 channels, 80 µm) holding one tissue piece; ~98 % of its level-0 chunks
+are absent on disk (fill value 0). Measurements are in `docs/performance-many-instances.md`.
+
+Three read-only reviews (2D instance path, 3D/Palace path, data model and transport) reached one
+conclusion: **nothing in the pipeline knows where the empty space is**, so cost grows with
+N × each volume's full chunk grid instead of screen size × actual content. Line references were
+checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev `89dd325`).
+
+## Findings
+
+### Data model and transport
+
+- An all-zero `bspline_displacement_v1` sidecar made a layer "displaced": every v2d source took
+  the warp path (full-resolution raw chunks, client warp boxes, displaced ray boxes in 3D).
+  Fixed in `07efb52` (`LayerDeformation::displaces`).
+- `/chunks` (`crates/newvolim-server/src/render/source_chunks.rs`, `read_words`) shipped every
+  chunk as u32 words: 10.1 GB per v2d load, 98 % zeros (225 MB after gzip). Uniform chunks are a
+  three-word record since `3339600`; the u16 → u32 widening remains (see "Remaining").
+- Pixel requests are keyed by view session, render client/stream, layer instance and
+  publication (`SceneChunksRequest`, `crates/newvolim-protocol/src/render/chunks.rs`), so the same
+  bytes are not shareable across tabs, instances or HTTP caches.
+- Validation and planning per request were O(layers) and allocation heavy (fixed in `a41271b`).
+- Every restart republished all ~1,570 datasets, invalidating pinned shared views (fixed in
+  `54dc24a`).
+
+### 2D instance path (client)
+
+- Plain-tile planning enumerates every chunk of each layer's grid that the cut and viewport touch,
+  with no knowledge of storage (`crates/newvolim-ui/src/app/services/raw_plane_pipeline/mod.rs`,
+  chunk loops around :790-880). 2,759 `source-chunks` requests per plain v2d load.
+- Draw batching was quadratic with string clones (`plane_gl_renderer.rs`, `build_draw_batches`):
+  ~70 s of main thread per load; the progressive merge was a linear scan per tile (mod.rs, then
+  :369): ~40 s. Fixed in `d967325`.
+- Warp path: 16 chunks per pass in layer order (`warp.rs:25`, the fetch at ~:432), whole 3D
+  chunks fetched for a plane (×32 in XY, ×128 in XZ/YZ), crop and decode on the main thread.
+- The raw-chunk (block) cache was fixed at 256 MiB for every profile (fixed in `4900d50`).
+- A new cut cancelled the acquisition in flight, so slider scrubs presented nothing until the end
+  (fixed in `0cab09d`, `6d0455d`).
+
+### 3D / Palace
+
+- Multi-source raycasting has no constant/empty brick table (`raycaster/mod.rs`: the
+  `const_brick_table` path at :777/:1092 exists, but `raycast_multi*` at :810-1016 pass none);
+  empty-space skipping only exists for one source (`raycaster.glsl` around :505-512).
+  Every empty brick of every source is requested, uploaded and marched.
+- When the live set exceeds the GPU cache, the executor stalls for five seconds
+  (`runtime.rs` :683 "Execution appears to be stuck", :718 "made no progress for five seconds"),
+  the frame fails, and the server rebuilds the renderer
+  (`crates/newvolim-server/src/render/native/service.rs`, the panic/rebuild path around
+  :285-319). The client keeps the coarse preview forever: no refinement, no usable pan.
+- The preview budget has no deadline (`chunk_utils.rs:402`, `CompletePreview => None`).
+- A missing brick ends sampling for that ray segment (`break` in `raycaster.glsl` around
+  :559/:638) instead of using a resident coarser level.
+- GPU cache growth budgets 160 MiB per source (`service.rs`, `gpu_cache_for_sources`): 23
+  sources ask for 3.6 GiB, under the 4 GiB base, so it never grows, while the measured live set
+  was 4.2-4.9 GiB.
+
+## Plan
+
+### Phase 1
+
+1. Identity fields render undeformed; uniform-chunk record on `/chunks`. Done: `07efb52`,
+   `3339600`.
+2. Occupancy per (source, level, channel): a stored-chunk bitset and chunk bounds from a listing
+   of the array (absent = fill), cached by revision, in the source plan (`SourcePlanLayer`).
+   Done for 2D plain and warp planning: `e3640d1`. Still to do: per-instance culling by bounds
+   before planning, the 3D scene plan, and Palace per-source empty brick tables.
+3. Palace budget handling: coarsen instead of stall → error → rebuild; a real preview deadline;
+   sample the finest resident coarser level instead of `break`. Committed in palace-dev
+   (`e6b3142`, `f38799b`, `27e0053`, `1f71baa`, including per-source constant-brick tables from
+   absent Zarr chunks), not deployed: a CPU-Vulkan integration run stalls with 256 MiB of 4 GiB in
+   use. The coarser-level fallback is an extra pass over unfinished rays after a preview
+   deadline, not a change to the main march.
+4. Cheap wins: warp fetch centre-first across instances with a larger batch (done in `e3640d1`);
+   keyed progressive merge and linear draw batching (done in `d967325`); instance culling by
+   occupancy bounds (done in `f46e62b`). Not done: native u16 on `/chunks` (the client residency
+   cache and browser 3D consume u32 words; with uniform records and occupancy the remaining
+   payload is small) and warp decode/crop in the worker (identity fields no longer take the warp
+   path).
+
+### Phase 2 (design only; not implemented)
+
+- A content-addressed, stateless `GET` chunk route keyed by (dataset, publication-independent
+  content revision, level, channel, chunk), without layer instance or view session, so bytes are
+  shared across instances, tabs and HTTP caches.
+- Plane-thick sub-box fetches for the warp path: request the voxel box around the cut plus the
+  displacement bound instead of whole chunks.
+- Coarse-first acquisition across instances: a coarse level for the whole viewport first, then
+  refinement ordered by screen area and distance to focus, independent of instance order.
+- A scene of peer sources: no primary-owned session, no 32-channel cap, layers added and removed
+  without rebuilding the session.
+- A shared sparse brick atlas for 3D: one page table over all sources' non-empty bricks, so the
+  GPU budget follows content, not N.
+
+## Status log
+
+See `docs/performance-many-instances.md` for measurements after each step.
