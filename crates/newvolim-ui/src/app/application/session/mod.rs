@@ -750,7 +750,12 @@ impl Session {
         self,
         authority: crate::dataset_workspace::DatasetAuthority,
     ) -> bool {
-        self.dataset_activation.activate(authority)
+        let activated = self.dataset_activation.activate(authority);
+        if activated {
+            self.identity
+                .dispatch(SessionIdentityCommand::ActiveOwnerReplaced);
+        }
+        activated
     }
 
     /// Complete bootstrap for a newly activated owner. Publication reconciliation and ordinary

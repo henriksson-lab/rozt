@@ -156,6 +156,11 @@ fn DatasetPage() -> impl IntoView {
                     // exact scientific owner identity. Components below this boundary capture
                     // concrete per-tab stores and must never survive an owner switch.
                     let _ = session.identity.dataset_key().get();
+                    // A provisional catalogue authority upgraded to the exact one keeps the
+                    // catalogue key but replaces the owner: without this, the workspace kept
+                    // reading the provisional owner's stores and stayed at "Image display state
+                    // applied" after the first open following a server restart.
+                    let _ = session.identity.owner_generation().get();
                     session
                         .resources
                         .active_tab()

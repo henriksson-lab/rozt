@@ -10,6 +10,9 @@ use newvolim_protocol::{AuthSession, DatasetList};
 
 #[derive(Clone, Debug)]
 pub(super) enum SessionIdentityCommand {
+    /// The active dataset's owner (tab) was replaced under the same catalogue key, e.g. a
+    /// provisional catalogue authority upgraded to the exact one proved by its descriptor.
+    ActiveOwnerReplaced,
     ConnectionChanged(String),
     AuthenticationStarted,
     AuthenticationChecked,
@@ -44,6 +47,7 @@ pub(in crate::app) struct SessionIdentityStore {
     catalog: RwSignal<CatalogStore>,
     dataset: RwSignal<Option<String>>,
     dataset_key: RwSignal<Option<CatalogDatasetKey>>,
+    owner_generation: RwSignal<u64>,
     open_datasets: RwSignal<Vec<CatalogDatasetKey>>,
     auth_session: RwSignal<Option<AuthSession>>,
     auth_checked: RwSignal<bool>,
@@ -57,6 +61,7 @@ impl SessionIdentityStore {
             catalog: RwSignal::new(CatalogStore::default()),
             dataset: RwSignal::new(None),
             dataset_key: RwSignal::new(None),
+            owner_generation: RwSignal::new(0),
             open_datasets: RwSignal::new(open_datasets),
             auth_session: RwSignal::new(None),
             auth_checked: RwSignal::new(false),
@@ -81,6 +86,12 @@ impl SessionIdentityStore {
 
     pub(in crate::app) fn dataset_key(self) -> ReadSignal<Option<CatalogDatasetKey>> {
         self.dataset_key.read_only()
+    }
+
+    /// Changes whenever the active dataset's owner is replaced; workspace components that
+    /// capture per-owner stores must remount on it even when the catalogue key is unchanged.
+    pub(in crate::app) fn owner_generation(self) -> ReadSignal<u64> {
+        self.owner_generation.read_only()
     }
 
     pub(in crate::app) fn open_datasets(self) -> ReadSignal<Vec<CatalogDatasetKey>> {
@@ -136,6 +147,9 @@ impl SessionIdentityStore {
             }
             SessionIdentityCommand::PlatesLoaded(plates) => {
                 self.catalog.update(|catalog| catalog.plates = plates);
+            }
+            SessionIdentityCommand::ActiveOwnerReplaced => {
+                self.owner_generation.update(|generation| *generation += 1);
             }
             SessionIdentityCommand::DatasetLocatorsChanged(locators) => {
                 self.dataset_locators.set(locators);
