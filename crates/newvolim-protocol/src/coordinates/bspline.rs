@@ -64,6 +64,9 @@ fn default_knot_origin_offset() -> i32 {
     -1
 }
 
+/// Displacements below this (micrometres, everywhere) are treated as no deformation.
+pub const IDENTITY_DISPLACEMENT_UM: f64 = 1e-6;
+
 /// The interchange document. Unknown keys are preserved verbatim so that a producer may extend
 /// the format additively (provenance, fit scores, ...) and still receive them back.
 ///
@@ -317,6 +320,17 @@ impl BSplineDisplacementV1 {
             min_reader_version: None,
             extra: Default::default(),
         }
+    }
+
+    /// Whether the field moves no point by more than [`IDENTITY_DISPLACEMENT_UM`]. Cubic B-spline
+    /// weights are non-negative and sum to one, so the displacement is bounded by the sum over
+    /// grids of the largest control magnitude. Renderers draw such a layer as undeformed (plain
+    /// tiles and pyramid levels) while the field stays available for editing.
+    pub fn is_identity(&self) -> bool {
+        let max_abs = |values: &[f64]| values.iter().fold(0.0_f64, |max, value| max.max(value.abs()));
+        let bound = max_abs(self.ctrl_um.values())
+            + self.levels.iter().map(|level| max_abs(level.ctrl_um.values())).sum::<f64>();
+        bound < IDENTITY_DISPLACEMENT_UM
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1464,6 +1478,14 @@ pub struct LayerDeformation {
     pub field: BSplineDisplacementV1,
 }
 
+impl LayerDeformation {
+    /// Whether renderers must warp this layer: false for an identity (all-zero) field, which is
+    /// drawn through the ordinary undeformed tile and pyramid paths.
+    pub fn displaces(&self) -> bool {
+        !self.field.is_identity()
+    }
+}
+
 /// Replace (or with `None`, remove) one live layer's displacement.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1519,6 +1541,23 @@ pub struct LayerDeformationsResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_all_zero_field_is_the_identity_and_any_control_breaks_it() {
+        let mut field =
+            BSplineDisplacementV1::zero_covering([0, 1], [0.0, 0.0], [100.0, 80.0], [20.0, 20.0]);
+        assert!(field.is_identity());
+        field.set_control(2, 3, [0.0, 1e-7]);
+        assert!(field.is_identity(), "below the epsilon");
+        field.set_control(2, 3, [0.0, -0.01]);
+        assert!(!field.is_identity());
+        let deformation = LayerDeformation {
+            revision: 1,
+            origin: "sidecar".into(),
+            field,
+        };
+        assert!(deformation.displaces());
+    }
 
     fn example() -> BSplineDisplacementV1 {
         let mut field = BSplineDisplacementV1 {

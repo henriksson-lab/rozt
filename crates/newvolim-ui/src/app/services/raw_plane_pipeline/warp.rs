@@ -37,9 +37,14 @@ pub(in crate::app) fn magnitude_tint() -> f32 {
     MAGNITUDE_UM.with(Cell::get)
 }
 
-/// Whether this layer is drawn by the warp path.
+/// Whether this layer is drawn by the warp path. An identity (all-zero) field is drawn as an
+/// undeformed layer: plain tiles at the viewport's pyramid level instead of full-resolution raw
+/// chunks and warp boxes. Editing a knot gives it a nonzero field and moves it to this path.
 pub(super) fn is_warped(layer: &newvolim_protocol::LayerChannelSummary) -> bool {
-    layer.deformation.is_some()
+    layer
+        .deformation
+        .as_ref()
+        .is_some_and(newvolim_protocol::LayerDeformation::displaces)
 }
 
 /// The cache key of a layer's field resource (changes with every accepted or local revision).

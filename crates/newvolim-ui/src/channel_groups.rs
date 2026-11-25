@@ -17,7 +17,10 @@ pub fn display_groups(
                 && layer.transform == primary.transform
                 && layer.visible == primary.visible
                 // A displaced layer is geometrically independent and owns its own controls.
-                && layer.deformation.is_none())
+                && !layer
+                    .deformation
+                    .as_ref()
+                    .is_some_and(newvolim_protocol::LayerDeformation::displaces))
         {
             grouped.push(layer.clone());
         } else {
