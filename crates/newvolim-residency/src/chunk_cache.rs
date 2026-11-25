@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use futures::channel::oneshot;
@@ -31,9 +31,46 @@ pub struct ChunkCacheTelemetry {
     pub in_flight: usize,
 }
 
+/// Budget weight (in words) charged for a chunk whose words are all one value. Such chunks share
+/// one allocation per (length, value), so each entry costs little more than its key. Sparse
+/// layouts are mostly fill: a whole-organ view of 41 instances requested ~4,300 level-0 chunks,
+/// ~98 % of them zero, which as separate 2 MiB copies evicted each other from the 256 MiB cache
+/// and were fetched again on every pass.
+const UNIFORM_CHUNK_WEIGHT: usize = 64;
+
+/// One shared allocation per uniform chunk shape and value, while any entry still uses it.
+#[derive(Debug, Default)]
+struct UniformChunks {
+    shared: HashMap<(usize, u32), Weak<[u32]>>,
+}
+
+impl UniformChunks {
+    /// The words to retain and their budget weight. Uniform chunks are deduplicated.
+    fn admit(&mut self, words: Vec<u32>) -> (Arc<[u32]>, usize) {
+        let Some(&first) = words.first() else {
+            return (words.into(), 0);
+        };
+        if words.len() <= UNIFORM_CHUNK_WEIGHT || words.iter().any(|&word| word != first) {
+            let weight = words.len();
+            return (words.into(), weight);
+        }
+        let key = (words.len(), first);
+        if let Some(shared) = self.shared.get(&key).and_then(Weak::upgrade) {
+            return (shared, UNIFORM_CHUNK_WEIGHT);
+        }
+        if self.shared.len() >= 1024 {
+            self.shared.retain(|_, shared| shared.strong_count() > 0);
+        }
+        let shared: Arc<[u32]> = words.into();
+        self.shared.insert(key, Arc::downgrade(&shared));
+        (shared, UNIFORM_CHUNK_WEIGHT)
+    }
+}
+
 #[derive(Debug)]
 struct ChunkCacheInner {
     words: HashMap<ChunkKey, Arc<[u32]>>,
+    uniform: UniformChunks,
     policy: BoundedCachePolicy<ChunkKey>,
     waiters: HashMap<ChunkKey, Vec<oneshot::Sender<FetchOutcome>>>,
     terminal_outcomes: HashMap<ChunkKey, FetchOutcome>,
@@ -45,6 +82,7 @@ impl Default for ChunkCacheInner {
     fn default() -> Self {
         Self {
             words: HashMap::new(),
+            uniform: UniformChunks::default(),
             policy: BoundedCachePolicy::new(0),
             waiters: HashMap::new(),
             terminal_outcomes: HashMap::new(),
@@ -132,8 +170,8 @@ impl ChunkCache {
         let key = Self::key(request);
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
         inner.terminal_outcomes.remove(&key);
-        let words: Arc<[u32]> = words.into();
-        let evicted = inner.policy.preload(key.clone(), words.len());
+        let (words, weight) = inner.uniform.admit(words);
+        let evicted = inner.policy.preload(key.clone(), weight);
         inner.words.insert(key, words);
         for evicted in evicted {
             inner.words.remove(&evicted);
@@ -147,9 +185,9 @@ impl ChunkCache {
         words: Vec<u32>,
     ) {
         let mut inner = self.inner.lock().expect("chunk cache lock poisoned");
-        let words: Arc<[u32]> = words.into();
+        let (words, weight) = inner.uniform.admit(words);
         debug_assert_eq!(policy_claim.key(), &key);
-        let evicted = inner.policy.complete(policy_claim, words.len());
+        let evicted = inner.policy.complete(policy_claim, weight);
         let admitted = inner.policy.contains(&key);
         if admitted {
             inner.words.insert(key.clone(), words);

@@ -306,6 +306,40 @@ mod tests {
     }
 
     #[test]
+    fn uniform_chunks_share_one_allocation_and_cost_little_budget() {
+        let cache = ChunkCache::new(1_000);
+        let request = |chunk_index: u32| ChunkRequest {
+            layer_id: 1,
+            source: source("fixture", "rev1", 0),
+            level: 0,
+            source_index: 0,
+            scalar_encoding: 0,
+            ordinal: 0,
+            chunk_index,
+            chunk_xyz: Xyz::from([0; 3]),
+        };
+        for index in 0..10 {
+            cache.preload(&request(index), vec![0; 4_096]);
+        }
+        assert_eq!((cache.len(), cache.total_words()), (10, 640));
+        let first = cache.get(&request(0)).unwrap();
+        let last = cache.get(&request(9)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &last));
+        assert_eq!(last.len(), 4_096);
+        assert!(last.iter().all(|&word| word == 0));
+        // Another value or length is its own allocation; a varying chunk is charged in full.
+        cache.preload(&request(10), vec![7; 4_096]);
+        assert_eq!(cache.get(&request(10)).unwrap()[4_095], 7);
+        let mut varying = vec![0; 4_096];
+        varying[17] = 1;
+        cache.preload(&request(11), varying);
+        assert!(
+            !cache.contains(&request(11)),
+            "4096 varying words exceed the budget"
+        );
+    }
+
+    #[test]
     fn chunk_fetch_waiters_observe_insert_abandon_and_admission_rejection() {
         futures::executor::block_on(async {
             let cache = ChunkCache::new(16);
