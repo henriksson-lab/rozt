@@ -42,10 +42,21 @@ fn emit_nonfinal_preview(preview_sent: bool, progressive_due: bool) -> bool {
     !preview_sent || progressive_due
 }
 
+/// A progress image may cost at most 1/N of the wall time between images, so on a slow device
+/// (where one present takes hundreds of ms) progress frames thin out instead of halving the
+/// refinement rate.
+const PROGRESSIVE_FRAME_COST_FACTOR: u32 = 5;
+
 /// Whether enough wall time passed since the last image (or since refinement started) to
 /// present the current partial refinement.
-fn progressive_frame_due(last_frame_at: Option<Instant>, now: Instant) -> bool {
-    last_frame_at.is_some_and(|at| now.duration_since(at) >= PROGRESSIVE_FRAME_INTERVAL)
+fn progressive_frame_due(
+    last_frame_at: Option<Instant>,
+    last_present_cost: Duration,
+    now: Instant,
+) -> bool {
+    let interval =
+        PROGRESSIVE_FRAME_INTERVAL.max(last_present_cost * PROGRESSIVE_FRAME_COST_FACTOR);
+    last_frame_at.is_some_and(|at| now.duration_since(at) >= interval)
 }
 
 #[cfg(test)]
@@ -127,8 +138,11 @@ pub(crate) struct RefinementTelemetry {
     pub(crate) since_present_ms: f64,
     /// Wall clock of the last image sent for this request, or of the first refinement pass.
     pub(crate) last_frame_at: Option<Instant>,
-    /// The pending present was scheduled for progress, not because refinement converged.
-    pub(crate) progressive_present: bool,
+    /// The pending present was scheduled for progress, not because refinement converged;
+    /// holds when it was scheduled.
+    pub(crate) progressive_present: Option<Instant>,
+    /// Wall time the last progress present took, from scheduling to completion.
+    pub(crate) last_present_cost: Duration,
 }
 
 pub(crate) enum SocketPresentation {
@@ -391,9 +405,11 @@ impl SocketRenderSession {
                     // Sending periodic refining checkpoints therefore consumed encode/wire/decode
                     // bandwidth only to be discarded. Publish one preview, keep refinement on the
                     // server, and send the next image only when convergence is final.
-                    let progressive = completion.refinement.progressive_present;
                     let mut refinement = completion.refinement;
-                    refinement.progressive_present = false;
+                    let progressive = refinement.progressive_present.take().is_some_and(|at| {
+                        refinement.last_present_cost = at.elapsed();
+                        true
+                    });
                     let presentation = emit_nonfinal_preview(completion.preview_sent, progressive)
                         .then(|| {
                             refinement.last_frame_at = Some(Instant::now());
@@ -443,9 +459,13 @@ impl SocketRenderSession {
                 let now = Instant::now();
                 let mut work = refinement_continuation_work(refined.convergence);
                 if work == VolumeRenderWork::Refine {
-                    if progressive_frame_due(refinement.last_frame_at, now) {
+                    if progressive_frame_due(
+                        refinement.last_frame_at,
+                        refinement.last_present_cost,
+                        now,
+                    ) {
                         work = VolumeRenderWork::Present(VolumeRenderIntent::Settled);
-                        refinement.progressive_present = true;
+                        refinement.progressive_present = Some(now);
                     } else if refinement.last_frame_at.is_none() {
                         refinement.last_frame_at = Some(now);
                     }
@@ -607,11 +627,13 @@ impl SocketRenderSession {
 #[cfg(test)]
 mod cadence_tests {
     use super::{
-        emit_nonfinal_preview, refinement_continuation_work, schedule_decision, ScheduleDecision,
+        emit_nonfinal_preview, progressive_frame_due, refinement_continuation_work, schedule_decision,
+        ScheduleDecision,
     };
     use crate::render::encoding::FrameConvergence;
     use crate::render::frame::model::VolumeRenderWork;
     use newvolim_protocol::VolumeRenderIntent;
+    use std::time::Duration;
 
     #[test]
     fn sixty_camera_burst_presents_useful_monotonic_frames_and_newest_final() {
@@ -650,6 +672,16 @@ mod cadence_tests {
         assert!(emit_nonfinal_preview(false, false));
         assert!(!emit_nonfinal_preview(true, false));
         assert!(emit_nonfinal_preview(true, true));
+        let start = std::time::Instant::now();
+        let later = start + Duration::from_millis(500);
+        assert!(!progressive_frame_due(None, Duration::ZERO, later));
+        assert!(progressive_frame_due(Some(start), Duration::ZERO, later));
+        assert!(!progressive_frame_due(Some(start), Duration::from_millis(200), later));
+        assert!(progressive_frame_due(
+            Some(start),
+            Duration::from_millis(200),
+            start + Duration::from_millis(1000)
+        ));
         assert_eq!(
             refinement_continuation_work(FrameConvergence::Preview),
             VolumeRenderWork::Refine
