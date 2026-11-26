@@ -21,6 +21,45 @@ use crate::session::{
 };
 
 impl ChunkSessionView<'_> {
+    /// One layer's source at a pyramid level. Reading a level re-reads and stats its array
+    /// metadata, which on a network filesystem dominated scene and source planning for many
+    /// layers (each plan resolved every layer's level several times). A layer bound to an immutable
+    /// source revision is cached by root, level and that revision; a republished dataset has a
+    /// new revision and is read again.
+    pub(in crate::session) fn layer_level_source(
+        &self,
+        layer_id: LayerId,
+        level: u32,
+    ) -> Result<LocalOmeZarrSource, SessionError> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        type Key = (std::path::PathBuf, u32, String);
+        static CACHE: OnceLock<Mutex<HashMap<Key, LocalOmeZarrSource>>> = OnceLock::new();
+        let (root, metadata) = self.layer_dataset(layer_id)?;
+        let revision = self
+            .layers
+            .datasets
+            .get(&layer_id)
+            .map(|dataset| dataset.source_revision.clone())
+            .filter(|revision| !revision.is_empty());
+        let Some(revision) = revision else {
+            return LocalOmeZarrSource::for_level(root, metadata, level);
+        };
+        let key = (root.to_path_buf(), level, revision);
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(source) = cache.lock().ok().and_then(|cache| cache.get(&key).cloned()) {
+            return Ok(source);
+        }
+        let source = LocalOmeZarrSource::for_level(root, metadata, level)?;
+        if let Ok(mut cache) = cache.lock() {
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(key, source.clone());
+        }
+        Ok(source)
+    }
+
     pub(in crate::session) fn layer_dataset(
         &self,
         layer_id: LayerId,
@@ -108,8 +147,7 @@ impl ChunkSessionView<'_> {
         self.local_layer_render_requests(limits)?
             .into_iter()
             .map(|request| {
-                let (root, metadata) = self.layer_dataset(request.layer.layer_id)?;
-                let mut source = LocalOmeZarrSource::for_level(root, metadata, level)?;
+                let mut source = self.layer_level_source(request.layer.layer_id, level)?;
                 source.timepoint = request.source.timepoint;
                 let channel_count = source
                     .channel_axis
@@ -159,8 +197,7 @@ impl ChunkSessionView<'_> {
                     layer_id.0
                 ))
             })?;
-        let (root, metadata) = self.layer_dataset(layer_id)?;
-        let mut source = LocalOmeZarrSource::for_level(root, metadata, level)?;
+        let mut source = self.layer_level_source(layer_id, level)?;
         source.timepoint = self
             .layers
             .sources
@@ -208,8 +245,7 @@ impl ChunkSessionView<'_> {
             .into_iter()
             .zip(levels)
             .map(|(request, &level)| {
-                let (root, metadata) = self.layer_dataset(request.layer.layer_id)?;
-                let mut source = LocalOmeZarrSource::for_level(root, metadata, level)?;
+                let mut source = self.layer_level_source(request.layer.layer_id, level)?;
                 source.timepoint = request.source.timepoint;
                 let channel_count = source
                     .channel_axis

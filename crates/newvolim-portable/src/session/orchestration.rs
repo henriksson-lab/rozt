@@ -1025,14 +1025,15 @@ impl LocalSession {
         &self,
         layer_id: LayerId,
     ) -> Result<(Vec<LevelGeometry>, StorageBudget), SessionError> {
-        let (root, metadata) = self.layer_dataset(layer_id)?;
+        let (_, metadata) = self.layer_dataset(layer_id)?;
         let level_count = metadata
             .multiscales
             .first()
             .map(|multiscale| multiscale.datasets.len())
             .unwrap_or(0);
+        let view = self.chunk_view();
         let sources = (0..level_count as u32)
-            .map(|level| LocalOmeZarrSource::for_level(root, metadata, level))
+            .map(|level| view.layer_level_source(layer_id, level))
             .collect::<Result<Vec<_>, _>>()?;
         let levels = sources
             .iter()
