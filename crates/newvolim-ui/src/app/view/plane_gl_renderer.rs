@@ -343,6 +343,8 @@ struct RendererTelemetry {
     /// Tiles that could not be admitted to the GPU and were skipped (not drawn).
     skipped_uploads: u64,
     scene_installs: u64,
+    /// Scenes staged behind the current front until their textures were resident.
+    staged_scene_installs: u64,
     display_updates: u64,
     camera_updates: u64,
     layout_revision: u64,
@@ -1298,6 +1300,28 @@ struct PaneRenderState {
     /// Resident warp volumes (and fields) of this scene in draw order, resolved once per scene or
     /// resource change (`warp_generation`) instead of hashing every tile key on every frame.
     warp_plan: Option<WarpPlan>,
+    /// A replacement scene whose textures are still queued for upload. `scene` (the front) keeps
+    /// drawing until every staged texture has been admitted (or refused), then the staged scene
+    /// replaces it in one frame. Uploads are bounded per frame, so installing a scene of many
+    /// non-resident tiles directly showed a black pane that filled in over tens of frames: a
+    /// visible flash on every slice step of a many-layer view.
+    staged: Option<StagedScene>,
+}
+
+struct StagedScene {
+    extent: [u32; 2],
+    scene: Vec<RetainedTile>,
+    semantic: RawPlaneSceneTag,
+}
+
+impl PaneRenderState {
+    /// Every retained tile: the drawn front and a staged replacement. Resource protection and
+    /// eviction consider both; only `scene` is drawn.
+    fn retained_tiles(&self) -> impl Iterator<Item = &RetainedTile> {
+        self.scene
+            .iter()
+            .chain(self.staged.iter().flat_map(|staged| staged.scene.iter()))
+    }
 }
 
 struct WarpPlan {
@@ -1626,6 +1650,27 @@ impl PlaneGlRenderer {
             }
         }
         let next_scene = tiles.iter().map(RetainedTile::from).collect::<Vec<_>>();
+        let same_geometry = |current: &[RetainedTile], next: &[RetainedTile]| {
+            current.len() == next.len()
+                && current
+                    .iter()
+                    .zip(next)
+                    .all(|(current, next)| current.same_resource_geometry(next))
+        };
+        if let Some(pane) = self.panes.get_mut(&surface) {
+            if let Some(staged) = pane.staged.as_mut() {
+                if staged.semantic == *semantic && same_geometry(&staged.scene, &next_scene) {
+                    // The pending replacement only changed presentation; it stays staged.
+                    staged.extent = pane_extent;
+                    for (current, next) in staged.scene.iter_mut().zip(next_scene) {
+                        current.apply_display(next);
+                    }
+                    return Ok(!self.pending_uploads.is_empty());
+                }
+                // Superseded: the newest scene decides below whether it must be staged.
+                pane.staged = None;
+            }
+        }
         if let Some(pane) = self.panes.get_mut(&surface) {
             let same_retained_scene = pane.camera.is_some()
                 && pane.semantic == *semantic
@@ -1647,6 +1692,30 @@ impl PlaneGlRenderer {
                 self.evict_unused_warp_fields();
                 return Ok(!self.pending_uploads.is_empty());
             }
+        }
+        // Keep drawing the current front while the replacement's textures upload, unless the
+        // front draws nothing yet (first scene, or a pane that was blank anyway).
+        let replacement_pending = upload
+            && tiles.iter().any(|tile| {
+                !matches!(tile.values, RawTextureValues::Label(None)) && !self.is_resident(&tile.key)
+            });
+        let front_drawn = self
+            .panes
+            .get(&surface)
+            .is_some_and(|pane| !pane.scene.is_empty() && pane.camera.is_some());
+        if replacement_pending && front_drawn {
+            let pane = self.panes.get_mut(&surface).expect("front pane exists");
+            pane.staged = Some(StagedScene {
+                extent: pane_extent,
+                scene: next_scene,
+                semantic: semantic.clone(),
+            });
+            self.queue_uploads(tiles);
+            TELEMETRY.with(|value| value.borrow_mut().staged_scene_installs += 1);
+            self.evict_unused();
+            self.evict_unused_label_presentations();
+            self.evict_unused_warp_fields();
+            return Ok(!self.pending_uploads.is_empty());
         }
         let mut previous = self.panes.remove(&surface);
         let old_rect = previous.as_ref().map_or([0, 0, 0, 0], |pane| pane.rect);
@@ -1676,24 +1745,15 @@ impl PlaneGlRenderer {
                 draw_batches: Vec::new(),
                 draw_plan_dirty: true,
                 warp_plan: None,
+                staged: None,
             },
         );
         self.dirty_panes.insert(surface);
         if upload {
-            for tile in tiles {
-                let has_values = !matches!(tile.values, RawTextureValues::Label(None));
-                if has_values
-                    && !self.is_resident(&tile.key)
-                    && self.queued_uploads.insert(tile.key.clone())
-                {
-                    self.pending_uploads.push_back(tile.clone());
-                }
-            }
+            self.queue_uploads(tiles);
+        } else {
+            self.retain_protected_uploads();
         }
-        let current = self.protected_keys();
-        self.pending_uploads
-            .retain(|tile| current.contains(&tile.key));
-        self.queued_uploads.retain(|key| current.contains(key));
         TELEMETRY.with(|value| value.borrow_mut().scene_installs += 1);
         self.evict_unused();
         self.evict_unused_label_presentations();
@@ -1820,10 +1880,7 @@ impl PlaneGlRenderer {
         }
         self.dirty_panes.remove(&surface);
         self.full_redraw = true;
-        let protected = self.protected_keys();
-        self.pending_uploads
-            .retain(|tile| protected.contains(&tile.key));
-        self.queued_uploads.retain(|key| protected.contains(key));
+        self.retain_protected_uploads();
         self.evict_unused();
         self.evict_unused_label_presentations();
         self.evict_unused_warp_fields();
@@ -1832,8 +1889,71 @@ impl PlaneGlRenderer {
     fn protected_keys(&self) -> KeySet {
         self.panes
             .values()
-            .flat_map(|pane| pane.scene.iter().map(|tile| tile.key.clone()))
+            .flat_map(|pane| pane.retained_tiles().map(|tile| tile.key.clone()))
             .collect()
+    }
+
+    /// Queue the non-resident textures of `tiles` and drop queued uploads no retained scene
+    /// references any more.
+    fn queue_uploads(&mut self, tiles: &[RawPlaneTile]) {
+        for tile in tiles {
+            let has_values = !matches!(tile.values, RawTextureValues::Label(None));
+            if has_values
+                && !self.is_resident(&tile.key)
+                && self.queued_uploads.insert(tile.key.clone())
+            {
+                self.pending_uploads.push_back(tile.clone());
+            }
+        }
+        self.retain_protected_uploads();
+    }
+
+    fn retain_protected_uploads(&mut self) {
+        let current = self.protected_keys();
+        self.pending_uploads
+            .retain(|tile| current.contains(&tile.key));
+        self.queued_uploads.retain(|key| current.contains(key));
+    }
+
+    /// Replace each front by its staged scene once no staged texture is still queued: every one
+    /// was uploaded, or refused (a refused tile is not drawn, as for a directly installed scene).
+    fn promote_staged_scenes(&mut self) {
+        let ready = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| {
+                pane.staged.as_ref().is_some_and(|staged| {
+                    staged
+                        .scene
+                        .iter()
+                        .all(|tile| !self.queued_uploads.contains(&tile.key))
+                })
+            })
+            .map(|(surface, _)| *surface)
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            return;
+        }
+        for surface in ready {
+            let pane = self.panes.get_mut(&surface).expect("ready pane exists");
+            let staged = pane.staged.take().expect("ready pane has a staged scene");
+            for batch in pane.draw_batches.drain(..) {
+                self.gl.delete_buffer(Some(&batch.buffer));
+                self.gl.delete_vertex_array(Some(&batch.vertex_array));
+            }
+            if let Some(plan) = pane.warp_plan.take() {
+                plan.delete(&self.gl);
+            }
+            pane.scene = staged.scene;
+            pane.semantic = staged.semantic;
+            pane.extent = staged.extent;
+            pane.draw_plan_dirty = true;
+            self.dirty_panes.insert(surface);
+            TELEMETRY.with(|value| value.borrow_mut().scene_installs += 1);
+        }
+        self.evict_unused();
+        self.evict_unused_label_presentations();
+        self.evict_unused_warp_fields();
     }
 
     fn drain_uploads(&mut self) -> Result<usize, String> {
@@ -1874,6 +1994,7 @@ impl PlaneGlRenderer {
         if !self.pending_uploads.is_empty() {
             TELEMETRY.with(|value| value.borrow_mut().upload_budget_yields += 1);
         }
+        self.promote_staged_scenes();
         Ok(admitted_bytes)
     }
 
@@ -2007,7 +2128,7 @@ impl PlaneGlRenderer {
         let referenced = self
             .panes
             .values()
-            .flat_map(|pane| pane.scene.iter())
+            .flat_map(|pane| pane.retained_tiles())
             .filter_map(|tile| tile.warp.as_ref())
             .filter_map(|spec| warp_gl::field_key(spec))
             .map(str::to_owned)
@@ -2262,7 +2383,7 @@ impl PlaneGlRenderer {
         let protected = self
             .panes
             .values()
-            .flat_map(|pane| pane.scene.iter())
+            .flat_map(|pane| pane.retained_tiles())
             .filter_map(|tile| tile.label_presentation.as_ref())
             .collect::<HashSet<_>>();
         self.label_presentations.retain(|key, resource| {
@@ -2339,7 +2460,7 @@ impl PlaneGlRenderer {
         let missing_scene_layers = self
             .panes
             .values()
-            .flat_map(|pane| pane.scene.iter())
+            .flat_map(|pane| pane.retained_tiles())
             .filter(|tile| {
                 tile.warp.is_none()
                     && tile.array_class == class
