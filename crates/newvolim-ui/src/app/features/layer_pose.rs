@@ -11,9 +11,10 @@
 //! reference voxel of the active pane's plane (Shift: 10), `,` / `.` rotate -/+0.5 degrees
 //! (Shift: 2), Esc disarms. Plain drag elsewhere still pans.
 //!
-//! Previews change only the layer's local transform (the tiles are re-placed from resident
-//! textures, never refetched); the server placement is committed once per drag (and once per
-//! burst of key nudges), so each is one step of the app-wide undo history.
+//! Gizmo drags preview on the GPU only (`plane_gl_renderer::LayerPreview`): the layer's resident
+//! tiles are re-placed exactly where the pose change keeps a pane's plane, and dimmed where it
+//! does not, with no layer, scene or network change. Release applies the pose locally and
+//! commits it once (one undo step); key nudges apply locally and commit once per burst.
 use crate::app::application::session::Session;
 use crate::app::features::annotations::placement::effective_placement;
 use leptos::prelude::*;
@@ -57,9 +58,6 @@ pub(in crate::app) struct PoseTool {
     pivots: RwSignal<PivotBook>,
     session: Session,
     drag: StoredValue<Option<PoseDrag>>,
-    /// Pose to preview on the next animation frame (coalesced pointer moves).
-    pending_preview: StoredValue<Option<(u64, RigidPlacement)>>,
-    preview_scheduled: StoredValue<bool>,
     /// Placement before an uncommitted burst of key nudges, and the burst generation.
     nudge_base: StoredValue<Option<(u64, RigidPlacement)>>,
     nudge_generation: StoredValue<u64>,
@@ -81,8 +79,6 @@ impl PoseTool {
             target: RwSignal::new(None),
             pivots: RwSignal::new(PivotBook::default()),
             drag: StoredValue::new(None),
-            pending_preview: StoredValue::new(None),
-            preview_scheduled: StoredValue::new(false),
             nudge_base: StoredValue::new(None),
             nudge_generation: StoredValue::new(0),
             readout: RwSignal::new(None),
@@ -145,12 +141,6 @@ impl PoseTool {
         untrack(|| self.pivot_of(instance))
     }
 
-    /// The explicit pivot of the armed layer (tracked).
-    pub(in crate::app) fn armed_pivot(self) -> Option<[f64; 3]> {
-        let instance = self.target.get()?;
-        self.pivot_of(&instance)
-    }
-
     /// Set (or clear) the pivot of `instance`, given in dataset physical coordinates: it is
     /// stored in the layer's own frame at its current pose.
     pub(in crate::app) fn set_pivot_of(self, instance: &str, pivot: Option<[f64; 3]>) {
@@ -185,7 +175,6 @@ impl PoseTool {
         self.flush_nudges(session);
         self.drag.set_value(None);
         self.live_pivot.set(None);
-        self.pending_preview.set_value(None);
         self.readout.set(None);
         self.active_mode.set(None);
         self.hover.set(None);
@@ -290,31 +279,6 @@ fn with_pose(layer: &LayerChannelSummary, pose: RigidPlacement) -> LayerChannelS
     layer.transform.translation = layer.source_transform.translation;
     layer.transform.placement = pose;
     layer
-}
-
-/// Show `pose` locally on the next animation frame (no server round trip, no refetch).
-fn preview(session: Session, tool: PoseTool, layer_id: u64, pose: RigidPlacement) {
-    tool.pending_preview.set_value(Some((layer_id, pose)));
-    if tool.preview_scheduled.get_value() {
-        return;
-    }
-    let flush = move || {
-        tool.preview_scheduled.set_value(false);
-        if let Some((layer_id, pose)) = tool.pending_preview.get_value() {
-            tool.pending_preview.set_value(None);
-            apply_local(session, layer_id, pose);
-        }
-    };
-    let callback = Closure::once_into_js(flush);
-    if web_sys::window()
-        .and_then(|window| window.request_animation_frame(callback.unchecked_ref()).ok())
-        .is_some()
-    {
-        tool.preview_scheduled.set_value(true);
-    } else {
-        tool.pending_preview.set_value(None);
-        apply_local(session, layer_id, pose);
-    }
 }
 
 fn apply_local(session: Session, layer_id: u64, pose: RigidPlacement) {
@@ -467,9 +431,66 @@ pub(in crate::app) fn drag_to(session: Session, tool: PoseTool, at_voxel: [f64; 
         drag.current = next;
         tool.drag.set_value(Some(drag));
         tool.readout.set(Some((drag.pane, readout)));
-        preview(session, tool, drag.layer_id, next);
+        // Live preview on the GPU only: the layer's resident tiles are re-placed (or dimmed
+        // where the slice changes). No layer, scene or network change until release.
+        if let Some(planes) = plane_previews(session, drag.start_pose, next) {
+            crate::app::view::plane_gl_renderer::set_layer_preview(Some(
+                crate::app::view::plane_gl_renderer::LayerPreview {
+                    layer_id: drag.layer_id,
+                    planes,
+                    release_seq: None,
+                    released_at: None,
+                },
+            ));
+        }
+        tool.live_pivot.set(Some(next.transform_point(drag.start_pose.inverse_point(drag.pivot))));
     }
     true
+}
+
+/// How each pane orientation can preview the pose change `start -> current` from resident
+/// tiles: an exact 2D affine of pane (reference voxel) coordinates when the change maps the
+/// pane's planes onto themselves, else stale.
+fn plane_previews(
+    session: Session,
+    start: RigidPlacement,
+    current: RigidPlacement,
+) -> Option<[crate::app::view::plane_gl_renderer::PlanePreview; 3]> {
+    use crate::app::view::plane_gl_renderer::PlanePreview;
+    let reference = reference_layer(session)?.transform;
+    let delta = |world: [f64; 3]| current.transform_point(start.inverse_point(world));
+    let map = |voxel: [f64; 3]| reference.world_to_voxel(delta(reference.voxel_to_world(voxel)));
+    let planes = [Plane::Xy, Plane::Xz, Plane::Yz].map(|plane| {
+        let (h, v, c) = plane.axes();
+        let point = |ph: f64, pv: f64, pc: f64| {
+            let mut voxel = [0.0; 3];
+            voxel[h] = ph;
+            voxel[v] = pv;
+            voxel[c] = pc;
+            voxel
+        };
+        let samples = [
+            point(0.0, 0.0, 0.0),
+            point(1000.0, 0.0, 0.0),
+            point(0.0, 1000.0, 0.0),
+            point(0.0, 0.0, 1000.0),
+        ];
+        let mapped = samples.map(map);
+        let keeps_plane = samples
+            .iter()
+            .zip(&mapped)
+            .all(|(p, q)| (q[c] - p[c]).abs() < 1e-3);
+        if !keeps_plane {
+            return PlanePreview::Stale;
+        }
+        let o = [mapped[0][h], mapped[0][v]];
+        let a = (mapped[1][h] - o[0]) / 1000.0;
+        let c2 = (mapped[1][v] - o[1]) / 1000.0;
+        let b = (mapped[2][h] - o[0]) / 1000.0;
+        let d = (mapped[2][v] - o[1]) / 1000.0;
+        PlanePreview::Exact([a, b, c2, d, o[0], o[1]])
+    });
+    Some(planes)
 }
 
 /// Finish a pose drag: commit it as one undo step. Returns true when the event belonged to it.
@@ -480,6 +501,8 @@ pub(in crate::app) fn end_drag(session: Session, tool: PoseTool, pointer_id: i32
     tool.drag.set_value(None);
     tool.readout.set(None);
     tool.active_mode.set(None);
+    // The preview stays on each pane until it shows the committed pose.
+    crate::app::view::plane_gl_renderer::release_layer_preview();
     if let Some(live) = tool.live_pivot.get_untracked() {
         tool.live_pivot.set(None);
         if drag.mode == PoseDragMode::Pivot {

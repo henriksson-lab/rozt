@@ -151,6 +151,9 @@ pub(in crate::app) enum RawTextureValues {
 #[derive(Clone)]
 pub(in crate::app) struct RawPlaneTile {
     pub(in crate::app) key: RawTextureKey,
+    /// Image layer the tile shows (`u64::MAX` for label overlays): live pose previews re-place
+    /// one layer's resident tiles on the GPU.
+    pub(in crate::app) layer_id: u64,
     pub(in crate::app) values: RawTextureValues,
     pub(in crate::app) width: u32,
     pub(in crate::app) height: u32,

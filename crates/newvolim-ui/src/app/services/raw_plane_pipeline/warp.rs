@@ -514,6 +514,7 @@ async fn build_inner(
         };
         let [bx, by, bz] = work.spec.box_size;
         output.push((work.layer_id, RawPlaneTile {
+            layer_id: work.layer_id,
             key: RawTextureKey::Source {
                 chunk: work.key,
                 local_cut: 0,

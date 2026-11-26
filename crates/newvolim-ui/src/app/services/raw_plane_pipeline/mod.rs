@@ -1032,6 +1032,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     .copied()
                     .unwrap_or([display.window_start, display.window_end]);
                 output.push(RawPlaneTile {
+                    layer_id: layer.layer_id,
                     key: RawTextureKey::Source {
                         chunk: fragment_id.into(),
                         local_cut,
@@ -1399,6 +1400,7 @@ async fn build_raw_label_tiles(
         let tw = tile.texture_width as f32;
         let th = tile.texture_height as f32;
         output.push(RawPlaneTile {
+            layer_id: u64::MAX,
             key: texture_key,
             values: RawTextureValues::Label(words),
             width: tile.texture_width,

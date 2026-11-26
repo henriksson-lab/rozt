@@ -964,6 +964,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             let _ = target.set_pointer_capture(ev.pointer_id());
         }
     };
+    let release_workspace = plane_workspace.clone();
     let on_move = move |ev: web_sys::PointerEvent| {
         if let Some(tool) = pose_tool {
             if crate::app::features::layer_pose::dragging(tool) && ev.buttons() & 1 == 0 {
@@ -972,6 +973,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             } else if crate::app::features::layer_pose::dragging(tool) {
                 if let Some((at, _)) = world_at(&ev) {
                     if crate::app::features::layer_pose::drag_to(session, tool, pane_voxel(at), ev.pointer_id(), ev.shift_key()) {
+                        plane_workspace.request_frame();
                         return;
                     }
                 }
@@ -1132,6 +1134,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     };
     let on_up = move |ev: web_sys::PointerEvent| {
         if pose_tool.is_some_and(|tool| crate::app::features::layer_pose::end_drag(session, tool, ev.pointer_id())) {
+            release_workspace.request_frame();
             return;
         }
         if crate::app::features::deformation::end_drag(session, ev.pointer_id()) {

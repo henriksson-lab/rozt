@@ -1246,6 +1246,7 @@ mod tests {
         let identity = identity();
         let authority = identity.tab_id.authority.clone();
         RawPlaneTile {
+            layer_id: 1,
             key: RawTextureKey::Source {
                 chunk: PlaneFragmentId {
                     authority: authority.clone(),

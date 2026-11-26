@@ -16,6 +16,7 @@ const MIN_TILES_PER_SOURCE: usize = 16;
 const FETCH_BATCH: usize = 16;
 
 struct TileWork {
+    layer_id: u64,
     key: RawChunkKey,
     cached: Option<Arc<newvolim_protocol::SourceChunkValues>>,
     grid: ResliceGrid,
@@ -228,6 +229,7 @@ pub(super) async fn build(
                     .copied()
                     .unwrap_or([display.window_start, display.window_end]);
                 works.push(TileWork {
+                    layer_id: layer.layer_id,
                     key,
                     cached,
                     grid,
@@ -290,6 +292,7 @@ pub(super) async fn build(
             values
         };
         output.push(RawPlaneTile {
+            layer_id: work.layer_id,
             key: RawTextureKey::Source {
                 chunk: work.key,
                 local_cut: 0,

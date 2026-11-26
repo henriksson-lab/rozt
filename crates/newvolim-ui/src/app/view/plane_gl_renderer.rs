@@ -149,6 +149,7 @@ enum TextureKind {
 #[derive(Clone)]
 struct RetainedTile {
     key: RawTextureKey,
+    layer_id: u64,
     kind: TextureKind,
     array_class: TextureArrayClass,
     world_frame: [f64; 6],
@@ -174,6 +175,7 @@ impl From<&RawPlaneTile> for RetainedTile {
         };
         Self {
             key: tile.key.clone(),
+            layer_id: tile.layer_id,
             kind,
             array_class: texture_array_class(tile),
             world_frame: tile.world_frame,
@@ -377,6 +379,109 @@ struct RendererTelemetry {
 
 thread_local! {
     static TELEMETRY: RefCell<RendererTelemetry> = RefCell::new(RendererTelemetry::default());
+    static LAYER_PREVIEW: Cell<Option<LayerPreview>> = const { Cell::new(None) };
+    static LAYER_PREVIEW_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static SCENE_INSTALL_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How one pane orientation shows a layer whose pose is being dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum PlanePreview {
+    /// The pose change keeps the pane's plane (e.g. a z rotation or an in-plane move in XY):
+    /// the resident tiles are exact after this 2D affine of pane coordinates,
+    /// `[h, v] -> [a*h + b*v + e, c*h + d*v + f]` for `[a, b, c, d, e, f]`.
+    Exact([f64; 6]),
+    /// The slice through the layer changes: its last tiles are shown dimmed until release.
+    Stale,
+}
+
+/// Live pose preview of one image layer: its resident tiles are re-placed (or dimmed) on the
+/// GPU, with no refetch, reslice or scene rebuild. After release it keeps applying to a pane
+/// until that pane installs a scene built with the committed pose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) struct LayerPreview {
+    pub(in crate::app) layer_id: u64,
+    /// For XY, XZ and YZ panes.
+    pub(in crate::app) planes: [PlanePreview; 3],
+    pub(in crate::app) release_seq: Option<u64>,
+    pub(in crate::app) released_at: Option<f64>,
+}
+
+pub(in crate::app) fn set_layer_preview(preview: Option<LayerPreview>) {
+    LAYER_PREVIEW.with(|value| value.set(preview));
+    LAYER_PREVIEW_GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
+}
+
+/// The drag ended: keep the preview on each pane only until it installs a newer scene.
+pub(in crate::app) fn release_layer_preview() {
+    if let Some(mut preview) = LAYER_PREVIEW.with(Cell::get) {
+        preview.release_seq = Some(SCENE_INSTALL_SEQ.with(Cell::get));
+        preview.released_at = Some(now());
+        set_layer_preview(Some(preview));
+    }
+}
+
+fn next_install_seq() -> u64 {
+    SCENE_INSTALL_SEQ.with(|value| {
+        let next = value.get().wrapping_add(1);
+        value.set(next);
+        next
+    })
+}
+
+/// Opacity factor of a layer's tiles in a pane under the live preview (dimmed when stale).
+fn preview_opacity(pane: &PaneRenderState, layer_id: u64) -> f32 {
+    let Some(preview) = LAYER_PREVIEW.with(Cell::get) else {
+        return 1.0;
+    };
+    if preview.layer_id != layer_id || preview.release_seq.is_some_and(|seq| pane.install_seq > seq) {
+        return 1.0;
+    }
+    let index = match pane.semantic.plane.as_str() {
+        "xy" => 0,
+        "xz" => 1,
+        "yz" => 2,
+        _ => return 1.0,
+    };
+    if preview.planes[index] == PlanePreview::Stale { 0.35 } else { 1.0 }
+}
+
+/// The pane's scene with the live preview applied, if one applies to it.
+fn previewed_scene<'a>(pane: &'a PaneRenderState) -> std::borrow::Cow<'a, [RetainedTile]> {
+    let Some(preview) = LAYER_PREVIEW.with(Cell::get) else {
+        return std::borrow::Cow::Borrowed(&pane.scene);
+    };
+    if preview.release_seq.is_some_and(|seq| pane.install_seq > seq) {
+        return std::borrow::Cow::Borrowed(&pane.scene);
+    }
+    let index = match pane.semantic.plane.as_str() {
+        "xy" => 0,
+        "xz" => 1,
+        "yz" => 2,
+        _ => return std::borrow::Cow::Borrowed(&pane.scene),
+    };
+    if !pane.scene.iter().any(|tile| tile.layer_id == preview.layer_id && tile.warp.is_none()) {
+        return std::borrow::Cow::Borrowed(&pane.scene);
+    }
+    let mut scene = pane.scene.clone();
+    for tile in scene.iter_mut().filter(|tile| tile.layer_id == preview.layer_id && tile.warp.is_none()) {
+        match preview.planes[index] {
+            PlanePreview::Exact([a, b, c, d, e, f]) => {
+                let [ox, oy, ux, uy, vx, vy] = tile.world_frame;
+                tile.world_frame = [
+                    a * ox + b * oy + e,
+                    c * ox + d * oy + f,
+                    a * ux + b * uy,
+                    c * ux + d * uy,
+                    a * vx + b * vy,
+                    c * vx + d * vy,
+                ];
+            }
+            // Dimmed through `preview_opacity` (opacity is a per-batch uniform).
+            PlanePreview::Stale => {}
+        }
+    }
+    std::borrow::Cow::Owned(scene)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -467,6 +572,11 @@ pub(in crate::app) struct PlaneGlWorkspace {
 impl PlaneGlWorkspace {
     /// Stamp an input that changes what the panes show (e.g. a knot drag) for the
     /// input-to-present telemetry, as camera changes do.
+    /// Redraw on the next animation frame (e.g. after a live layer preview change).
+    pub(in crate::app) fn request_frame(&self) {
+        self.schedule_frame();
+    }
+
     pub(crate) fn note_input(&self) {
         self.state.borrow_mut().pending_input_at.get_or_insert_with(now);
     }
@@ -1306,6 +1416,8 @@ struct PaneRenderState {
     /// non-resident tiles directly showed a black pane that filled in over tens of frames: a
     /// visible flash on every slice step of a many-layer view.
     staged: Option<StagedScene>,
+    /// Sequence number of the scene install that produced `scene` (live preview release).
+    install_seq: u64,
 }
 
 struct StagedScene {
@@ -1440,6 +1552,8 @@ struct PlaneGlRenderer {
     pending_upload_fences: VecDeque<PendingUploadFence>,
     dirty_panes: HashSet<PlaneSurfaceKey>,
     full_redraw: bool,
+    /// Live layer preview generation the draw plans were built with.
+    preview_generation: u64,
 }
 
 impl PlaneGlRenderer {
@@ -1579,6 +1693,7 @@ impl PlaneGlRenderer {
             pending_upload_fences: VecDeque::new(),
             dirty_panes: HashSet::new(),
             full_redraw: true,
+            preview_generation: 0,
         })
     }
 
@@ -1746,6 +1861,7 @@ impl PlaneGlRenderer {
                 draw_plan_dirty: true,
                 warp_plan: None,
                 staged: None,
+                install_seq: next_install_seq(),
             },
         );
         self.dirty_panes.insert(surface);
@@ -1946,6 +2062,7 @@ impl PlaneGlRenderer {
             }
             pane.scene = staged.scene;
             pane.semantic = staged.semantic;
+            pane.install_seq = next_install_seq();
             pane.extent = staged.extent;
             pane.draw_plan_dirty = true;
             self.dirty_panes.insert(surface);
@@ -2712,6 +2829,20 @@ impl PlaneGlRenderer {
         input_to_present_ms: Option<f64>,
     ) -> Result<(), String> {
         let started = now();
+        // A released preview that no pane picked up within 10 s (its scene never changed) ends.
+        if let Some(preview) = LAYER_PREVIEW.with(Cell::get) {
+            if preview.released_at.is_some_and(|at| started - at > 10_000.0) {
+                set_layer_preview(None);
+            }
+        }
+        let preview_generation = LAYER_PREVIEW_GENERATION.with(Cell::get);
+        if preview_generation != self.preview_generation {
+            self.preview_generation = preview_generation;
+            for (surface, pane) in self.panes.iter_mut() {
+                pane.draw_plan_dirty = true;
+                self.dirty_panes.insert(*surface);
+            }
+        }
         let gpu_query = self
             .gpu_timer_supported
             .then(|| self.gl.create_query())
@@ -2773,7 +2904,7 @@ impl PlaneGlRenderer {
                 .panes
                 .get_mut(&surface)
                 .expect("dirty pane remains present");
-            pane.draw_batches = build_draw_batches(&self.gl, &pane.scene, &self.textures)?;
+            pane.draw_batches = build_draw_batches(&self.gl, &previewed_scene(pane), &self.textures)?;
             pane.draw_plan_dirty = false;
         }
         self.record_gpu_high_water();
@@ -2934,7 +3065,7 @@ impl PlaneGlRenderer {
                     let Some(presentation) = self.label_presentations.get(presentation_key) else {
                         continue;
                     };
-                    self.gl.uniform1f(program.opacity.as_ref(), tile.opacity);
+                    self.gl.uniform1f(program.opacity.as_ref(), tile.opacity * preview_opacity(pane, tile.layer_id));
                     self.gl.active_texture(Gl::TEXTURE1);
                     self.gl
                         .bind_texture(Gl::TEXTURE_2D, Some(&presentation.value));
@@ -2965,7 +3096,7 @@ impl PlaneGlRenderer {
                         tile.color[1],
                         tile.color[2],
                     );
-                    self.gl.uniform1f(program.opacity.as_ref(), tile.opacity);
+                    self.gl.uniform1f(program.opacity.as_ref(), tile.opacity * preview_opacity(pane, tile.layer_id));
                     self.gl
                         .uniform1i(program.inverted.as_ref(), i32::from(tile.inverted));
                 }
