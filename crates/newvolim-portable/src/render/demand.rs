@@ -700,6 +700,126 @@ pub fn dataset_chunk_native_plane(
     )
 }
 
+/// Thick-slab plane pixels: the cut plane of each named chunk (or crop) reduced over
+/// `slab.before` slices below and `slab.after` above the cut (clamped to the array). Named
+/// chunks are the ones containing `cut`; their neighbours along the cut axis are read here.
+/// The result has the plane reader's layout and scalar type; `Mean` rounds to nearest.
+pub fn dataset_chunk_native_slab(
+    content: &crate::session::DatasetLevelContent,
+    pixels: &crate::session::DatasetPixels,
+    source_index: u32,
+    chunks_xyz: &[Xyz<u32>],
+    regions: &[SourcePlaneChunkRegion],
+    frame: PlaneFrame,
+    cut: u32,
+    slab: newvolim_protocol::SourceSlabRange,
+) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    use crate::session::NativeChunkScalar as S;
+    let dimensions = Xyz(content.dimensions_xyz());
+    let chunk_shape = Xyz(content.chunk_shape_xyz());
+    if cut >= dimensions[frame.cut] {
+        return Err(format!(
+            "plane cut {cut} is outside source dimension {}",
+            dimensions[frame.cut]
+        ));
+    }
+    let first = cut.saturating_sub(slab.before);
+    let last = cut
+        .saturating_add(slab.after)
+        .min(dimensions[frame.cut].saturating_sub(1));
+    let depth = chunk_shape[frame.cut].max(1);
+    let mut accumulator: Option<(S, Vec<Vec<f64>>)> = None;
+    let mut count = 0_u32;
+    for slice in first..=last {
+        let moved_chunks = chunks_xyz
+            .iter()
+            .map(|chunk| {
+                let mut chunk = *chunk;
+                chunk[frame.cut] = slice / depth;
+                chunk
+            })
+            .collect::<Vec<_>>();
+        let moved_regions = regions
+            .iter()
+            .map(|region| {
+                let mut region = *region;
+                region.chunk[frame.cut] = slice / depth;
+                region
+            })
+            .collect::<Vec<_>>();
+        let (scalar, planes) = dataset_chunk_native_plane(
+            content,
+            pixels,
+            source_index,
+            &moved_chunks,
+            &moved_regions,
+            frame,
+            slice,
+        )?;
+        let values = planes
+            .iter()
+            .map(|plane| decode_native_values(scalar, plane))
+            .collect::<Vec<_>>();
+        count += 1;
+        match &mut accumulator {
+            None => accumulator = Some((scalar, values)),
+            Some((_, sums)) => {
+                for (sum, plane) in sums.iter_mut().zip(values) {
+                    for (acc, value) in sum.iter_mut().zip(plane) {
+                        *acc = match slab.reduction {
+                            newvolim_protocol::SlabReduction::Max => acc.max(value),
+                            newvolim_protocol::SlabReduction::Min => acc.min(value),
+                            newvolim_protocol::SlabReduction::Mean => *acc + value,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    let (scalar, planes) = accumulator.ok_or("slab has no slices")?;
+    let mean = slab.reduction == newvolim_protocol::SlabReduction::Mean;
+    let planes = planes
+        .into_iter()
+        .map(|plane| {
+            let mut bytes = Vec::with_capacity(plane.len() * scalar.bytes());
+            for value in plane {
+                let value = if mean { value / f64::from(count) } else { value };
+                match scalar {
+                    S::U8 => bytes.push(value.round().clamp(0.0, 255.0) as u8),
+                    S::U16 => bytes.extend_from_slice(
+                        &(value.round().clamp(0.0, 65_535.0) as u16).to_le_bytes(),
+                    ),
+                    S::U32 => bytes.extend_from_slice(
+                        &(value.round().clamp(0.0, u32::MAX as f64) as u32).to_le_bytes(),
+                    ),
+                    S::F32 => bytes.extend_from_slice(&(value as f32).to_le_bytes()),
+                }
+            }
+            bytes
+        })
+        .collect();
+    Ok((scalar, planes))
+}
+
+fn decode_native_values(scalar: crate::session::NativeChunkScalar, bytes: &[u8]) -> Vec<f64> {
+    use crate::session::NativeChunkScalar as S;
+    match scalar {
+        S::U8 => bytes.iter().map(|&v| f64::from(v)).collect(),
+        S::U16 => bytes
+            .chunks_exact(2)
+            .map(|v| f64::from(u16::from_le_bytes([v[0], v[1]])))
+            .collect(),
+        S::U32 => bytes
+            .chunks_exact(4)
+            .map(|v| f64::from(u32::from_le_bytes([v[0], v[1], v[2], v[3]])))
+            .collect(),
+        S::F32 => bytes
+            .chunks_exact(4)
+            .map(|v| f64::from(f32::from_le_bytes([v[0], v[1], v[2], v[3]])))
+            .collect(),
+    }
+}
+
 fn crop_plane_regions(
     scalar: crate::session::NativeChunkScalar,
     chunks: &[std::sync::Arc<Vec<u8>>],

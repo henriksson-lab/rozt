@@ -52,7 +52,9 @@ pub use common::view::{
     ImageInstanceTransformEdit, PersistedUiCapability, SavedChannelWindow, SavedGateClause,
     SavedGateDefinition, SavedGatePlot, SavedImageInstance, ShareCurrentView, ShareLink,
     SharedView, SharedViewSummary, ViewApplyReport, ViewerSnapshot, WorkspaceView,
-    VIEWER_SNAPSHOT_VERSION,
+    VIEWER_SNAPSHOT_VERSION, PaneSlotConfig, PaneSlotContent, PlaneBookmark, PlaneSlab, SlabAnchor,
+    SlabReduction,
+    MAX_PLANE_SLAB_SLICES,
 };
 pub use coordinates::axis::{Axis3, Xyz, Zyx};
 pub use coordinates::bspline::{
@@ -142,7 +144,7 @@ pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, is_content_revision_token,
     source_content_revision, SceneChunksRequest, SourceContentChunkList, SourceContentChunksQuery,
     SourceChunkScalar, SourceChunkValues, SourcePlaneChunkRegion, SourcePlaneChunksRequest,
-    MAX_CONTENT_CHUNKS_PER_GET, MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
+    SourceSlabRange, MAX_CONTENT_CHUNKS_PER_GET, MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
     SOURCE_CHUNK_BUDGET_HEADER_BYTES, SOURCE_CHUNK_BUDGET_RECORD_BYTES, UNIFORM_CHUNK_MARKER,
 };
 pub use render::dataset::{

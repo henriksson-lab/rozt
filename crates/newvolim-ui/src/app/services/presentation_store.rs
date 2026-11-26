@@ -117,6 +117,11 @@ pub(in crate::app) enum PresentationCommand {
     PreviewInvalidated,
     LayerCardDisclosure { id: u64, expanded: bool },
     SamCardDisclosure { id: String, expanded: bool },
+    /// Replace one grid slot's configuration (content, center lock, offset, slab).
+    PaneSlotChanged(newvolim_protocol::PaneSlotConfig),
+    PaneSlotsRestored(Vec<newvolim_protocol::PaneSlotConfig>),
+    PlaneBookmarksChanged(Vec<newvolim_protocol::PlaneBookmark>),
+    ActivePaneChanged(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +154,11 @@ pub(in crate::app) struct PresentationDomainStore {
     preview_generation: StoredValue<u64>,
     layer_card_expanded: RwSignal<HashMap<u64, bool>>,
     sam_card_expanded: RwSignal<HashMap<String, bool>>,
+    pane_slots: RwSignal<Vec<newvolim_protocol::PaneSlotConfig>>,
+    /// Only the per-slot content choice, so layout rebuilds ignore slab/offset edits.
+    slot_contents: Memo<[Option<newvolim_protocol::PaneSlotContent>; 4]>,
+    plane_bookmarks: RwSignal<Vec<newvolim_protocol::PlaneBookmark>>,
+    active_pane: RwSignal<u8>,
 }
 
 macro_rules! read_signal { ($($name:ident : $ty:ty),+ $(,)?) => {$(pub(in crate::app) fn $name(self) -> ReadSignal<$ty> { self.$name.read_only() })+}; }
@@ -159,7 +169,23 @@ impl PresentationDomainStore {
         image_volume_visible: bool, lossy_interactive_volume: bool, renderer: Renderer, movies: Vec<MovieProjectSummary>,
         bookmarks: Vec<BookmarkSummary>, shared_views: Vec<SharedViewSummary>, active_bookmark: Option<Bookmark>,
         movie: Option<MovieProject>, movie_time: f64, movie_playing: bool, movie_frame_scene: Option<SceneSnapshot>,
-        layer_card_expanded: HashMap<u64, bool>, sam_card_expanded: HashMap<String, bool>);
+        layer_card_expanded: HashMap<u64, bool>, sam_card_expanded: HashMap<String, bool>,
+        pane_slots: Vec<newvolim_protocol::PaneSlotConfig>, plane_bookmarks: Vec<newvolim_protocol::PlaneBookmark>,
+        active_pane: u8);
+    pub(in crate::app) fn slot_contents(self) -> Memo<[Option<newvolim_protocol::PaneSlotContent>; 4]> {
+        self.slot_contents
+    }
+    /// One grid slot's configuration; defaults for slots never configured.
+    pub(in crate::app) fn pane_slot(self, slot: u8) -> newvolim_protocol::PaneSlotConfig {
+        self.pane_slots
+            .with(|slots| slots.iter().find(|config| config.slot == slot).copied())
+            .unwrap_or_else(|| newvolim_protocol::PaneSlotConfig::new(slot))
+    }
+    pub(in crate::app) fn pane_slot_untracked(self, slot: u8) -> newvolim_protocol::PaneSlotConfig {
+        self.pane_slots
+            .with_untracked(|slots| slots.iter().find(|config| config.slot == slot).copied())
+            .unwrap_or_else(|| newvolim_protocol::PaneSlotConfig::new(slot))
+    }
     pub(in crate::app) fn previous_preset(self) -> Option<PanePreset> {
         self.previous_preset.get_value()
     }
@@ -229,10 +255,25 @@ impl PresentationDomainStore {
                     m.insert(id, expanded);
                 })
             }
+            PresentationCommand::PaneSlotChanged(config) => self.pane_slots.update(|slots| {
+                slots.retain(|existing| existing.slot != config.slot);
+                if config != newvolim_protocol::PaneSlotConfig::new(config.slot) {
+                    slots.push(config);
+                    slots.sort_by_key(|existing| existing.slot);
+                }
+            }),
+            PresentationCommand::PaneSlotsRestored(slots) => self.pane_slots.set(slots),
+            PresentationCommand::PlaneBookmarksChanged(bookmarks) => self.plane_bookmarks.set(bookmarks),
+            PresentationCommand::ActivePaneChanged(slot) => {
+                if self.active_pane.get_untracked() != slot {
+                    self.active_pane.set(slot)
+                }
+            }
         }
     }
 
     pub fn new() -> Self {
+        let pane_slots = RwSignal::new(Vec::new());
         Self {
             camera: RwSignal::new(Camera::default()),
             view_mode: RwSignal::new(ViewMode::Grid),
@@ -258,6 +299,19 @@ impl PresentationDomainStore {
             pending_shared_view: StoredValue::new(None),
             pending_default_view: StoredValue::new(false),
             movie: RwSignal::new(None),
+            pane_slots,
+            slot_contents: Memo::new(move |_| {
+                pane_slots.with(|slots| {
+                    std::array::from_fn(|slot| {
+                        slots
+                            .iter()
+                            .find(|config| usize::from(config.slot) == slot)
+                            .and_then(|config| config.content)
+                    })
+                })
+            }),
+            plane_bookmarks: RwSignal::new(Vec::new()),
+            active_pane: RwSignal::new(0),
             movie_time: RwSignal::new(0.0),
             movie_playing: RwSignal::new(false),
             movie_frame_scene: RwSignal::new(None),

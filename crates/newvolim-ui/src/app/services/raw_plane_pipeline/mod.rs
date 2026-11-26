@@ -798,6 +798,33 @@ pub(in crate::app) async fn build_raw_plane_tiles(
             continue;
         }
         let source_cut = mapped_cut.floor() as u32;
+        // The pane's thick slab, as slices of this layer's level before/after its cut. The
+        // reference slab edges are mapped through the layer placement, so scale differs freely.
+        let slab = (!state.slab.is_single()).then(|| {
+            let (before, after) = state.slab.extent_before_after();
+            let edge = |reference_cut: f64| {
+                let mut point = focus;
+                point[cut_axis] = reference_cut;
+                mapping.reference_to_source(point)[cut_axis]
+            };
+            let low = edge(f64::from(cut) + 0.5 - f64::from(before));
+            let high = edge(f64::from(cut) + 0.5 + f64::from(after));
+            let (low, high) = (low.min(high), low.max(high));
+            let centre = f64::from(source_cut) + 0.5;
+            newvolim_protocol::SourceSlabRange {
+                reduction: state.slab.reduction,
+                before: (centre - low).round().clamp(0.0, f64::from(newvolim_protocol::MAX_PLANE_SLAB_SLICES / 2)) as u32,
+                after: (high - centre).round().clamp(0.0, f64::from(newvolim_protocol::MAX_PLANE_SLAB_SLICES / 2)) as u32,
+            }
+        }).filter(|slab| !slab.is_single());
+        // Chunks along the cut axis that the slab reaches; occupancy must consider all of them.
+        let slab_chunk_range = {
+            let low = source_cut.saturating_sub(slab.map_or(0, |slab| slab.before));
+            let high = source_cut
+                .saturating_add(slab.map_or(0, |slab| slab.after))
+                .min(dims[cut_axis].saturating_sub(1));
+            (low / chunks[cut_axis], high / chunks[cut_axis])
+        };
         let source_bounds = [
             mapped_bounds[0].floor().clamp(0.0, f64::from(dims[h_axis])) as u32,
             mapped_bounds[1].floor().clamp(0.0, f64::from(dims[v_axis])) as u32,
@@ -816,11 +843,13 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         maximum[v_axis] = source_bounds[3].saturating_sub(1) / chunks[v_axis];
         maximum[cut_axis] = minimum[cut_axis];
         // Cull instances with no stored chunk in the visible slab before enumerating chunks.
+        let (mut slab_minimum, mut slab_maximum) = (minimum, maximum);
+        slab_minimum[cut_axis] = slab_chunk_range.0;
+        slab_maximum[cut_axis] = slab_chunk_range.1;
         if layer.occupancy.as_ref().is_some_and(|occupancy| {
-            layer
-                .channels
-                .iter()
-                .all(|channel| !occupancy.may_intersect(channel.source_index, minimum, maximum))
+            layer.channels.iter().all(|channel| {
+                !occupancy.may_intersect(channel.source_index, slab_minimum, slab_maximum)
+            })
         }) {
             continue;
         }
@@ -861,7 +890,11 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                             }
                             // Chunks absent on disk are zero fill: nothing to fetch or draw.
                             if layer.occupancy.as_ref().is_some_and(|occupancy| {
-                                !occupancy.may_hold_data(channel.source_index, xyz)
+                                (slab_chunk_range.0..=slab_chunk_range.1).all(|depth| {
+                                    let mut probe = xyz;
+                                    probe[cut_axis] = depth;
+                                    !occupancy.may_hold_data(channel.source_index, probe)
+                                })
                             }) {
                                 continue;
                             }
@@ -886,6 +919,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                                 plane,
                                 source_cut,
                                 crop_uv,
+                                slab,
                                 array_timepoint: layer.array_timepoint,
                                 priority: {
                                     let center_h = f64::from(chunk_origin_h + region_u)
@@ -1639,7 +1673,11 @@ async fn fetch_source_chunk_requests(
         for batch in plan_content_batches(&requests)? {
             let target = crate::transport::core::route_target::<
                 newvolim_api_contracts::endpoints::PortableSourceContentChunks,
-            >(origin, &path, &batch.list.to_query())?;
+            >(origin, &path, &{
+                let mut query = batch.list.to_query();
+                query.slab = key.slab.map(|slab| slab.token());
+                query
+            })?;
             batches.push(WireBatch {
                 wire: WireRequest::Content(target),
                 members: batch

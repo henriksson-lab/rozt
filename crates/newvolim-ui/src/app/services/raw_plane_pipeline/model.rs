@@ -227,6 +227,8 @@ pub(in crate::app) struct RawPlaneState {
     pub(in crate::app) content: Rc<RawPlaneContent>,
     pub(in crate::app) focus: [f64; 3],
     pub(in crate::app) zoom: f64,
+    /// Thick-slab projection of this pane, in reference slices.
+    pub(in crate::app) slab: newvolim_protocol::PlaneSlab,
 }
 
 impl Deref for RawPlaneState {

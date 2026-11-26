@@ -158,8 +158,11 @@ pub(in crate::app) fn RawPlaneCanvas(
             source_plan_cache,
         })));
     });
+    // Only this pane's slab; other slot edits do not rebuild its source.
+    let slab = Memo::new(move |_| session.resources.presentation().pane_slot(pane_id.0).slab);
     let source = Signal::derive_local(move || {
         let (focus_in_plane, zoom) = camera.get();
+        let slab = slab.get();
         let plane_cut = cut.get();
         let content = content.get()?;
         Some((
@@ -176,6 +179,7 @@ pub(in crate::app) fn RawPlaneCanvas(
                     focus
                 },
                 zoom,
+                slab,
             },
             plane_cut,
         ))

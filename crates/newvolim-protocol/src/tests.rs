@@ -922,8 +922,24 @@ fn content_chunk_keys_are_canonical_and_round_trip() {
         SourceContentChunkList::from_query(&SourceContentChunksQuery {
             chunks: chunks.map(str::to_owned),
             regions: regions.map(str::to_owned),
+            slab: None,
         })
     };
+    // Slab tokens: reduction, then canonical before/after counts; a single slice is not a slab.
+    use crate::{SlabReduction, SourceSlabRange};
+    assert_eq!(
+        SourceSlabRange::parse("mean.3.4"),
+        Ok(SourceSlabRange { reduction: SlabReduction::Mean, before: 3, after: 4 })
+    );
+    assert_eq!(SourceSlabRange::parse("max.0.5").unwrap().token(), "max.0.5");
+    assert!(SourceSlabRange::parse("max.0.0").is_err());
+    assert!(SourceSlabRange::parse("sum.1.1").is_err());
+    assert!(SourceSlabRange::parse("min.01.1").is_err());
+    assert!(SourceSlabRange::parse("min.400.200").is_err());
+    let slab = crate::PlaneSlab { slices: 4, reduction: SlabReduction::Max, anchor: crate::SlabAnchor::Centered };
+    assert_eq!(slab.extent_before_after(), (1, 2));
+    let slab = crate::PlaneSlab { anchor: crate::SlabAnchor::Before, ..slab };
+    assert_eq!(slab.extent_before_after(), (3, 0));
     // Exactly one list, canonical numbers, strictly ascending, bounded, nonzero crops.
     assert!(parse(None, None).is_err());
     assert!(parse(Some("0.0.0"), Some("0.0.0.0.0.1.1")).is_err());

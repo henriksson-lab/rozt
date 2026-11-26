@@ -154,6 +154,51 @@ impl PanePreset {
     }
 }
 
+/// Apply per-slot content choices (slot = leaf `PaneId`) to a grid layout. Only plane and 3D
+/// leaves are replaceable; at most one leaf shows the 3D view: an explicit 3D choice wins over a
+/// default 3D leaf, which then shows XY instead.
+pub fn apply_slot_contents(
+    layout: &mut PaneLayout,
+    contents: [Option<newvolim_protocol::PaneSlotContent>; 4],
+) {
+    use newvolim_protocol::PaneSlotContent;
+    let chosen_volume = contents
+        .iter()
+        .position(|content| *content == Some(PaneSlotContent::Volume));
+    fn walk(
+        layout: &mut PaneLayout,
+        contents: &[Option<newvolim_protocol::PaneSlotContent>; 4],
+        chosen_volume: Option<usize>,
+    ) {
+        match layout {
+            PaneLayout::Split { first, second, .. } => {
+                walk(first, contents, chosen_volume);
+                walk(second, contents, chosen_volume);
+            }
+            PaneLayout::Leaf { id, content } => {
+                if !matches!(content, PaneContent::Slice(_) | PaneContent::Volume3D) {
+                    return;
+                }
+                let slot = usize::from(id.0);
+                match contents.get(slot).copied().flatten() {
+                    Some(choice) => {
+                        *content = match choice.plane() {
+                            Some(plane) => PaneContent::Slice(plane),
+                            None if chosen_volume == Some(slot) => PaneContent::Volume3D,
+                            None => PaneContent::Slice(Plane::Xy),
+                        }
+                    }
+                    None if *content == PaneContent::Volume3D && chosen_volume.is_some() => {
+                        *content = PaneContent::Slice(Plane::Xy)
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    walk(layout, &contents, chosen_volume);
+}
+
 fn split(first: PaneContent, second: PaneContent, axis: SplitAxis, ratio: f64) -> PaneLayout {
     PaneLayout::Split {
         id: PaneSplitId::Analysis,
@@ -503,6 +548,44 @@ mod tests {
         assert_eq!(
             WorkspaceSurfaceLayout::from_measured(1, [100, 10], vec![inside, inside]),
             Err(WorkspaceSurfaceLayoutError::DuplicatePane(PaneId(7)))
+        );
+    }
+}
+
+#[cfg(test)]
+mod slot_content_tests {
+    use super::*;
+    use newvolim_protocol::PaneSlotContent;
+
+    fn leaves(layout: &PaneLayout, out: &mut Vec<(u8, PaneContent)>) {
+        match layout {
+            PaneLayout::Leaf { id, content } => out.push((id.0, *content)),
+            PaneLayout::Split { first, second, .. } => {
+                leaves(first, out);
+                leaves(second, out);
+            }
+        }
+    }
+
+    #[test]
+    fn slot_choices_replace_grid_leaves_and_keep_a_single_volume() {
+        let mut layout = PanePreset::VolumeReview.layout(0.5, [0.5, 0.5]);
+        apply_slot_contents(
+            &mut layout,
+            [None, Some(PaneSlotContent::Volume), Some(PaneSlotContent::Xy), None],
+        );
+        let mut found = Vec::new();
+        leaves(&layout, &mut found);
+        found.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            found,
+            vec![
+                (0, PaneContent::Slice(Plane::Xy)),
+                (1, PaneContent::Volume3D),
+                (2, PaneContent::Slice(Plane::Xy)),
+                // The default 3D slot yields to the explicit choice.
+                (3, PaneContent::Slice(Plane::Xy)),
+            ]
         );
     }
 }

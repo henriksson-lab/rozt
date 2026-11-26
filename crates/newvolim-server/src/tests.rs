@@ -4997,8 +4997,8 @@ fn content_chunk_paths_render_and_etags_follow_the_key() {
         content_chunk_url(&path, &list),
         "/v1/datasets/ds_abc/content/zarr-metadata-sha256%3A0f/source-chunks/2/1/0/xz/17?chunks=0.1.2_3.1.2"
     );
-    let etag = content_chunks_etag(&path, &list);
-    assert_eq!(etag, content_chunks_etag(&path.clone(), &list.clone()));
+    let etag = content_chunks_etag(&path, &list, None);
+    assert_eq!(etag, content_chunks_etag(&path.clone(), &list.clone(), None));
     for changed in [
         endpoints::DatasetSourceContentChunksPath {
             revision: "zarr-metadata-sha256:10".into(),
@@ -5013,12 +5013,14 @@ fn content_chunk_paths_render_and_etags_follow_the_key() {
             ..path.clone()
         },
     ] {
-        assert_ne!(content_chunks_etag(&changed, &list), etag);
+        assert_ne!(content_chunks_etag(&changed, &list, None), etag);
     }
     assert_ne!(
-        content_chunks_etag(&path, &SourceContentChunkList::Chunks(vec![Xyz([0, 1, 2])])),
+        content_chunks_etag(&path, &SourceContentChunkList::Chunks(vec![Xyz([0, 1, 2])]), None),
         etag
     );
+    let slab = newvolim_protocol::SourceSlabRange::parse("max.2.3").unwrap();
+    assert_ne!(content_chunks_etag(&path, &list, Some(slab)), etag);
     let mut headers = HeaderMap::new();
     assert!(!if_none_match_hits(&headers, &etag));
     headers.insert(

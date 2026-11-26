@@ -13,6 +13,7 @@ mod ortho_gesture;
 mod ortho_projection;
 mod ortho_tile_surface;
 pub(in crate::app) mod overlay_components;
+pub(in crate::app) mod pane_slot_controls;
 pub(in crate::app) mod plane_gl_overlay;
 mod plane_gl_warp;
 pub(in crate::app) mod plane_gl_renderer;

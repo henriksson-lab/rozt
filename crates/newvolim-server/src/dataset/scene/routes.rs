@@ -221,6 +221,7 @@ pub(crate) const CONTENT_CACHE_CONTROL: &str = "private, max-age=31536000, immut
 pub(crate) fn content_chunks_etag(
     path: &endpoints::DatasetSourceContentChunksPath,
     list: &SourceContentChunkList,
+    slab: Option<newvolim_protocol::SourceSlabRange>,
 ) -> String {
     use sha2::{Digest, Sha256};
     let query = list.to_query();
@@ -236,6 +237,7 @@ pub(crate) fn content_chunks_etag(
         &path.cut.to_string(),
         query.chunks.as_deref().unwrap_or(""),
         query.regions.as_deref().unwrap_or(""),
+        &slab.map(|slab| slab.token()).unwrap_or_default(),
     ] {
         digest.update((field.len() as u64).to_le_bytes());
         digest.update(field.as_bytes());
@@ -282,6 +284,12 @@ pub(crate) async fn browser_source_content_chunks(
     }
     let list = SourceContentChunkList::from_query(&query)
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
+    let slab = query
+        .slab
+        .as_deref()
+        .map(newvolim_protocol::SourceSlabRange::parse)
+        .transpose()
+        .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))?;
     let (dataset_id, _, root) = state
         .resolver
         .resolve_canonical_dataset_record(&path.dataset)?;
@@ -322,7 +330,7 @@ pub(crate) async fn browser_source_content_chunks(
         ));
     }
     let revision_ms = resolve_started.elapsed().as_secs_f64() * 1_000.0;
-    let etag = content_chunks_etag(&path, &list);
+    let etag = content_chunks_etag(&path, &list, slab);
     let etag_value = HeaderValue::from_str(&etag).map_err(|error| {
         CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
     })?;
@@ -359,6 +367,7 @@ pub(crate) async fn browser_source_content_chunks(
             plane,
             cut: path.cut,
             list,
+            slab,
         })
         .await
         .map_err(application_error)?;

@@ -388,6 +388,28 @@ pub fn App() -> impl IntoView {
             {
                 session.sam_actions().redo_sam_prompt();
             }
+        } else if matches!(ev.key().as_str(), "[" | "]")
+            && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key())
+            && session.route.page.get_untracked() == WorkspacePage::Dataset
+            && !session
+                .resources
+                .annotations()
+                .tool
+                .get_untracked()
+                .is_sam_brush()
+            && !session
+                .resources
+                .presentation()
+                .plane_bookmarks()
+                .get_untracked()
+                .is_empty()
+        {
+            // Step through the view's plane bookmarks on the active pane.
+            ev.prevent_default();
+            super::pane_slot_controls::step_plane_bookmark(
+                session,
+                if ev.key() == "]" { 1 } else { -1 },
+            );
         } else if matches!(ev.key().as_str(), "[" | "]" | "{" | "}")
             && session
                 .resources

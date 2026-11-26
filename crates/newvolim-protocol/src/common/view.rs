@@ -259,6 +259,190 @@ pub struct WorkspaceView {
     /// How sparse time series choose data for this dataset tab.
     #[serde(default)]
     pub time_selection_policy: TimeSelectionPolicy,
+    /// Per-slot pane configuration of the grid layout, by slot index (0 top-left, 1 bottom-left,
+    /// 2 top-right, 3 bottom-right). Missing slots keep the layout's default content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pane_slots: Vec<PaneSlotConfig>,
+    /// Named plane positions stored with a view. Choosing one sets the active pane.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plane_bookmarks: Vec<PlaneBookmark>,
+}
+
+/// What one grid slot shows.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneSlotContent {
+    Xy,
+    Xz,
+    Yz,
+    Volume,
+}
+
+impl PaneSlotContent {
+    pub fn plane(self) -> Option<OrthogonalPlane> {
+        match self {
+            Self::Xy => Some(OrthogonalPlane::Xy),
+            Self::Xz => Some(OrthogonalPlane::Xz),
+            Self::Yz => Some(OrthogonalPlane::Yz),
+            Self::Volume => None,
+        }
+    }
+
+    pub fn from_plane(plane: OrthogonalPlane) -> Self {
+        match plane {
+            OrthogonalPlane::Xy => Self::Xy,
+            OrthogonalPlane::Xz => Self::Xz,
+            OrthogonalPlane::Yz => Self::Yz,
+        }
+    }
+}
+
+/// One grid slot: its content, how its plane follows the shared crosshair, and its slab.
+///
+/// A slot with `lockCenter` (the default) shows the crosshair's plane shifted by `cutOffset`
+/// slices of the reference image along the slot's normal; e.g. two XY slots at offsets 0 and 5
+/// show two linked planes that move together. An unlocked slot keeps its own `cut`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PaneSlotConfig {
+    pub slot: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<PaneSlotContent>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub lock_center: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cut_offset: i32,
+    /// Reference-image slice an unlocked slot shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<u32>,
+    #[serde(default, skip_serializing_if = "PlaneSlab::is_single")]
+    pub slab: PlaneSlab,
+}
+
+impl PaneSlotConfig {
+    pub fn new(slot: u8) -> Self {
+        Self {
+            slot,
+            content: None,
+            lock_center: true,
+            cut_offset: 0,
+            cut: None,
+            slab: PlaneSlab::default(),
+        }
+    }
+}
+
+/// How a thick slab of slices is reduced to one 2D image.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlabReduction {
+    #[default]
+    Max,
+    Mean,
+    Min,
+}
+
+impl SlabReduction {
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Max => "max",
+            Self::Mean => "mean",
+            Self::Min => "min",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "max" => Some(Self::Max),
+            "mean" => Some(Self::Mean),
+            "min" => Some(Self::Min),
+            _ => None,
+        }
+    }
+}
+
+/// Where a slab lies relative to the plane's cut slice.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlabAnchor {
+    /// Centred on the cut.
+    #[default]
+    Centered,
+    /// The cut and the slices before it (lower indices).
+    Before,
+    /// The cut and the slices after it (higher indices).
+    After,
+}
+
+/// Thick-slab projection of one 2D plane, in slices of the reference image (the view's voxel
+/// grid). `slices <= 1` is the ordinary single plane.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlaneSlab {
+    #[serde(default = "default_slab_slices")]
+    pub slices: u32,
+    #[serde(default)]
+    pub reduction: SlabReduction,
+    #[serde(default)]
+    pub anchor: SlabAnchor,
+}
+
+/// Largest slab, in reference slices, a 2D plane may project.
+pub const MAX_PLANE_SLAB_SLICES: u32 = 512;
+
+impl Default for PlaneSlab {
+    fn default() -> Self {
+        Self {
+            slices: 1,
+            reduction: SlabReduction::Max,
+            anchor: SlabAnchor::Centered,
+        }
+    }
+}
+
+impl PlaneSlab {
+    pub fn is_single(&self) -> bool {
+        self.slices <= 1
+    }
+
+    /// Slices before and after the cut, in reference slices.
+    pub fn extent_before_after(&self) -> (u32, u32) {
+        let n = self.slices.clamp(1, MAX_PLANE_SLAB_SLICES);
+        match self.anchor {
+            SlabAnchor::Centered => ((n - 1) / 2, n / 2),
+            SlabAnchor::Before => (n - 1, 0),
+            SlabAnchor::After => (0, n - 1),
+        }
+    }
+}
+
+/// A named plane position. Axes left `None` keep their current position, so a bookmark may
+/// name just one cut (e.g. a Z level) or a full crosshair. When chosen for a pane, `plane` and
+/// `slab` (if present) also set that pane's content and slab.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlaneBookmark {
+    pub name: String,
+    /// Reference-image voxel indices (the crosshair) per axis.
+    #[serde(default)]
+    pub position_xyz: [Option<u32>; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<OrthogonalPlane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slab: Option<PlaneSlab>,
+    /// Sets the pane's center lock offset (`cutOffset`) and locks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_offset: Option<i32>,
+}
+
+const fn default_slab_slices() -> u32 {
+    1
+}
+fn is_zero(value: &i32) -> bool {
+    *value == 0
+}
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Default for WorkspaceView {
@@ -271,6 +455,8 @@ impl Default for WorkspaceView {
             centered_2d_zoom: true,
             image_volume_visible: true,
             time_selection_policy: TimeSelectionPolicy::default(),
+            pane_slots: Vec::new(),
+            plane_bookmarks: Vec::new(),
         }
     }
 }

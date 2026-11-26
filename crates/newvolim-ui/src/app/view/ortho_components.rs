@@ -1,4 +1,5 @@
 //! Orthogonal pane views and input plumbing.
+use super::pane_slot_controls::PaneSlotControls;
 use crate::app::application::session::Session;
 use crate::app::core::annotation_geometry::{annotation_geometry, annotation_svg_path};
 use crate::app::features::annotations::instance_annotations;
@@ -82,7 +83,31 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         crate::ui_capabilities::PaneCapability::TwoDProfile,
     ));
     let pane_index = plane.index();
-    let node_ref = *session.resources.render().nodes().ortho_panes().get(plane);
+    // Several slots may show the same plane, so each pane owns its element reference.
+    let node_ref = NodeRef::<leptos::html::Div>::new();
+    let cut_axis_of_pane = plane.axes().2;
+    // This pane's plane index: the shared crosshair shifted by the slot's center-lock offset, or
+    // the slot's own cut when unlocked. Clamped to the reference image.
+    let effective_cut = move |crosshair_cut: u32, slot: newvolim_protocol::PaneSlotConfig| -> u32 {
+        let last = session
+            .resources
+            .workspace()
+            .voxel_shape
+            .get_untracked()
+            .map(|shape| shape[cut_axis_of_pane].saturating_sub(1))
+            .unwrap_or(u32::MAX);
+        if slot.lock_center {
+            (i64::from(crosshair_cut) + i64::from(slot.cut_offset)).clamp(0, i64::from(last)) as u32
+        } else {
+            slot.cut.unwrap_or(crosshair_cut).min(last)
+        }
+    };
+    let pane_cut_now = move || {
+        effective_cut(
+            session.resources.workspace().crosshair.get_untracked()[cut_axis_of_pane],
+            session.resources.presentation().pane_slot_untracked(pane_id.0),
+        )
+    };
     let plane_workspace =
         expect_context::<StoredValue<PlaneGlWorkspace, LocalStorage>>().get_value();
     let knot_workspace = plane_workspace.clone();
@@ -95,8 +120,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             .get()
             .shows_plane(plane)
     };
-    let render_cut =
-        RwSignal::new(session.resources.workspace().crosshair.get_untracked()[plane.axes().2]);
+    let render_cut = RwSignal::new(pane_cut_now());
     // The pane size and independent pixels-per-voxel scales at zoom 1. Using the NGFF spacing
     // here keeps anisotropic side views physically registered instead of treating Z as square.
     // The pane's client rect, measured once per layout change instead of by every projection
@@ -179,7 +203,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         })
     });
     // The crosshair moves on every pan; the overlay only needs this pane's cut component.
-    let crosshair_cut = Memo::new(move |_| session.resources.workspace().crosshair.get()[plane.axes().2]);
+    let crosshair_cut = Memo::new(move |_| {
+        effective_cut(
+            session.resources.workspace().crosshair.get()[plane.axes().2],
+            session.resources.presentation().pane_slot(pane_id.0),
+        )
+    });
     let overlay_bounds =
         Memo::new(move |_| projection().map(|projection| projection.overlay_inputs().content_bounds));
     let placement = move || -> Option<(f64, f64, f64, f64)> {
@@ -196,7 +225,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     // machine that could commit an intermediate linked-plane cut after a returning pan.
     let overlay_workspace = plane_workspace.clone();
     Effect::new(move |_| {
-        let wanted = session.resources.workspace().crosshair.get()[plane.axes().2];
+        let wanted = crosshair_cut.get();
         if session.resources.workspace().plane_interaction_active.get() {
             // Linked panes retain their admitted semantic slice while a pointer gesture is in
             // flight. Their crosshair still moves immediately; the final cut is committed when
@@ -565,7 +594,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     return;
                 }
                 let displayed_cut =
-                    session.resources.workspace().crosshair.get_untracked()[plane.axes().2];
+                    pane_cut_now();
                 if displayed_cut != area.z {
                     session.fail(format!(
                         "The active work area is on {} slice {}; return to that slice before adding prompts",
@@ -658,8 +687,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             }
             match tool {
                 AnnotationTool::LandmarkSelect => {
-                    let cut = session.resources.workspace().crosshair.get_untracked()
-                        [plane.axes().2] as f64;
+                    let cut = pane_cut_now() as f64;
                     let timepoint = session.resources.workspace().timepoint.get_untracked() as i32;
                     let chosen = session
                         .resources
@@ -716,7 +744,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 AnnotationTool::Select => {
                     let cut_axis = plane.axes().2;
                     let cut =
-                        session.resources.workspace().crosshair.get_untracked()[cut_axis] as i32;
+                        pane_cut_now() as i32;
                     let timepoint = session.resources.workspace().timepoint.get_untracked() as i32;
                     let visible = session
                         .annotations
@@ -919,7 +947,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 {
                     let xyz = plane.frame().plane_to_xyz(
                         [at[0].floor() as u32, at[1].floor() as u32],
-                        session.resources.workspace().crosshair.get_untracked()[cut_axis],
+                        pane_cut_now(),
                     );
                     session.inspect_hovered_labels(plane, xyz);
                 } else {
@@ -1028,7 +1056,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     AnnotationTool::Point => session.add_annotation(Annotation {
                         geometry: Geometry::Point(pending.at),
                         plane: AnnotationPlane::at(
-                            session.resources.workspace().crosshair.get_untracked()[plane.axes().2]
+                            pane_cut_now()
                                 as i32,
                             session.resources.workspace().timepoint.get_untracked() as i32,
                         ),
@@ -1074,7 +1102,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                                     pending.at[0].max(0.0).floor() as u32,
                                     pending.at[1].max(0.0).floor() as u32,
                                 ],
-                                session.resources.workspace().crosshair.get_untracked()[cut_axis],
+                                pane_cut_now(),
                             );
                             let radius = world_at(&ev)
                                 .map(|(_, viewport)| viewport.isotropic_pixel_radius(1.0))
@@ -1128,7 +1156,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                         first[0].floor().max(0.0) as u32,
                         first[1].floor().max(0.0) as u32,
                     ],
-                    session.resources.workspace().crosshair.get_untracked()[cut_axis],
+                    pane_cut_now(),
                 );
                 session.paint_label_stroke(plane, points, diameter, sample_xyz);
             }
@@ -1551,7 +1579,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 || session.resources.annotations().temporary_pan.get()
             class:hidden-pane=hidden
             node_ref=node_ref
-            on:pointerdown=on_down
+            class:active-pane=move || session.resources.presentation().active_pane().get() == pane_id.0
+            on:pointerdown=move |ev| {
+                session.resources.presentation().apply(
+                    crate::app::services::presentation_store::PresentationCommand::ActivePaneChanged(pane_id.0),
+                );
+                on_down(ev)
+            }
             on:pointermove=on_move
             on:pointerup=on_up
             on:pointercancel=on_cancel
@@ -1887,36 +1921,39 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 <summary title=format!("{} view options", plane.label()) aria-label=format!("{} view options", plane.label())>"…"</summary>
                 <div class="pane-menu-popover">
                     <strong>{format!("{} view", plane.label())}</strong>
-                    <span>{plane_position}</span>
+                    <PaneSlotControls pane=Signal::derive(move || pane_id.0)/>
                     <label title="Keep the shared crosshair fixed while zooming linked planes">
                         <input type="checkbox" prop:checked=move || session.resources.presentation().centered_2d_zoom().get()
                             on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
                         " Zoom around centre"
                     </label>
                     <div class="pane-menu-actions">
+                        <button type="button" title="Reset this plane's zoom" on:click=move |_| {
+                            session.resources.workspace().commands().dispatch(DatasetCommand::PlaneZoomChanged { plane, zoom: 1.0 });
+                        }>"Reset zoom"</button>
                         <button type="button" on:click=move |_| session.copy_view_position(Some(plane))>
                             "Copy position"
                         </button>
                         <button type="button" on:click=move |_| session.paste_view_position(Some(plane))>
                             "Paste position"
                         </button>
-                        <button type="button" on:click=move |_| {
-                            spawn_local(async move {
-                                let result = match renderer_diagnostics_json() {
-                                    Ok(text) => match write_browser_clipboard(&text).await {
-                                        Ok(()) => Ok(()),
-                                        Err(_) => write_legacy_browser_clipboard(&text),
-                                    },
-                                    Err(message) => Err(message),
-                                };
-                                match result {
-                                    Ok(()) => session.set_ui_status("Renderer diagnostics copied"),
-                                    Err(message) => session.fail(format!("Could not copy renderer diagnostics: {message}")),
-                                }
-                            });
-                        }>
-                            "Copy renderer diagnostics"
-                        </button>
+                        <Show when=super::pane_slot_controls::debug_tools_enabled>
+                            <button type="button" on:click=move |_| {
+                                spawn_local(async move {
+                                    let result = match renderer_diagnostics_json() {
+                                        Ok(text) => match write_browser_clipboard(&text).await {
+                                            Ok(()) => Ok(()),
+                                            Err(_) => write_legacy_browser_clipboard(&text),
+                                        },
+                                        Err(message) => Err(message),
+                                    };
+                                    match result {
+                                        Ok(()) => session.set_ui_status("Renderer diagnostics copied"),
+                                        Err(message) => session.fail(format!("Could not copy renderer diagnostics: {message}")),
+                                    }
+                                });
+                            }>"Copy renderer diagnostics"</button>
+                        </Show>
                     </div>
                 </div>
             </details>

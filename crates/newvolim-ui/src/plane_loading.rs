@@ -97,6 +97,8 @@ pub(crate) struct PlaneFragmentId {
     pub(crate) source_cut: u32,
     /// Stable block-relative `[u, v, width, height]`; `None` denotes the complete block plane.
     pub(crate) crop_uv: Option<[u32; 4]>,
+    /// Thick-slab projection around the cut; `None` is the single plane.
+    pub(crate) slab: Option<newvolim_protocol::SourceSlabRange>,
 }
 
 impl PlaneFragmentId {
@@ -387,6 +389,8 @@ pub(crate) struct RawChunkRequest {
     pub(crate) plane: OrthogonalPlane,
     pub(crate) source_cut: u32,
     pub(crate) crop_uv: Option<[u32; 4]>,
+    /// Thick-slab projection (content route only); `None` is the single plane.
+    pub(crate) slab: Option<newvolim_protocol::SourceSlabRange>,
     /// Index on the source array's own T axis, from the source plan. `None` (older servers)
     /// keeps the request on the session-scoped transport.
     pub(crate) array_timepoint: Option<u32>,
@@ -406,6 +410,7 @@ pub(crate) struct ContentGroupKey {
     pub(crate) plane: OrthogonalPlane,
     pub(crate) cut: u32,
     pub(crate) cropped: bool,
+    pub(crate) slab: Option<newvolim_protocol::SourceSlabRange>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -426,6 +431,7 @@ impl ContentGroupKey {
             plane: request.plane,
             cut: request.source_cut,
             cropped: request.crop_uv.is_some(),
+            slab: request.slab,
         })
     }
 
@@ -559,6 +565,7 @@ impl RawChunkCache {
             plane: request.plane.index() as u8,
             source_cut: request.source_cut,
             crop_uv: request.crop_uv,
+            slab: request.slab,
         }
         .into()
     }
@@ -1155,6 +1162,7 @@ mod tests {
             plane: 1,
             source_cut: 42,
             crop_uv: Some([128, 0, 128, 128]),
+            slab: None,
         }
     }
 
@@ -1187,6 +1195,7 @@ mod tests {
             plane,
             source_cut: cut,
             crop_uv,
+            slab: None,
             array_timepoint: Some(0),
             priority: 0.0,
         }

@@ -2,6 +2,7 @@
 //! implemented as a reusable view,
 //! Tracking), replacing the floating toolbar that covered the top of the panes.
 
+use super::pane_slot_controls::PaneSlotControls;
 use std::collections::HashSet;
 
 use crate::app::application::session::Session;
@@ -346,11 +347,6 @@ fn LandmarksTab() -> impl IntoView {
 #[component]
 fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
     let session = expect_context::<Session>();
-    let renderer_button = move |renderer: Renderer, label: &'static str, title: &'static str| {
-        view! {
-            <button class="tool-button" title=title class:active=move || session.resources.presentation().renderer().get() == renderer on:click=move |_| session.set_renderer(renderer)>{label}</button>
-        }
-    };
     view! {
         <RibbonGroup label="Layout">
             <select aria-label="Pane layout" title="Pane layout" on:change=move|ev|{
@@ -393,13 +389,29 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                 "Centre zoom"
             </label>
         </RibbonGroup>
+        <div class="ribbon-group active-pane-group"><div class="ribbon-group-body">
+            <PaneSlotControls
+                pane=Signal::derive(move || session.resources.presentation().active_pane().get())
+                compact=true/>
+            <button class="tool-button" title="Previous plane bookmark ([)"
+                on:click=move |_| super::pane_slot_controls::step_plane_bookmark(session, -1)>"◀"</button>
+            <button class="tool-button" title="Next plane bookmark (])"
+                on:click=move |_| super::pane_slot_controls::step_plane_bookmark(session, 1)>"▶"</button>
+        </div><div class="ribbon-group-label">{move || {
+            let slot = session.resources.presentation().active_pane().get();
+            let names = ["top left", "bottom left", "top right", "bottom right"];
+            format!("Active pane · {}", names.get(usize::from(slot)).copied().unwrap_or("pane"))
+        }}</div></div>
         <Show when=move || !is_2d.get()>
-            <RibbonGroup label="3D renderer">
-                {renderer_button(Renderer::Server, "Server", "Volume frames rendered by the server")}
-                {renderer_button(Renderer::Browser, "WebGPU", "Volume rendered in this browser: it plans residency itself and fetches only the chunks it misses")}
-            </RibbonGroup>
-            <RibbonGroup label="Camera">
-                <button class="tool-button" title="Reset only the 3D camera" on:click=move |_| { session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::CameraChanged(Camera::default())); session.request_volume(); }>"Reset 3D camera"</button>
+            <RibbonGroup label="3D">
+                <select class="compact-select" aria-label="3D renderer"
+                    title="3D renderer: Server renders volume frames on the server; WebGPU renders in this browser and fetches only the chunks it misses"
+                    prop:value=move || if session.resources.presentation().renderer().get() == Renderer::Browser { "browser" } else { "server" }
+                    on:change=move |ev| session.set_renderer(if event_target_value(&ev) == "browser" { Renderer::Browser } else { Renderer::Server })>
+                    <option value="server">"Server"</option>
+                    <option value="browser">"WebGPU"</option>
+                </select>
+                <button class="tool-button" title="Reset only the 3D camera" on:click=move |_| { session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::CameraChanged(Camera::default())); session.request_volume(); }>"Reset camera"</button>
             </RibbonGroup>
         </Show>
     }

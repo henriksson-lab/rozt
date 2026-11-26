@@ -1163,10 +1163,19 @@ impl Session {
                 | PanePreset::TwoDMovie
         ) || self.resources.presentation().view_mode().get() == ViewMode::Grid
         {
-            return preset.layout(
+            let mut layout = preset.layout(
                 self.resources.presentation().analysis_split_ratio().get(),
                 self.resources.presentation().grid_split_ratio().get(),
             );
+            if preset == PanePreset::VolumeReview
+                && self.resources.presentation().view_mode().get() == ViewMode::Grid
+            {
+                crate::workspace_presentation::apply_slot_contents(
+                    &mut layout,
+                    self.resources.presentation().slot_contents().get(),
+                );
+            }
+            return layout;
         }
         let content = match self.resources.presentation().view_mode().get() {
             ViewMode::Grid => unreachable!(),

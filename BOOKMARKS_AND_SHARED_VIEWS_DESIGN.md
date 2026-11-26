@@ -345,3 +345,70 @@ Avoid a broad GUI test campaign. The useful checks are:
 - movie capture and bookmark capture produce the same scientific scene;
 - a revoked token cannot be fetched and a token never bypasses dataset access control.
 
+
+## Pane slots, plane bookmarks and thick slabs (2026-11-26)
+
+Three optional fields of `snapshot.workspace` (`WorkspaceView`) configure the 2×2 grid per slot
+and carry a list of named plane positions. All are optional; an absent field keeps today's
+behaviour, so older views and readers are unaffected. Scripts may write them directly into a
+shared view (`view.snapshot.workspace`).
+
+### `paneSlots`: per-slot content, center lock and slab
+
+Slot indices of the 2×2 review grid: `0` top left, `1` bottom left, `2` top right, `3` bottom
+right (defaults XY, XZ, YZ, 3D). A slot not listed keeps its default.
+
+```json
+"paneSlots": [
+  { "slot": 0, "slab": { "slices": 31, "reduction": "max", "anchor": "before" } },
+  { "slot": 2, "content": "xy", "cutOffset": 1,
+    "slab": { "slices": 31, "reduction": "max", "anchor": "after" } },
+  { "slot": 3, "content": "xz", "slab": { "slices": 9, "reduction": "mean" } }
+]
+```
+
+| field | type | default | meaning |
+|---|---|---|---|
+| `slot` | 0..3 | required | grid slot |
+| `content` | `"xy"`, `"xz"`, `"yz"`, `"volume"` | layout default | what the slot shows; only one slot shows 3D (an explicit `"volume"` wins; the default 3D slot then shows XY) |
+| `lockCenter` | bool | `true` | follow the shared crosshair |
+| `cutOffset` | int | `0` | when locked: plane = crosshair cut + offset, in slices of the reference image along the slot's normal |
+| `cut` | uint | crosshair | when unlocked: the slot's own slice |
+| `slab` | object | single plane | thick-slab projection (below) |
+
+`slab`: `slices` (1..512 reference slices; 1 = ordinary plane), `reduction` (`"max"`, `"mean"`,
+`"min"`), `anchor` (`"centered"`, `"before"` = the plane and the slices below it, `"after"` = the
+plane and the slices above it). The server reduces the native source values per image layer
+before display, so contrast windows apply to the projection.
+
+### `planeBookmarks`: named plane positions
+
+```json
+"planeBookmarks": [
+  { "name": "Level 412", "positionXyz": [null, null, 412], "plane": "xy",
+    "slab": { "slices": 31, "reduction": "max", "anchor": "before" } },
+  { "name": "Level 455", "positionXyz": [null, null, 455] }
+]
+```
+
+| field | type | meaning |
+|---|---|---|
+| `name` | string | shown in the bookmark menus |
+| `positionXyz` | `[x?, y?, z?]` | crosshair voxel indices of the reference image; `null` axes keep their position |
+| `plane` | `"xy"`/`"xz"`/`"yz"`, optional | sets the chosen pane's content |
+| `slab` | slab object, optional | sets the chosen pane's slab |
+| `cutOffset` | int, optional | locks the chosen pane with this offset |
+
+Choosing a bookmark (pane "…" menu, the View ribbon's active-pane group, or `[` / `]` for
+previous/next) moves the crosshair and applies `plane`/`slab`/`cutOffset` to that pane only.
+"Save bookmark" in a pane's "…" menu appends the pane's current plane, cut, slab and offset; it is
+stored with the next saved or shared view.
+
+### Transport
+
+A slab pane's source tiles use the content-addressed GET route with an extra query parameter
+`slab=<reduction>.<before>.<after>` in that layer's level voxels (e.g. `max.15.0`). The named
+chunks are the ones containing the cut; the server reads their neighbours along the cut axis,
+reduces, and replies in the plane format. The parameter is part of the ETag and of the browser
+and in-memory cache keys. Occupancy culling covers every chunk the slab reaches. Deformed
+(B-spline) and oblique-mapped layers still draw the single plane.

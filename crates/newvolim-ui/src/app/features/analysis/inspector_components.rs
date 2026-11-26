@@ -188,6 +188,7 @@ fn AnalysisRawPlaneCanvas(controller: PlanePaneController) -> impl IntoView {
                 }),
                 focus: focus.get(),
                 zoom: zoom.get(),
+                slab: newvolim_protocol::PlaneSlab::default(),
             },
             cut.get(),
         ))

@@ -254,6 +254,55 @@ pub struct SourceContentChunksQuery {
     pub chunks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regions: Option<String>,
+    /// Thick-slab projection, [`SourceSlabRange::token`]. Absent: the single cut slice. The
+    /// named chunks stay the ones containing the cut; the server reads their neighbours along
+    /// the cut axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slab: Option<String>,
+}
+
+/// A thick slab in source voxels of one pyramid level: `before` slices below the cut and
+/// `after` above it (clamped to the array), reduced to one plane.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SourceSlabRange {
+    pub reduction: crate::SlabReduction,
+    pub before: u32,
+    pub after: u32,
+}
+
+impl SourceSlabRange {
+    /// `reduction.before.after`, e.g. `max.12.12`.
+    pub fn token(&self) -> String {
+        format!("{}.{}.{}", self.reduction.token(), self.before, self.after)
+    }
+
+    pub fn parse(token: &str) -> Result<Self, String> {
+        let mut parts = token.split('.');
+        let reduction = parts
+            .next()
+            .and_then(crate::SlabReduction::from_token)
+            .ok_or_else(|| format!("slab {token:?} needs max, mean or min"))?;
+        let [before, after] = parse_canonical_numbers::<2>(&parts.collect::<Vec<_>>().join("."))?;
+        let range = Self {
+            reduction,
+            before,
+            after,
+        };
+        if range.is_single() {
+            return Err("a slab must span more than one slice; omit it instead".into());
+        }
+        if before + after >= crate::MAX_PLANE_SLAB_SLICES {
+            return Err(format!(
+                "slab spans more than {} slices",
+                crate::MAX_PLANE_SLAB_SLICES
+            ));
+        }
+        Ok(range)
+    }
+
+    pub fn is_single(&self) -> bool {
+        self.before == 0 && self.after == 0
+    }
 }
 
 /// The parsed chunk list of a content-addressed request, in canonical (ascending) order.
@@ -334,6 +383,7 @@ impl SourceContentChunkList {
                         .join("_"),
                 ),
                 regions: None,
+                slab: None,
             },
             Self::Regions(regions) => SourceContentChunksQuery {
                 chunks: None,
@@ -355,6 +405,7 @@ impl SourceContentChunkList {
                         .collect::<Vec<_>>()
                         .join("_"),
                 ),
+                slab: None,
             },
         }
     }

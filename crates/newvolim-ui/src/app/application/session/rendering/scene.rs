@@ -731,6 +731,8 @@ impl Session {
                     .runtime()
                     .time_selection_policy()
                     .get_untracked(),
+                pane_slots: self.resources.presentation().pane_slots().get_untracked(),
+                plane_bookmarks: self.resources.presentation().plane_bookmarks().get_untracked(),
             },
             slice_channel_windows: {
                 let windows = self.resources.workspace().slice_windows.get_untracked();
@@ -907,6 +909,16 @@ impl Session {
         self.resources.presentation().apply(
             crate::app::services::presentation_store::PresentationCommand::ImageVolumeVisibilityChanged(
                 snapshot.workspace.image_volume_visible,
+            ),
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::PaneSlotsRestored(
+                snapshot.workspace.pane_slots.clone(),
+            ),
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::PlaneBookmarksChanged(
+                snapshot.workspace.plane_bookmarks.clone(),
             ),
         );
         self.resources.runtime().apply(

@@ -1265,6 +1265,7 @@ mod tests {
                     plane: Plane::Xy as u8,
                     source_cut: 12,
                     crop_uv: None,
+                    slab: None,
                 }
                 .into(),
                 local_cut: 0,

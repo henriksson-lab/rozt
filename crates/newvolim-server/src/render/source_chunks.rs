@@ -17,7 +17,8 @@ use axum::body::{Body, Bytes};
 use http_body::{Frame, SizeHint};
 use newvolim_portable::{
     render::demand::{
-        dataset_chunk_native_plane, layer_chunk_native_plane, layer_chunk_native_plane_regions,
+        dataset_chunk_native_plane, dataset_chunk_native_slab, layer_chunk_native_plane,
+        layer_chunk_native_plane_regions,
         layer_chunk_words_le_bytes,
     },
     session::{DatasetLevelContent, DatasetPixels, LocalSession, NativeChunkScalar},
@@ -853,6 +854,7 @@ impl SourceChunkService {
             plane,
             cut,
             list,
+            slab,
         } = *content;
         validate_content_geometry(source, plane, cut, list).map_err(SourceChunkError::Invalid)?;
         let mut coordinates = list.chunk_coordinates();
@@ -899,6 +901,29 @@ impl SourceChunkService {
             .collect::<Result<Vec<_>, _>>()
             .map_err(SourceChunkError::Internal)?;
         let frame = plane.frame();
+        let read_group = |chunks: &[Xyz<u32>], regions: &[newvolim_protocol::SourcePlaneChunkRegion]| {
+            match slab {
+                Some(slab) => dataset_chunk_native_slab(
+                    source,
+                    pixels,
+                    source_index,
+                    chunks,
+                    regions,
+                    frame,
+                    cut,
+                    slab,
+                ),
+                None => dataset_chunk_native_plane(
+                    source,
+                    pixels,
+                    source_index,
+                    chunks,
+                    regions,
+                    frame,
+                    cut,
+                ),
+            }
+        };
         let pool = &self.state.decode_pool;
         let group_size = list.len().div_ceil(pool.current_num_threads()).max(1);
         let groups = pool
@@ -907,30 +932,14 @@ impl SourceChunkService {
                     chunks
                         .par_chunks(group_size)
                         .map(|group| {
-                            dataset_chunk_native_plane(
-                                source,
-                                pixels,
-                                source_index,
-                                group,
-                                &[],
-                                frame,
-                                cut,
-                            )
+                            read_group(group, &[])
                         })
                         .collect::<Result<Vec<_>, _>>()
                 } else {
                     regions
                         .par_chunks(group_size)
                         .map(|group| {
-                            dataset_chunk_native_plane(
-                                source,
-                                pixels,
-                                source_index,
-                                &[],
-                                group,
-                                frame,
-                                cut,
-                            )
+                            read_group(&[], group)
                         })
                         .collect::<Result<Vec<_>, _>>()
                 }
@@ -1028,6 +1037,8 @@ pub(crate) struct ContentPlaneRead<'a> {
     pub(crate) plane: newvolim_protocol::OrthogonalPlane,
     pub(crate) cut: u32,
     pub(crate) list: &'a SourceContentChunkList,
+    /// Thick-slab projection around `cut`; `None` is the single plane.
+    pub(crate) slab: Option<newvolim_protocol::SourceSlabRange>,
 }
 
 #[cfg(test)]

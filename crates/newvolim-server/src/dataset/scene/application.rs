@@ -91,6 +91,7 @@ pub(crate) struct ContentSourceChunks {
     pub(crate) plane: newvolim_protocol::OrthogonalPlane,
     pub(crate) cut: u32,
     pub(crate) list: newvolim_protocol::SourceContentChunkList,
+    pub(crate) slab: Option<newvolim_protocol::SourceSlabRange>,
 }
 
 pub(crate) struct EncodedSourceChunks {
@@ -297,6 +298,7 @@ impl SceneApplication {
                     plane: query.plane,
                     cut: query.cut,
                     list: &query.list,
+                    slab: query.slab,
                 })
                 .map_err(SceneError::source)
         })
