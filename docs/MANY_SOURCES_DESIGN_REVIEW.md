@@ -115,3 +115,26 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
 ## Status log
 
 See `docs/performance-many-instances.md` for measurements after each step.
+
+### 2026-11-26, morning: bounds culling, source cap, refinement loop
+
+- **Per-source bounds culling in 3D: tried, not adopted.** Palace got a box around each
+  source's stored chunks, constant fill outside it and a ray box shrunk to the union. Images
+  were unchanged; on lavapipe the slowest single pass dropped (1.6–1.7 s vs 2.7–4.6 s) but
+  total GPU time rose 25–40 % and release→final was slower in both runs. None of the 23
+  sources in the whole-organ view is empty, their tissue boxes cover much of the canvas, and
+  the constant-brick tables already skip empty bricks. The attempt is kept as a diff in the
+  session scratchpad; worth re-measuring on the real GPU only.
+- **Source cap 32 → 64.** palace-dev `0ae50f4` raises `MAX_RAYCAST_CHANNELS` to 64 (it only
+  bounds per-ray shader state; nothing binds per source) and keeps every source of a frame
+  open instead of evicting at 32. newvolim `MAX_IMAGE_INSTANCES` and
+  `MAX_ENABLED_IMAGE_CHANNELS` follow. Beyond 64 the design is a per-ray active-source list
+  (slab-test every source box at ray start, keep the K crossed, size per-ray state by K).
+- **Plane-thick warp fetches: measured, not merged** (branch `plane-thick-subbox`, see
+  performance-many-instances.md).
+- **Refinement fallback loop.** A failed first refinement pass now falls back to one settled
+  render counted as a pass, so a second failure surfaces as an error instead of looping.
+- **Deployed** newvolim `4728604` + palace-dev `0ae50f4` on 9876: 23-source view first final
+  0.56 s after ready, release→final 1.8 s; both shared views load.
+- **Not done:** shared brick atlas (no per-source binding exists to consolidate after the
+  Palace review; deferred), native u16 on `/chunks`, warp decode in the worker.
