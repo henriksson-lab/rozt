@@ -154,3 +154,14 @@ See `docs/performance-many-instances.md` for measurements after each step.
 - **Warp decode in a worker: not done.** Identity B-spline fields no longer take the warp path,
   so only genuinely deformed instances pay for it; the worker plumbing is not cheap.
 - Deployed newvolim `ffee35e` + palace-dev `0ae50f4` on 9876.
+
+### 2026-11-26: context picking by tissue
+
+- Right-click listed every instance in 3D and 2D: the whole-organ instances share large,
+  mostly empty canvases, so placed-bounds picking matched all of them. `e83bffe` lists a channel
+  only where it holds displayed tissue (a sample above its window start): 3D marches the ray
+  through each placed box at a level of about 256 voxels on the longest axis; 2D asks the
+  server with the plane point (`planeWorldXyz`) and samples a level of at most 1024 voxels.
+  On v3.3 (`sv_a01d…`): 2D clicks on tissue give the one (or two overlapping) instance(s),
+  background gives none; a 3D ray through the organ's centre lists 14 of 23 instead of all 23,
+  and rays beside the organ list none. B-spline displacement is ignored by the probe.
