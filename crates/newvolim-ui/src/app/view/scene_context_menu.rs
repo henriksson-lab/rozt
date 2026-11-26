@@ -73,11 +73,11 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                                 <div class="pose-menu-actions">
                                     {picked_layer.map(|(instance, name)| view! {
                                         <button type="button" class="plain-button"
-                                            title="Arm this image for interactive transform: Ctrl+drag moves, Alt+drag rotates about the pivot, arrows / , . nudge, Esc ends"
+                                            title="Transform this image with the gizmo in the 2D panes: drag its centre to move, its ring to rotate, its square to move the pivot; arrows and , . nudge; Esc ends"
                                             on:click=move |_| {
                                                 tool.arm(session, Some(instance.clone()));
                                                 if let Some(editor) = deform_editor { editor.set_target(Some(instance.clone())); }
-                                                session.set_ui_status(format!("Transforming {name}: Ctrl+drag move, Alt+drag rotate, arrows / , . nudge, Esc done"));
+                                                session.set_ui_status(format!("Transforming {name}: drag the gizmo centre to move, the ring to rotate; Esc when done"));
                                                 controller.close();
                                             }>"Select for transform"</button>
                                     })}

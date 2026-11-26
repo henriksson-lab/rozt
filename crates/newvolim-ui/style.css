@@ -180,6 +180,7 @@ button { cursor: pointer; }
 .pane .pose-pivot::before { width: 22px; height: 2px; margin: -1px 0 0 -11px; }
 .pane .pose-pivot::after { width: 2px; height: 22px; margin: -11px 0 0 -1px; }
 .pane .pose-pivot.off-plane { opacity: 0.5; border-style: dashed; }
+.pane .pose-hint { position: absolute; top: 6px; left: 50%; transform: translateX(-50%); padding: 2px 8px; border-radius: 10px; background: rgba(20, 10, 24, 0.75); color: #ffb3f0; font-size: 11px; white-space: nowrap; pointer-events: none; z-index: 5; }
 .pose-armed-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid #ff4fd8; border-radius: 10px; color: #ff9fe8; font-size: 12px; white-space: nowrap; }
 .pane.ortho { cursor: default; touch-action: none; overscroll-behavior: contain; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
 .pane .slice-image { position: absolute; display: block; image-rendering: auto; user-select: none; -webkit-user-drag: none; pointer-events: none; }

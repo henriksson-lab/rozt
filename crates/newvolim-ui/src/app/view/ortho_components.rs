@@ -18,6 +18,7 @@ use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::segmentation_store::SamAreaContextMenu;
 use crate::app::view::input_policy::implicitly_inspects_lineage;
 use crate::app::view::ortho_gesture::{ClickPanGesture, OrthoGestureController};
+use crate::app::features::plane_gizmo::GizmoPart;
 use crate::app::view::ortho_projection::OrthoPaneProjection;
 use crate::app::view::overlay_components::{
     apply_sam_preview_corrections, draw_sam_mask_preview, sam_mask_value_at,
@@ -486,6 +487,27 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         voxel[cut_axis] = f64::from(render_cut.get_untracked()) + 0.5;
         voxel
     };
+    let pose_tool = use_context::<crate::app::features::layer_pose::PoseTool>();
+    // Gizmo part of the armed layer's pose gizmo under a pane point (screen-pixel hit test).
+    let pose_gizmo_part = move |tool: crate::app::features::layer_pose::PoseTool,
+                                at: [f64; 2],
+                                viewport: PlaneViewport|
+          -> Option<GizmoPart> {
+        if !tool.is_armed() {
+            return None;
+        }
+        let (anchor, full) = untrack(|| {
+            crate::app::features::layer_pose::gizmo_anchor(session, tool, plane, render_cut.get_untracked())
+        })?;
+        if !full {
+            return None;
+        }
+        crate::app::features::plane_gizmo::hit(
+            viewport.voxel_to_screen(at),
+            viewport.voxel_to_screen(anchor),
+            1.0,
+        )
+    };
     let on_down = move |ev: web_sys::PointerEvent| {
         if ev.button() != 0 {
             return;
@@ -503,15 +525,22 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 }
             }
         }
-        if ev.ctrl_key() || ev.alt_key() {
-            if let Some((at, _)) = world_at(&ev) {
+        if let (Some(tool), Some((at, input_viewport))) = (pose_tool, world_at(&ev)) {
+            if let Some(part) = pose_gizmo_part(tool, at, input_viewport) {
+                let mode = match part {
+                    GizmoPart::Centre => crate::app::features::layer_pose::PoseDragMode::Translate,
+                    GizmoPart::Ring => crate::app::features::layer_pose::PoseDragMode::Rotate,
+                    GizmoPart::Pivot => crate::app::features::layer_pose::PoseDragMode::Pivot,
+                };
                 if crate::app::features::layer_pose::begin_drag(
                     session,
+                    tool,
+                    pane_id.0,
                     plane,
+                    render_cut.get_untracked(),
                     pane_voxel(at),
                     ev.pointer_id(),
-                    ev.ctrl_key(),
-                    ev.alt_key(),
+                    mode,
                 ) {
                     session.resources.presentation().apply(
                         crate::app::services::presentation_store::PresentationCommand::ActivePaneChanged(pane_id.0),
@@ -535,8 +564,6 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 ev.pointer_id(),
                 crate::app::features::deformation::KnotModifiers {
                     add: ev.shift_key(),
-                    toggle: ev.ctrl_key() || ev.meta_key(),
-                    alt: ev.alt_key(),
                 },
             ) {
                 if let Some(target) = ev
@@ -832,19 +859,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                             .dispatch(AnnotationCommand::SelectObject(Some(item.id)));
                         let handle =
                             selected_handle(&item, at, input_viewport.isotropic_pixel_radius(8.0));
-                        if ev.alt_key() {
-                            if let Some((path, edge)) = closest_annotation_edge(
-                                &item,
-                                at,
-                                input_viewport.isotropic_pixel_radius(8.0),
-                            ) {
-                                let mut edited = item;
-                                if edited.geometry.insert_vertex(path, edge, at) {
-                                    session.annotations.remember();
-                                    session.update_annotation(edited);
-                                }
-                            }
-                        } else if ev.shift_key() {
+                        // A vertex is inserted by double-clicking an edge (on_double).
+                        if ev.shift_key() {
                             if let AnnotationHandle::Vertex(path, vertex) = handle {
                                 let mut edited = item;
                                 if edited.geometry.remove_vertex(path, vertex) {
@@ -939,11 +955,16 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_move = move |ev: web_sys::PointerEvent| {
-        if crate::app::features::layer_pose::dragging() {
-            if let Some((at, _)) = world_at(&ev) {
-                if crate::app::features::layer_pose::drag_to(session, pane_voxel(at), ev.pointer_id(), ev.shift_key()) {
-                    return;
+        if let Some(tool) = pose_tool {
+            if crate::app::features::layer_pose::dragging(tool) {
+                if let Some((at, _)) = world_at(&ev) {
+                    if crate::app::features::layer_pose::drag_to(session, tool, pane_voxel(at), ev.pointer_id(), ev.shift_key()) {
+                        return;
+                    }
                 }
+            } else if ev.buttons() == 0 && tool.is_armed() {
+                let part = world_at(&ev).and_then(|(at, viewport)| pose_gizmo_part(tool, at, viewport));
+                tool.set_hover(part.map(|part| (pane_id.0, part)));
             }
         }
         if session.resources.presentation().linked_cursor().get_untracked() {
@@ -1097,7 +1118,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         session.set_focus(focus);
     };
     let on_up = move |ev: web_sys::PointerEvent| {
-        if crate::app::features::layer_pose::end_drag(session, ev.pointer_id()) {
+        if pose_tool.is_some_and(|tool| crate::app::features::layer_pose::end_drag(session, tool, ev.pointer_id())) {
             return;
         }
         if crate::app::features::deformation::end_drag(session, ev.pointer_id()) {
@@ -1370,7 +1391,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_cancel = move |ev: web_sys::PointerEvent| {
-        let _ = crate::app::features::layer_pose::end_drag(session, ev.pointer_id());
+        if let Some(tool) = pose_tool {
+            let _ = crate::app::features::layer_pose::end_drag(session, tool, ev.pointer_id());
+        }
         crate::app::features::deformation::cancel_drag(session);
         if !gestures.cancel(ev.pointer_id()) {
             return;
@@ -1391,6 +1414,34 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_double = move |ev: web_sys::MouseEvent| {
+        // Select tool: double-click on an edge of the selected annotation inserts a vertex there.
+        if session.resources.annotations().tool.get_untracked() == AnnotationTool::Select {
+            let Some(projection) = projection() else {
+                return;
+            };
+            let at = projection.client_to_voxel([f64::from(ev.client_x()), f64::from(ev.client_y())]);
+            let cut = pane_cut_now() as i32;
+            let timepoint = session.resources.workspace().timepoint.get_untracked() as i32;
+            let radius = projection.viewport.isotropic_pixel_radius(8.0);
+            let selected = session.resources.annotations().selected.get_untracked().and_then(|id| {
+                session
+                    .annotations
+                    .active()
+                    .into_iter()
+                    .find(|item| item.id == id && !item.locked && item.at_orthogonal_plane(plane, cut, timepoint))
+            });
+            if let Some(item) = selected {
+                if let Some((path, edge)) = closest_annotation_edge(&item, at, radius) {
+                    let mut edited = item;
+                    if edited.geometry.insert_vertex(path, edge, at) {
+                        ev.prevent_default();
+                        session.annotations.remember();
+                        session.update_annotation(edited);
+                    }
+                }
+            }
+            return;
+        }
         if matches!(
             session.resources.annotations().tool.get_untracked(),
             AnnotationTool::Polygon | AnnotationTool::Polyline | AnnotationTool::SamPolygon
@@ -1650,6 +1701,14 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             class:hidden-pane=hidden
             node_ref=node_ref
             class:active-pane=move || session.resources.presentation().active_pane().get() == pane_id.0
+            style:cursor=move || pose_tool.and_then(|tool| {
+                let mode = tool.active_mode().get().filter(|(pane, _)| *pane == pane_id.0).map(|(_, mode)| match mode {
+                    crate::app::features::layer_pose::PoseDragMode::Rotate => GizmoPart::Ring,
+                    crate::app::features::layer_pose::PoseDragMode::Pivot => GizmoPart::Pivot,
+                    _ => GizmoPart::Centre,
+                });
+                mode.or_else(|| tool.hover().get().filter(|(pane, _)| *pane == pane_id.0).map(|(_, part)| part))
+            }).map(|part| part.cursor())
             on:pointerdown=move |ev| {
                 session.resources.presentation().apply(
                     crate::app::services::presentation_store::PresentationCommand::ActivePaneChanged(pane_id.0),
@@ -1695,19 +1754,46 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 })
             }}
             {move || {
-                // Pose pivot of the layer armed for transform.
-                let tool = use_context::<crate::app::features::layer_pose::PoseTool>()?;
-                tool.target().get()?;
-                let pivot = tool.pivot().get()?;
-                let _ = session.resources.workspace().layers.get();
+                // Pose gizmo of the layer armed for transform: the shared move/rotate gizmo at
+                // the pivot (or the layer centre projected here); a dashed pivot marker in panes
+                // whose slice does not hold the explicit pivot.
+                let tool = pose_tool?;
+                let (anchor, full) = crate::app::features::layer_pose::gizmo_anchor(session, tool, plane, render_cut.get())?;
                 let viewport = projection()?.viewport;
-                let (at, on_plane) = crate::app::features::layer_pose::pivot_in_pane(session, pivot, plane, render_cut.get())?;
-                let [x, y] = viewport.voxel_to_screen(at);
+                let [x, y] = viewport.voxel_to_screen(anchor);
                 let [width, height] = viewport.pane_size;
-                (x >= 0.0 && y >= 0.0 && x <= width && y <= height).then(|| view! {
-                    <div class="pose-pivot" class:off-plane=!on_plane style=format!("left:{x:.1}px;top:{y:.1}px")
-                        title=if on_plane { "Transform pivot" } else { "Transform pivot (off this plane)" }></div>
-                })
+                let hint = view! {
+                    <div class="pose-hint">"drag centre: move · drag ring: rotate · drag square: move pivot · arrows , . : nudge · Esc: done"</div>
+                };
+                if !full {
+                    return Some(view! {
+                        {hint}
+                        {(x >= 0.0 && y >= 0.0 && x <= width && y <= height).then(|| view! {
+                            <div class="pose-pivot off-plane" style=format!("left:{x:.1}px;top:{y:.1}px")
+                                title="Transform pivot (off this plane): set a pivot on this slice to use the gizmo here"></div>
+                        })}
+                    }.into_any());
+                }
+                let active = tool.active_mode().get().filter(|(pane, _)| *pane == pane_id.0).map(|(_, mode)| match mode {
+                    crate::app::features::layer_pose::PoseDragMode::Rotate => GizmoPart::Ring,
+                    crate::app::features::layer_pose::PoseDragMode::Pivot => GizmoPart::Pivot,
+                    _ => GizmoPart::Centre,
+                });
+                let highlight = active.or_else(|| tool.hover().get().filter(|(pane, _)| *pane == pane_id.0).map(|(_, part)| part));
+                let readout = tool.readout().get().filter(|(pane, _)| *pane == pane_id.0).map(|(_, text)| text);
+                let gizmo = crate::app::features::plane_gizmo::view(x, y, 1.0, crate::app::features::plane_gizmo::GizmoLook {
+                    colour: "#ff4fd8",
+                    highlight,
+                    centre_title: "Drag the centre to move the image in this plane".into(),
+                    ring_title: "Drag the ring to rotate the image about the pivot".into(),
+                    pivot_title: "Drag this square to move the pivot (the image stays)".into(),
+                    readout,
+                });
+                Some(view! {
+                    {hint}
+                    <svg class="pose-gizmo-layer" width="100%" height="100%"
+                        style="position:absolute;inset:0;overflow:visible;pointer-events:none;z-index:4">{gizmo}</svg>
+                }.into_any())
             }}
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
                 if !sam_enabled {

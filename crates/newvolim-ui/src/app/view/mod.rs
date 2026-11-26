@@ -19,6 +19,7 @@ pub(in crate::app) mod plane_gl_overlay;
 mod plane_gl_warp;
 pub(in crate::app) mod plane_gl_renderer;
 pub(in crate::app) mod plane_overlay_scene;
+pub(in crate::app) mod pose_volume_gizmo;
 mod raw_plane_annotations;
 pub(in crate::app) mod raw_plane_components;
 pub(in crate::app) mod raw_plane_surface;

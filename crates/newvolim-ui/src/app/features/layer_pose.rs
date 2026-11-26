@@ -1,18 +1,19 @@
 //! Interactive rigid pose editing of one image layer in the 2D panes.
 //!
-//! "Select for transform" (pane right-click menu) arms one non-reference layer. While armed:
-//! - Ctrl+drag in a 2D pane translates it in that pane's plane;
-//! - Alt+drag (or Ctrl+Alt+drag) rotates it about the pivot, about the pane normal;
-//! - Shift makes either drag ten times finer;
-//! - arrow keys translate by one reference voxel of the active pane's plane (Shift: 10);
-//! - `,` / `.` rotate by -/+0.5 degrees about the active pane's normal (Shift: 2 degrees);
-//! - Esc disarms.
+//! "Select for transform" (pane right-click menu, or Arm in the Deform tab) arms one
+//! non-reference layer. While armed, every 2D pane whose slice holds the pivot (or, without a
+//! pivot, at the layer centre projected into the pane) shows a gizmo of fixed screen size:
+//! - drag the centre disc: translate in the pane's plane;
+//! - drag an axis arrow: translate along that axis only;
+//! - drag the ring: rotate about the pivot, around the pane normal (angle shown);
+//! - drag the small square: move the pivot without moving the image.
+//! No modifier is needed (Shift makes a drag ten times finer). Keys: arrows translate one
+//! reference voxel of the active pane's plane (Shift: 10), `,` / `.` rotate -/+0.5 degrees
+//! (Shift: 2), Esc disarms. Plain drag elsewhere still pans.
 //!
-//! The pivot is set from the pane menu ("Set pivot here"), from a pasted copied-position JSON,
-//! or typed; without one, the layer's centre is used. Previews change only the layer's local
-//! transform (the tiles are re-placed from resident textures, never refetched); the server
-//! placement is committed once per drag (and once per burst of key nudges), so each is one
-//! step of the app-wide undo history.
+//! Previews change only the layer's local transform (the tiles are re-placed from resident
+//! textures, never refetched); the server placement is committed once per drag (and once per
+//! burst of key nudges), so each is one step of the app-wide undo history.
 use crate::app::application::session::Session;
 use crate::app::features::annotations::placement::effective_placement;
 use leptos::prelude::*;
@@ -24,13 +25,18 @@ const NUDGE_COMMIT_MS: u32 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum PoseDragMode {
+    /// Free translation in the pane's plane.
     Translate,
+    /// Rotation about the pivot around the pane normal.
     Rotate,
+    /// Move the pivot in the pane's plane; the image stays.
+    Pivot,
 }
 
 #[derive(Clone, Copy)]
 struct PoseDrag {
     pointer_id: i32,
+    pane: u8,
     layer_id: u64,
     plane: Plane,
     mode: PoseDragMode,
@@ -53,6 +59,12 @@ pub(in crate::app) struct PoseTool {
     /// Placement before an uncommitted burst of key nudges, and the burst generation.
     nudge_base: StoredValue<Option<(u64, RigidPlacement)>>,
     nudge_generation: StoredValue<u64>,
+    /// Live readout of the drag in progress: (pane slot, text).
+    readout: RwSignal<Option<(u8, String)>>,
+    /// Mode of the drag in progress (for handle highlighting).
+    active_mode: RwSignal<Option<(u8, PoseDragMode)>>,
+    /// Gizmo part under the pointer: (pane slot, part).
+    hover: RwSignal<Option<(u8, crate::app::features::plane_gizmo::GizmoPart)>>,
 }
 
 impl PoseTool {
@@ -65,6 +77,9 @@ impl PoseTool {
             preview_scheduled: StoredValue::new(false),
             nudge_base: StoredValue::new(None),
             nudge_generation: StoredValue::new(0),
+            readout: RwSignal::new(None),
+            active_mode: RwSignal::new(None),
+            hover: RwSignal::new(None),
         };
         provide_context(tool);
         tool
@@ -72,6 +87,28 @@ impl PoseTool {
 
     pub(in crate::app) fn target(self) -> ReadSignal<Option<String>> {
         self.target.read_only()
+    }
+
+    pub(in crate::app) fn readout(self) -> ReadSignal<Option<(u8, String)>> {
+        self.readout.read_only()
+    }
+
+    pub(in crate::app) fn active_mode(self) -> ReadSignal<Option<(u8, PoseDragMode)>> {
+        self.active_mode.read_only()
+    }
+
+    pub(in crate::app) fn hover(self) -> ReadSignal<Option<(u8, crate::app::features::plane_gizmo::GizmoPart)>> {
+        self.hover.read_only()
+    }
+
+    pub(in crate::app) fn set_hover(self, hover: Option<(u8, crate::app::features::plane_gizmo::GizmoPart)>) {
+        if self.hover.get_untracked() != hover {
+            self.hover.set(hover);
+        }
+    }
+
+    pub(in crate::app) fn is_armed(self) -> bool {
+        self.target.get_untracked().is_some()
     }
 
     pub(in crate::app) fn pivot(self) -> ReadSignal<Option<[f64; 3]>> {
@@ -229,55 +266,84 @@ fn apply_local(session: Session, layer_id: u64, pose: RigidPlacement) {
     session.resources.workspace().image_layers_loaded(layers);
 }
 
-/// Start a pose drag if a layer is armed and the modifiers ask for one. Returns true when the
-/// event belongs to the pose tool.
+/// Where the gizmo of `plane` at `cut` sits: in-plane reference voxel coordinates of the
+/// effective pivot, and whether the full gizmo applies there (an explicit pivot on this slice,
+/// or no explicit pivot: the layer centre projected into the pane). `None` when no layer is
+/// armed.
+pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plane, cut: u32) -> Option<([f64; 2], bool)> {
+    let instance = tool.target.get()?;
+    let layer = session.resources.workspace().layers.with(|layers| {
+        layers
+            .iter()
+            .find(|layer| layer.instance_id == instance && layer.layer_id != 0)
+            .cloned()
+    })?;
+    let (h, v, c) = plane.axes();
+    match tool.pivot.get() {
+        Some(pivot) => {
+            let voxel = world_to_voxel(session, pivot)?;
+            Some(([voxel[h], voxel[v]], voxel[c].floor() == f64::from(cut)))
+        }
+        None => {
+            let voxel = world_to_voxel(session, layer_centre(&layer))?;
+            Some(([voxel[h], voxel[v]], true))
+        }
+    }
+}
+
+/// The pivot a drag in `plane` at `cut` uses: the explicit pivot, or the layer centre
+/// projected onto the pane's slice.
+fn effective_pivot(session: Session, tool: PoseTool, layer: &LayerChannelSummary, plane: Plane, cut: u32) -> Option<[f64; 3]> {
+    if let Some(pivot) = tool.pivot.get_untracked() {
+        return Some(pivot);
+    }
+    let mut voxel = world_to_voxel(session, layer_centre(layer))?;
+    voxel[plane.axes().2] = f64::from(cut) + 0.5;
+    voxel_to_world(session, voxel)
+}
+
+/// Start a gizmo drag on the armed layer. Returns true when a drag started.
 pub(in crate::app) fn begin_drag(
     session: Session,
+    tool: PoseTool,
+    pane: u8,
     plane: Plane,
+    cut: u32,
     at_voxel: [f64; 3],
     pointer_id: i32,
-    ctrl: bool,
-    alt: bool,
+    mode: PoseDragMode,
 ) -> bool {
-    let Some(tool) = use_context::<PoseTool>() else {
-        return false;
-    };
-    let mode = if alt {
-        PoseDragMode::Rotate
-    } else if ctrl {
-        PoseDragMode::Translate
-    } else {
-        return false;
-    };
     let Some(layer) = tool.armed_layer(session) else {
         return false;
     };
-    if session.readonly() {
+    if session.readonly() && mode != PoseDragMode::Pivot {
         return false;
     }
-    let Some(start_world) = voxel_to_world(session, at_voxel) else {
+    let (Some(start_world), Some(pivot)) = (
+        voxel_to_world(session, at_voxel),
+        effective_pivot(session, tool, &layer, plane, cut),
+    ) else {
         return false;
     };
     tool.flush_nudges(session);
     let pose = effective_placement(&layer);
     tool.drag.set_value(Some(PoseDrag {
         pointer_id,
+        pane,
         layer_id: layer.layer_id,
         plane,
         mode,
         start_pose: pose,
         start_world,
-        pivot: pivot_for(tool, &layer),
+        pivot,
         current: pose,
     }));
+    tool.active_mode.set(Some((pane, mode)));
     true
 }
 
 /// Continue a pose drag. Returns true when the event belongs to it.
-pub(in crate::app) fn drag_to(session: Session, at_voxel: [f64; 3], pointer_id: i32, fine: bool) -> bool {
-    let Some(tool) = use_context::<PoseTool>() else {
-        return false;
-    };
+pub(in crate::app) fn drag_to(session: Session, tool: PoseTool, at_voxel: [f64; 3], pointer_id: i32, fine: bool) -> bool {
     let Some(mut drag) = tool.drag.get_value().filter(|drag| drag.pointer_id == pointer_id) else {
         return false;
     };
@@ -286,49 +352,75 @@ pub(in crate::app) fn drag_to(session: Session, at_voxel: [f64; 3], pointer_id: 
     };
     let gain = if fine { 0.1 } else { 1.0 };
     let (h, v, _) = drag.plane.axes();
-    let next = match drag.mode {
-        PoseDragMode::Translate => {
-            let mut delta = [0.0; 3];
-            delta[h] = (world[h] - drag.start_world[h]) * gain;
-            delta[v] = (world[v] - drag.start_world[v]) * gain;
-            translated(drag.start_pose, delta)
+    let units = session.resources.workspace().spatial_units.get_untracked();
+    let unit = match units[0].as_deref().unwrap_or("") {
+        "micrometer" | "micrometre" | "um" | "µm" => "µm".to_owned(),
+        other => other.to_owned(),
+    };
+    let axis_name = |axis: usize| ["x", "y", "z"][axis];
+    let mut delta = [0.0; 3];
+    if matches!(drag.mode, PoseDragMode::Translate | PoseDragMode::Pivot) {
+        delta[h] = (world[h] - drag.start_world[h]) * gain;
+    }
+    if matches!(drag.mode, PoseDragMode::Translate | PoseDragMode::Pivot) {
+        delta[v] = (world[v] - drag.start_world[v]) * gain;
+    }
+    let (next, readout) = match drag.mode {
+        PoseDragMode::Pivot => {
+            let pivot = std::array::from_fn(|d| drag.pivot[d] + delta[d]);
+            tool.set_pivot(Some(pivot));
+            tool.readout.set(Some((drag.pane, "pivot".to_owned())));
+            return true;
         }
+        PoseDragMode::Translate => (
+            translated(drag.start_pose, delta),
+            format!(
+                "Δ{} {:+.1} {unit}  Δ{} {:+.1} {unit}",
+                axis_name(h),
+                delta[h],
+                axis_name(v),
+                delta[v]
+            ),
+        ),
         PoseDragMode::Rotate => {
             let a = [drag.start_world[h] - drag.pivot[h], drag.start_world[v] - drag.pivot[v]];
             let b = [world[h] - drag.pivot[h], world[v] - drag.pivot[v]];
             if a[0].hypot(a[1]) < 1e-9 || b[0].hypot(b[1]) < 1e-9 {
                 return true;
             }
-            let angle = (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]);
-            rotated(drag.start_pose, drag.plane, angle.to_degrees() * gain, drag.pivot)
+            let degrees = (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).to_degrees() * gain;
+            (
+                rotated(drag.start_pose, drag.plane, degrees, drag.pivot),
+                format!("{degrees:+.2}° about {}", axis_name(drag.plane.axes().2)),
+            )
         }
     };
     if let Ok(next) = next {
         drag.current = next;
         tool.drag.set_value(Some(drag));
+        tool.readout.set(Some((drag.pane, readout)));
         preview(session, tool, drag.layer_id, next);
     }
     true
 }
 
 /// Finish a pose drag: commit it as one undo step. Returns true when the event belonged to it.
-pub(in crate::app) fn end_drag(session: Session, pointer_id: i32) -> bool {
-    let Some(tool) = use_context::<PoseTool>() else {
-        return false;
-    };
+pub(in crate::app) fn end_drag(session: Session, tool: PoseTool, pointer_id: i32) -> bool {
     let Some(drag) = tool.drag.get_value().filter(|drag| drag.pointer_id == pointer_id) else {
         return false;
     };
     tool.drag.set_value(None);
-    if drag.current != drag.start_pose {
+    tool.readout.set(None);
+    tool.active_mode.set(None);
+    if drag.mode != PoseDragMode::Pivot && drag.current != drag.start_pose {
         apply_local(session, drag.layer_id, drag.current);
         session.set_image_placement_since(drag.layer_id, drag.current, Some(Some(drag.start_pose)));
     }
     true
 }
 
-pub(in crate::app) fn dragging() -> bool {
-    use_context::<PoseTool>().is_some_and(|tool| tool.drag.with_value(Option::is_some))
+pub(in crate::app) fn dragging(tool: PoseTool) -> bool {
+    tool.drag.with_value(Option::is_some)
 }
 
 impl PoseTool {
@@ -551,14 +643,6 @@ pub(in crate::app) fn pose_json(session: Session, layer: &LayerChannelSummary) -
     .unwrap_or_default()
 }
 
-/// Pivot marker for a pane: in-plane reference voxel coordinates and whether the pivot lies on
-/// the pane's displayed slice.
-pub(in crate::app) fn pivot_in_pane(session: Session, pivot: [f64; 3], plane: Plane, cut: u32) -> Option<([f64; 2], bool)> {
-    let voxel = world_to_voxel(session, pivot)?;
-    let (h, v, c) = plane.axes();
-    Some(([voxel[h], voxel[v]], voxel[c].floor() == f64::from(cut)))
-}
-
 /// Offer `text` as a file download.
 pub(in crate::app) fn download_text(name: &str, text: &str) -> Result<(), String> {
     use wasm_bindgen::JsCast;
@@ -582,4 +666,41 @@ pub(in crate::app) fn download_text(name: &str, text: &str) -> Result<(), String
     anchor.click();
     let _ = web_sys::Url::revoke_object_url(&url);
     Ok(())
+}
+
+/// The armed layer, its current pose and the gizmo point (pivot or layer centre) in world, for
+/// the 3D axis gizmo.
+pub(in crate::app) fn volume_gizmo_state(session: Session, tool: PoseTool) -> Option<(LayerChannelSummary, [f64; 3])> {
+    let instance = tool.target.get()?;
+    let layer = session.resources.workspace().layers.with(|layers| {
+        layers
+            .iter()
+            .find(|layer| layer.instance_id == instance && layer.layer_id != 0)
+            .cloned()
+    })?;
+    let point = tool.pivot.get().unwrap_or_else(|| layer_centre(&layer));
+    Some((layer, point))
+}
+
+/// One 3D axis drag of the armed layer: translate by `delta` (world) from `start`. `commit`
+/// records the drag as one undo step; otherwise the pose is only sent so the server frame
+/// follows (no undo entry).
+pub(in crate::app) fn volume_translate(
+    session: Session,
+    layer_id: u64,
+    start: RigidPlacement,
+    delta: [f64; 3],
+    commit: bool,
+) {
+    let Ok(next) = translated(start, delta) else {
+        return;
+    };
+    apply_local(session, layer_id, next);
+    if commit {
+        if next != start {
+            session.set_image_placement_since(layer_id, next, Some(Some(start)));
+        }
+    } else {
+        session.set_image_placement_since(layer_id, next, None);
+    }
 }

@@ -1,6 +1,6 @@
 //! Knot handles in the 3D view. Knots are projected into the volume pane with the server camera
-//! (the projection route the 3D box editor uses). Click selects (Shift adds, Ctrl or Cmd
-//! toggles); dragging a knot moves the selection in the camera's view plane with the same solve,
+//! (the projection route the 3D box editor uses). Click selects (Shift-click adds or
+//! removes); dragging a knot moves the selection in the camera's view plane with the same solve,
 //! proportional falloff and fold limit as the 2D panes. Every knot selected on a placed layer moves
 //! its rigid placement instead. The server frame re-renders on release; the 2D panes follow live.
 
@@ -256,8 +256,8 @@ pub(in crate::app) fn DeformVolumeKnots() -> impl IntoView {
         };
         let instance = layer.instance_id.clone();
         let mut selected = selected_untracked(editor, &instance);
-        if ev.shift_key() || ev.ctrl_key() || ev.meta_key() {
-            if (ev.ctrl_key() || ev.meta_key()) && selected.contains(&knot) {
+        if ev.shift_key() {
+            if selected.contains(&knot) {
                 selected.remove(&knot);
             } else {
                 selected.insert(knot);

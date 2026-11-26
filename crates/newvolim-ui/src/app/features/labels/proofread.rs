@@ -71,7 +71,7 @@ impl ProofTool {
             Self::Paint => {
                 "Pick an object and paint its identity; start on background to erase (B)"
             }
-            Self::SurfacePaint => "Paint the visible isosurface; Alt-drag orbits, Shift-drag pans",
+            Self::SurfacePaint => "Paint the visible isosurface; Shift-drag pans, the Orbit button in the 3D pane orbits",
             Self::Merge => "Merge: click segment A, then segment B (M)",
             Self::Split => {
                 "Split: click seeds of part A and part B inside one segment, then Apply or Enter; Esc cancels"

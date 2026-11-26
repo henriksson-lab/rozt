@@ -734,42 +734,53 @@ and the browser WebGPU 3D renderer still bind at most four layers (`LayerRenderL
 four static pages); a pane's warped working set beyond the decoded cache budget loads
 progressively (layers appear as they complete).
 
-## Interactive rigid pose editing in 2D (2026-11-26)
+## Interactive rigid pose editing (2026-11-26)
 
-User feedback: the Rotate dropdown (fixed steps about the image centre) gave too little control
-to test positions. Rigid pose editing is now direct manipulation in the 2D panes.
+User feedback: the Rotate dropdown (fixed steps about the image centre) gave too little control,
+and a first version with Ctrl/Alt-drag failed on macOS (Ctrl+click is a right click, Option-drag
+is taken) and was not self-explanatory. Pose editing now uses visible handles only, and no
+gesture anywhere in the UI needs Alt/Option or Ctrl (see "Modifier-free gestures" below).
 
 **Arm a layer.** Right-click a 2D pane on the image, choose it in "Object at pointer", then
-"Select for transform" (or press "Arm" in the Deform tab's Transform group for the selected
-layer). The armed layer is the Deform target, so its layer card is highlighted, and the
-Transform group shows "armed ✕". The reference image cannot be armed. Esc, or ✕, disarms.
+"Select for transform" (or "Arm" in the Deform tab's Transform group). The armed layer is the
+Deform target (highlighted layer card); the group shows "armed ✕". The reference image cannot
+be armed. Esc, or ✕, disarms.
 
-**Pivot.** Pane menu "Set pivot here" (the pointer's 3D point at the pane's slice), or paste a
-copied position JSON (pane menu: "Copy position"; `coordinateSpace: datasetPhysical`,
-`physicalXyz`, or `voxelXyz` of the reference image) into the Transform group's "paste point
-JSON" box, or type px/py/pz. Empty means the image centre. A magenta ring and cross marks it in
-the 2D panes, dashed when it is off a pane's slice.
+**2D gizmo.** The knot editor's move/rotate gizmo (`features/plane_gizmo.rs`, now shared) is
+drawn at the pivot in every 2D pane whose slice holds the pivot; without a pivot it sits at the
+layer centre projected into each pane. Panes whose slice does not hold an explicit pivot show a
+dashed pivot marker. Fixed screen size, thin lines, transparent centre. A hint line is shown in
+each pane while armed.
 
-**Gestures and keys** (only while a layer is armed; nothing changes otherwise):
-
-| Input | Effect |
+| Handle | Drag does |
 |---|---|
-| Ctrl+drag | translate in the pane's plane |
-| Alt+drag (or Ctrl+Alt+drag) | rotate about the pivot, about the pane normal |
-| Shift (during a drag) | ten times finer |
-| ← → ↑ ↓ | translate one reference voxel in the active pane's plane (Shift: 10) |
-| `,` `.` | rotate −/+0.5° about the active pane's normal (Shift: 2°) |
-| Esc | disarm |
+| centre cross | translate in the pane's plane |
+| ring (with knob) | rotate about the pivot around the pane normal; the angle is shown |
+| square left of the ring | move the pivot; the image stays |
 
-Plain drag still pans, the wheel still zooms, and annotation and knot tools are unchanged
-(their own modifiers apply only when no layer is armed or without Ctrl/Alt).
+Hovering a handle highlights it and sets the cursor (move, rotate, crosshair). Shift makes a
+drag ten times finer (optional). Plain drag elsewhere still pans; the wheel still zooms.
+Keys while armed: arrows translate one reference voxel in the active pane's plane (Shift: 10);
+`,` / `.` rotate -/+0.5 degrees about its normal (Shift: 2 degrees); Esc disarms.
 
-**Preview, commit, undo.** A drag previews by replacing the layer's local transform once per
+**Pivot** also from the pane menu ("Set pivot here"), from a pasted copied-position JSON
+(`coordinateSpace: datasetPhysical`; `physicalXyz`, or `voxelXyz` of the reference image) in the
+Transform group's "paste point JSON" box, or typed in px/py/pz. Empty means the layer centre.
+
+**3D view.** The 3D box editor's source-axis gizmo (`view/source_axis_gizmo.rs`,
+`AxisDrag`) is drawn at the pivot (or layer centre) of the armed layer: drag an arrow to
+translate the layer along that world axis. The point and one step per axis are projected with
+the server camera through the annotation handle projection route, exactly as for boxes, so the
+browser never reproduces the camera. The pose is sent at most every 250 ms during the drag (no
+undo entry) so the server frame follows; release commits one undo step. Rotation in 3D is not
+offered: the axis gizmo has no rotation handles; rotate in a 2D pane.
+
+**Preview, commit, undo.** A 2D drag previews by replacing the layer's local transform once per
 animation frame; tiles are re-placed from resident textures, nothing is refetched. The server
-placement is committed once at pointer-up, recording the pose at drag start, so one drag is one
-step of the app-wide undo (Ctrl+Z). A burst of key nudges is committed 0.4 s after the last key
-as one step. Placements are part of the view's image instances, so saved and shared views keep
-them.
+placement is committed once at release with the pose at drag start as the undo state, so one
+drag is one step of the app-wide undo (Ctrl/Cmd+Z). A burst of key nudges is committed 0.4 s
+after the last key as one step. Placements are part of the view's image instances, so saved and
+shared views keep them.
 
 **Numbers.** The Transform group shows rx/ry/rz (degrees, `R = Rz(z)·Ry(y)·Rx(x)`; entering a
 value keeps the pivot fixed) beside the Placement group's x/y/z translation.
@@ -780,3 +791,18 @@ value keeps the pivot fixed) beside the Placement group's x/y/z translation.
 `eulerZyxDegrees`, `placementMatrix` (4×4, the layer's authored physical frame to dataset
 physical: `world = R·p + t`), `voxelToPhysicalMatrix` (4×4, level-0 voxel indices to dataset
 physical) and `pivotXyz`.
+
+### Modifier-free gestures (2026-11-26)
+
+Every pointer gesture that needed Alt/Option or Ctrl was replaced:
+
+| Before | Now |
+|---|---|
+| layer pose: Ctrl+drag move, Alt+drag rotate | gizmo centre / ring (above) |
+| knot gizmo: Alt-drag centre moves the pivot | drag the gizmo's square handle |
+| knots (2D and 3D): Ctrl/Cmd+click toggles | Shift+click adds or removes |
+| annotation (Select tool): Alt+click on an edge inserts a vertex | double-click on an edge |
+| surface paint: Alt-drag orbits | "Orbit" button in the 3D pane (Shift-drag still pans) |
+
+Keyboard shortcuts with Ctrl/Cmd (undo, redo) and Alt+A (select no knots; Esc does the same)
+are unchanged.

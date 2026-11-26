@@ -593,6 +593,7 @@ pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
         >
             <crate::app::features::labels::surface_paint_view::SurfacePaintInteraction session=session/>
             <crate::app::view::box_annotations::BoxVolumeHandles/>
+            <crate::app::view::pose_volume_gizmo::PoseVolumeGizmo/>
             <crate::app::features::deformation::DeformVolumeKnots/>
             <canvas class="pane-canvas" node_ref=volume_canvas hidden=move || session.resources.presentation().renderer().get() != Renderer::Browser || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>
             <canvas class="pane-canvas" node_ref=volume_server_canvas hidden=move || session.resources.presentation().renderer().get() != Renderer::Server || session.resources.runtime().volume_unrenderable().get().is_some()></canvas>

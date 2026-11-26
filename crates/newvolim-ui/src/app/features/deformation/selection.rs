@@ -1,9 +1,10 @@
 //! Knot selection and editing in the 2D panes, for fields with two or three axes.
 //!
-//! One edit mode ("Edit knots"): click a knot to select it (Shift adds, Ctrl or Cmd toggles),
+//! One edit mode ("Edit knots"): click a knot to select it (Shift-click adds or removes it),
 //! drag a knot to move the selection (it is selected first if it was not), drag on empty space
-//! to draw a selection rectangle, drag the gizmo centre to move, its ring to rotate, Alt-drag the
-//! centre to move the pivot. A selects all, Alt+A or Esc selects none; G and R start a move or
+//! to draw a selection rectangle (Shift adds), drag the gizmo centre to move, its ring to rotate,
+//! its square handle to move the pivot (`plane_gizmo`, shared with layer pose editing; no
+//! modifier keys). A selects all, Alt+A or Esc selects none; G and R start a move or
 //! rotation that follows the pointer until a click (Esc cancels). A pane edits the knots of the
 //! layer it shows (the knot layer nearest the cut along the pane normal for three-axis fields).
 //!
@@ -25,18 +26,12 @@ use newvolim_protocol::{
 };
 use std::collections::BTreeSet;
 
-/// Gizmo geometry in screen pixels.
-const GIZMO_RING_PX: f64 = 38.0;
-const GIZMO_CENTRE_PX: f64 = 10.0;
-const GIZMO_RING_TOLERANCE_PX: f64 = 7.0;
 const KNOT_HIT_PX: f64 = 9.0;
 
-/// Pointer modifiers: `add` (Shift), `toggle` (Ctrl or Cmd), `alt` (move the pivot).
+/// Pointer modifiers: `add` (Shift: a click adds or removes the knot, a rectangle adds).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) struct KnotModifiers {
     pub(in crate::app) add: bool,
-    pub(in crate::app) toggle: bool,
-    pub(in crate::app) alt: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,23 +330,20 @@ pub(super) fn begin(
     if let Some(centre) = pivot(&target.field, editor.pivot.get_untracked(), &instance, &selected) {
         let pivot_pane = pane_point(frame, &target.axes, centre);
         let pixel = viewport.isotropic_pixel_radius(1.0).max(1e-12);
-        let distance = (at[0] - pivot_pane[0]).hypot(at[1] - pivot_pane[1]) / pixel;
-        let kind = if distance <= GIZMO_CENTRE_PX {
-            Some(if modifiers.alt { MotionKind::Pivot } else { MotionKind::Translate })
-        } else if (distance - GIZMO_RING_PX).abs() <= GIZMO_RING_TOLERANCE_PX {
-            Some(MotionKind::Rotate)
-        } else {
-            None
-        };
+        let kind = crate::app::features::plane_gizmo::hit(at, pivot_pane, pixel).map(|part| match part {
+            crate::app::features::plane_gizmo::GizmoPart::Centre => MotionKind::Translate,
+            crate::app::features::plane_gizmo::GizmoPart::Ring => MotionKind::Rotate,
+            crate::app::features::plane_gizmo::GizmoPart::Pivot => MotionKind::Pivot,
+        });
         if let Some(kind) = kind {
             start_motion(editor, &target, plane, viewport, at, Some(pointer_id), kind, &selected)?;
             return Some(true);
         }
     }
     if let Some(knot) = hit(&target, plane, viewport, at) {
-        if modifiers.add || modifiers.toggle {
+        if modifiers.add {
             let mut knots = selected;
-            if modifiers.toggle && knots.contains(&knot) {
+            if knots.contains(&knot) {
                 knots.remove(&knot);
             } else {
                 knots.insert(knot);
@@ -376,7 +368,7 @@ pub(super) fn begin(
         instance,
         start: at,
         add: modifiers.add,
-        toggle: modifiers.toggle,
+        toggle: false,
         hits: BTreeSet::new(),
     }));
     Some(true)
@@ -801,31 +793,22 @@ pub(super) fn overlay_extras(
         let centre = pivot(field, custom, &layer.instance_id, &selected)?;
         let frame = LayerFrame::new(layer, reference, plane, cut);
         let [x, y] = pane_point(frame, &axes, centre);
-        let arm = GIZMO_CENTRE_PX * pixel;
-        let ring = GIZMO_RING_PX * pixel;
         let limited = editor.limited.get().is_some();
         let rigid = route(layer, field, &selected) == Routing::Rigid;
         let colour = if limited { "#e8a33d" } else if rigid { "#7fd4ff" } else { "#ffd54a" };
         let pivot_title = if is_custom {
-            "Rotation centre (moved). Alt-drag to move; Pivot: reset in the ribbon returns it to the selection centre."
+            "Rotation centre (moved): drag this square to move it; Pivot: reset in the ribbon returns it to the selection centre."
         } else {
-            "Rotation centre: the selection centre. Alt-drag to move it."
+            "Rotation centre: the selection centre. Drag this square to move it."
         };
-        Some(view! {
-            <g class="deformation-gizmo" class:limited=limited class:rigid=rigid>
-                <circle class="deformation-gizmo-ring" cx=x cy=y r=ring fill="none" stroke=colour
-                    stroke-opacity="0.85" stroke-width=2.0 * pixel>
-                    <title>"Drag the ring to rotate the selection about the rotation centre"</title>
-                </circle>
-                <circle cx=x + ring cy=y r=3.5 * pixel fill=colour/>
-                <line x1=x - arm y1=y x2=x + arm y2=y stroke=colour stroke-width=2.0 * pixel/>
-                <line x1=x y1=y - arm x2=x y2=y + arm stroke=colour stroke-width=2.0 * pixel/>
-                <circle class="deformation-gizmo-centre" cx=x cy=y r=3.0 * pixel fill="none" stroke=colour
-                    stroke-width=1.5 * pixel>
-                    <title>{pivot_title}</title>
-                </circle>
-            </g>
-        })
+        Some(crate::app::features::plane_gizmo::view(x, y, pixel, crate::app::features::plane_gizmo::GizmoLook {
+            colour,
+            highlight: None,
+            centre_title: "Drag the centre to move the selection".into(),
+            ring_title: "Drag the ring to rotate the selection about the rotation centre".into(),
+            pivot_title: pivot_title.into(),
+            readout: None,
+        }))
     });
     view! { {rect} {gizmo} }.into_any()
 }

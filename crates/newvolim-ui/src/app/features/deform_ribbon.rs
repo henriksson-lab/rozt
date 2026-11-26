@@ -125,7 +125,7 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
             </RibbonGroup>
             <crate::app::features::annotations::placement::PlacementRibbon instance=Signal::derive(instance)/>
             <RibbonGroup label="Edit">
-                <label class="ribbon-check" title="Show knot handles and edit them. Click selects (Shift adds, Ctrl toggles), drag a knot moves the selection, drag on empty space draws a selection rectangle, A = all, Alt+A or Esc = none, G / R = move / rotate, Ctrl+Z = undo">
+                <label class="ribbon-check" title="Show knot handles and edit them. Click selects (Shift-click adds or removes), drag a knot moves the selection, drag on empty space draws a selection rectangle (Shift adds); gizmo: centre moves, ring rotates, square moves the pivot; A = all, Alt+A or Esc = none, G / R = move / rotate, Ctrl+Z = undo">
                     <input type="checkbox" aria-label="Edit knots"
                         prop:checked=move || editor.editing() disabled=move || !has_field()
                         on:change=move |ev| editor.set_editing(event_target_checked(&ev))/>"Edit knots"</label>
@@ -200,7 +200,7 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                         prop:value=move || editor.falloff().to_string()
                         on:change=move |ev| editor.set_falloff(event_target_value(&ev).parse().unwrap_or(0.0))/></label>
                 <button class="plain-button deformation-pivot"
-                    title="Rotation centre (the cross in the gizmo): the selection centre unless moved. Alt-drag the gizmo centre to move it; click here to put it back."
+                    title="Rotation centre (the cross in the gizmo): the selection centre unless moved. Drag the gizmo's square handle to move it; click here to put it back."
                     disabled=move || !pivot_is_custom(editor)
                     on:click=move |_| reset_pivot(editor)>
                     {move || if pivot_is_custom(editor) { "Pivot: custom ⟲" } else { "Pivot: selection centre" }}</button>

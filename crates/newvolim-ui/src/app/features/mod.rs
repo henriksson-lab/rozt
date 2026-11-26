@@ -9,6 +9,7 @@ pub(in crate::app) mod jobs;
 pub(in crate::app) mod layer_pose;
 pub(in crate::app) mod labels;
 pub(in crate::app) mod measurements;
+pub(in crate::app) mod plane_gizmo;
 pub(in crate::app) mod plates;
 pub(in crate::app) mod tracking;
 pub(in crate::app) mod undo_history;

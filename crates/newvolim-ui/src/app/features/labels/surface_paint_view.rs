@@ -63,7 +63,7 @@ pub(in crate::app) fn SurfacePaintInteraction(session: Session) -> impl IntoView
     let path = RwSignal::new(Vec::<[f64; 2]>::new());
     let draft = StoredValue::new(None::<(SurfacePaintDraft, [f64; 4], [u32; 2])>);
     let down = move |ev: web_sys::PointerEvent| {
-        if ev.button() != 0 || ev.alt_key() || ev.shift_key() {
+        if ev.button() != 0 || ev.shift_key() {
             return;
         }
         ev.prevent_default();
@@ -199,7 +199,15 @@ pub(in crate::app) fn SurfacePaintInteraction(session: Session) -> impl IntoView
         draft.set_value(None);
         path.set(Vec::new());
     };
-    view! {<Show when=active><div class="surface-paint-interaction" node_ref=node style="position:absolute;inset:0;z-index:30;cursor:crosshair;touch-action:none" title="Paint surface; Alt-drag orbit, Shift-drag pan" on:pointerdown=down on:pointermove=moved on:pointerup=up on:pointercancel=cancel on:pointerleave=move|_|cursor.set(None)>
+    // Orbit/pan without leaving the paint tool: the overlay lets pointer input through.
+    let navigate = RwSignal::new(false);
+    view! {<Show when=active><div class="surface-paint-interaction" node_ref=node style=move || format!("position:absolute;inset:0;z-index:30;cursor:crosshair;touch-action:none;pointer-events:{}", if navigate.get() { "none" } else { "auto" }) title="Paint surface; Shift-drag pans; the Orbit button switches to orbiting" on:pointerdown=down on:pointermove=moved on:pointerup=up on:pointercancel=cancel on:pointerleave=move|_|cursor.set(None)>
+        <button type="button" class="plain-button surface-paint-navigate" class:active=move || navigate.get()
+            style="position:absolute;left:8px;top:8px;pointer-events:auto;z-index:31"
+            title="Orbit and pan the 3D view instead of painting (click again to paint)"
+            on:pointerdown=|ev: web_sys::PointerEvent| ev.stop_propagation()
+            on:click=move |_| navigate.update(|value| *value = !*value)>
+            {move || if navigate.get() { "Paint" } else { "Orbit" }}</button>
         <svg style="position:absolute;width:100%;height:100%;pointer-events:none;overflow:visible" aria-hidden="true">
             <polyline points={move||path.get().into_iter().map(|p|format!("{},{}",p[0],p[1])).collect::<Vec<_>>().join(" ")} fill="none" stroke="#50d8ff" stroke-opacity="0.3" stroke-width=move||session.resources.measurements().proofread().with(|s|s.paint_diameter).to_string() stroke-linecap="round" stroke-linejoin="round"/>
             {move||cursor.get().map(|p|view!{<circle cx=p[0] cy=p[1] r=move||session.resources.measurements().proofread().with(|s|s.paint_diameter/2.) fill="none" stroke="white" stroke-width="1.5"/>})}

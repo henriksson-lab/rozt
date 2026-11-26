@@ -245,11 +245,11 @@ pub(in crate::app) fn PlacementRibbon(
             </div>
             <div class="placement-actions">
                 {move || pose_tool.map(|tool| if armed() {
-                    view! { <span class="pose-armed-chip" title="Ctrl+drag moves, Alt+drag (or Ctrl+Alt+drag) rotates about the pivot, Shift = fine; arrows move 1 voxel (Shift 10), comma and period rotate 0.5° (Shift 2°); Esc ends">"armed"
+                    view! { <span class="pose-armed-chip" title="Gizmo in the 2D panes: drag the centre to move, the ring to rotate, the square to move the pivot (Shift = finer); arrows move 1 voxel (Shift 10), comma and period rotate 0.5° (Shift 2°); Esc ends">"armed"
                         <button class="plain-button" aria-label="Stop transforming" on:click=move |_| tool.arm(session, None)>"✕"</button></span> }.into_any()
                 } else {
                     view! { <button class="plain-button" disabled=fixed
-                        title="Transform this image interactively in the 2D panes (Ctrl+drag move, Alt+drag rotate)"
+                        title="Transform this image with a move/rotate gizmo in the 2D panes"
                         on:click=move |_| if let Some(layer) = layer.get_untracked() { tool.arm(session, Some(layer.instance_id)); }>"Arm"</button> }.into_any()
                 })}
                 <button class="plain-button" title="Copy this image's pose as JSON (layer, rotation, translation, 4×4 matrices, pivot; dataset physical units)"
