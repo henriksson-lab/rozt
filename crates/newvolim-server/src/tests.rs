@@ -4465,3 +4465,567 @@ fn catalog_listing_reads_the_dataset_versions_file_once() {
     assert_eq!(list.records.len(), 1500);
     assert_eq!(sessions.dataset_versions.disk_reads() - before, 1);
 }
+
+/// Two channels of 8x8x4 u16 voxels in 4x4x2 chunks (a 2x2x2 chunk grid per channel). Every
+/// voxel is unique: `1000 c + 100 z + 10 y + x`.
+fn write_content_chunk_test_store(root: &std::path::Path) {
+    use serde_json::json;
+    use std::fs;
+    fs::create_dir_all(root).unwrap();
+    let metadata = json!({"zarr_format":3,"node_type":"group","attributes":{
+        "multiscales":[{"version":"0.4","axes":[{"name":"c","type":"channel"},{"name":"z","type":"space","unit":"micrometer"},{"name":"y","type":"space","unit":"micrometer"},{"name":"x","type":"space","unit":"micrometer"}],"datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[1.,1.,1.,1.]}]}]}],
+        "omero":{"channels":[{"active":true,"window":{"start":0,"end":4000,"min":0,"max":65535}},{"active":true,"window":{"start":0,"end":4000,"min":0,"max":65535}}]}
+    }});
+    fs::write(
+        root.join("zarr.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    let array = root.join("0");
+    fs::create_dir_all(&array).unwrap();
+    let md = json!({"zarr_format":3,"node_type":"array","shape":[2,4,8,8],"data_type":"uint16","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,2,4,4]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}});
+    fs::write(array.join("zarr.json"), serde_json::to_vec(&md).unwrap()).unwrap();
+    for c in 0..2_u16 {
+        for cz in 0..2_u16 {
+            for cy in 0..2_u16 {
+                for cx in 0..2_u16 {
+                    let directory = array.join(format!("c/{c}/{cz}/{cy}"));
+                    fs::create_dir_all(&directory).unwrap();
+                    let mut values = Vec::new();
+                    for z in 0..2 {
+                        for y in 0..4 {
+                            for x in 0..4 {
+                                let v = 1000 * c
+                                    + 100 * (cz * 2 + z)
+                                    + 10 * (cy * 4 + y)
+                                    + (cx * 4 + x);
+                                values.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                    fs::write(directory.join(cx.to_string()), values).unwrap();
+                }
+            }
+        }
+    }
+}
+
+fn content_chunk_test_state(root: &std::path::Path) -> AppState {
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    AppState {
+        catalog: test_catalog(
+            HashMap::from([("A".to_owned(), root.to_path_buf())]),
+            HashMap::new(),
+        ),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        source_chunks: crate::render::source_chunks::SourceChunkService::for_tests(),
+        blocking_work: crate::server_services::BlockingWorkLimiter::new(8).unwrap(),
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+    }
+}
+
+fn content_chunk_url(
+    path: &endpoints::DatasetSourceContentChunksPath,
+    list: &newvolim_protocol::SourceContentChunkList,
+) -> String {
+    format!(
+        "{}?{}",
+        newvolim_api_contracts::render_path::<endpoints::PortableSourceContentChunks>(path)
+            .unwrap(),
+        serde_urlencoded::to_string(list.to_query()).unwrap()
+    )
+}
+
+async fn session_route_plane_bytes(
+    state: &AppState,
+    root: &std::path::Path,
+    plane: newvolim_protocol::OrthogonalPlane,
+    cut: u32,
+    source_index: u32,
+    list: &newvolim_protocol::SourceContentChunkList,
+) -> Vec<u8> {
+    use crate::dataset::scene::routes::browser_source_chunks;
+    use axum::response::IntoResponse;
+    let scope = test_view_session(41);
+    let session = REQUEST_VIEW_SCOPE.sync_scope(Some(scope.clone()), || {
+        state.sessions.session_for("A", root).unwrap()
+    });
+    let source = session
+        .source_identity(newvolim_scene::LayerId(0), 0)
+        .unwrap();
+    let (chunks, regions) = match list {
+        newvolim_protocol::SourceContentChunkList::Chunks(chunks) => (chunks.clone(), Vec::new()),
+        newvolim_protocol::SourceContentChunkList::Regions(regions) => {
+            (Vec::new(), regions.clone())
+        }
+    };
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    let request = newvolim_protocol::SourcePlaneChunksRequest {
+        batch_generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+        render_client: newvolim_protocol::RenderClientId::new(
+            std::num::NonZeroU64::new(7).unwrap(),
+        ),
+        render_stream: newvolim_protocol::RenderStreamId::pane(0),
+        layer_id: 0,
+        source,
+        level: 0,
+        source_index,
+        plane,
+        cut,
+        chunks,
+        regions,
+    };
+    let response = REQUEST_VIEW_SCOPE
+        .scope(
+            Some(scope),
+            browser_source_chunks(
+                State(crate::dataset::DatasetSessionRouteState::from_ref(state)),
+                AxumPath(endpoints::DatasetPath {
+                    dataset: "A".into(),
+                }),
+                Json(request),
+            ),
+        )
+        .await
+        .map_err(|error| error.into_response().status())
+        .unwrap()
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
+#[tokio::test]
+async fn content_chunk_route_serves_session_route_bytes_with_immutable_caching() {
+    use newvolim_protocol::{
+        decode_source_chunks_binary, source_content_revision, OrthogonalPlane, SourceChunkValues,
+        SourceContentChunkList, SourcePlaneChunkRegion, Xyz,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("image.zarr");
+    write_content_chunk_test_store(&root);
+    let state = content_chunk_test_state(&root);
+    let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
+    let source_revision = state.sessions.revision_for("A", &root).unwrap();
+    let revision = source_content_revision(&source_revision).to_owned();
+    assert!(source_revision.starts_with("dataset-v"));
+    assert!(revision.starts_with("zarr-metadata-sha256:"));
+    // The router with a page directory, so the server-wide API cache policy is in force.
+    let pages = tempfile::tempdir().unwrap();
+    let app = app_router(state.clone(), Vec::new(), Some(pages.path().to_path_buf()));
+
+    let path = |plane: OrthogonalPlane, cut: u32, channel: u32| {
+        endpoints::DatasetSourceContentChunksPath {
+            dataset: dataset.as_str().to_owned(),
+            revision: revision.clone(),
+            level: 0,
+            channel,
+            timepoint: 0,
+            plane: plane.route_token().to_owned(),
+            cut,
+        }
+    };
+    let cases = [
+        // Full chunk planes: XY at z=3 (second Z chunk), all four chunks of channel 1.
+        (
+            OrthogonalPlane::Xy,
+            3,
+            1,
+            SourceContentChunkList::Chunks(vec![
+                Xyz([0, 0, 1]),
+                Xyz([0, 1, 1]),
+                Xyz([1, 0, 1]),
+                Xyz([1, 1, 1]),
+            ]),
+        ),
+        // XZ at y=6 through two chunks of channel 0.
+        (
+            OrthogonalPlane::Xz,
+            6,
+            0,
+            SourceContentChunkList::Chunks(vec![Xyz([0, 1, 0]), Xyz([1, 1, 1])]),
+        ),
+        // Cropped transport regions.
+        (
+            OrthogonalPlane::Yz,
+            5,
+            0,
+            SourceContentChunkList::Regions(vec![
+                SourcePlaneChunkRegion {
+                    chunk: Xyz([1, 0, 0]),
+                    offset_uv: [1, 0],
+                    extent_uv: [2, 2],
+                },
+                SourcePlaneChunkRegion {
+                    chunk: Xyz([1, 1, 1]),
+                    offset_uv: [0, 1],
+                    extent_uv: [4, 1],
+                },
+            ]),
+        ),
+    ];
+    for (plane, cut, channel, list) in cases {
+        let url = content_chunk_url(&path(plane, cut, channel), &list);
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{url}");
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(etag.starts_with("\"sc1-") && etag.ends_with('"'), "{etag}");
+        let get = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        let post = session_route_plane_bytes(&state, &root, plane, cut, channel, &list).await;
+        assert_eq!(get, post, "GET and POST bytes differ for {url}");
+        // The values are the scientific voxels, not merely equal garbage.
+        let decoded = decode_source_chunks_binary(&get, list.len()).unwrap();
+        let frame = plane.frame();
+        for (index, values) in decoded.iter().enumerate() {
+            let SourceChunkValues::U16(values) = values else {
+                panic!("u16 source decoded as {values:?}");
+            };
+            let (chunk, offset, extent) = match &list {
+                SourceContentChunkList::Chunks(chunks) => (chunks[index], [0, 0], [4, 4]),
+                SourceContentChunkList::Regions(regions) => (
+                    regions[index].chunk,
+                    regions[index].offset_uv,
+                    regions[index].extent_uv,
+                ),
+            };
+            let shape = [4_u32, 4, 2];
+            let extent = [
+                extent[0].min(shape[frame.horizontal.index()]),
+                extent[1].min(shape[frame.vertical.index()]),
+            ];
+            assert_eq!(values.len(), (extent[0] * extent[1]) as usize);
+            for v in 0..extent[1] {
+                for h in 0..extent[0] {
+                    let mut voxel = [0_u32; 3];
+                    voxel[frame.horizontal.index()] = chunk.0[frame.horizontal.index()]
+                        * shape[frame.horizontal.index()]
+                        + offset[0]
+                        + h;
+                    voxel[frame.vertical.index()] = chunk.0[frame.vertical.index()]
+                        * shape[frame.vertical.index()]
+                        + offset[1]
+                        + v;
+                    voxel[frame.cut.index()] = cut;
+                    let expected = 1000 * channel + 100 * voxel[2] + 10 * voxel[1] + voxel[0];
+                    assert_eq!(
+                        u32::from(values[(v * extent[0] + h) as usize]),
+                        expected,
+                        "{url} chunk {index} at h={h} v={v}"
+                    );
+                }
+            }
+        }
+
+        // A conditional request for the same URL is answered without a body.
+        let revalidated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&url)
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            revalidated.headers().get(header::ETAG).unwrap(),
+            etag.as_str()
+        );
+        assert_eq!(
+            revalidated.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=31536000, immutable"
+        );
+        assert!(to_bytes(revalidated.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    // A view session header does not change the content route's reply.
+    let list = SourceContentChunkList::Chunks(vec![Xyz([0, 0, 0])]);
+    let url = content_chunk_url(&path(OrthogonalPlane::Xy, 0, 0), &list);
+    let plain = app
+        .clone()
+        .oneshot(Request::builder().uri(&url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let plain_etag = plain.headers().get(header::ETAG).cloned().unwrap();
+    let plain = to_bytes(plain.into_body(), usize::MAX).await.unwrap();
+    let other_url = content_chunk_url(&path(OrthogonalPlane::Xy, 1, 0), &list);
+    let other = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&other_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(other.headers().get(header::ETAG).unwrap(), &plain_etag);
+    assert_ne!(
+        to_bytes(other.into_body(), usize::MAX).await.unwrap(),
+        plain
+    );
+}
+
+#[tokio::test]
+async fn content_chunk_route_rejects_stale_revisions_aliases_and_bad_keys() {
+    use newvolim_protocol::{source_content_revision, SourceContentChunkList, Xyz};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("image.zarr");
+    write_content_chunk_test_store(&root);
+    let state = content_chunk_test_state(&root);
+    let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
+    let source_revision = state.sessions.revision_for("A", &root).unwrap();
+    let revision = source_content_revision(&source_revision).to_owned();
+    let app = app_router(state.clone(), Vec::new(), None);
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let list = SourceContentChunkList::Chunks(vec![Xyz([0, 0, 0])]);
+    let base = endpoints::DatasetSourceContentChunksPath {
+        dataset: dataset.as_str().to_owned(),
+        revision: revision.clone(),
+        level: 0,
+        channel: 0,
+        timepoint: 0,
+        plane: "xy".into(),
+        cut: 0,
+    };
+    assert_eq!(
+        get(content_chunk_url(&base, &list)).await.status(),
+        StatusCode::OK
+    );
+
+    // Revision mismatch: a digest that is not the dataset's current content.
+    let stale = endpoints::DatasetSourceContentChunksPath {
+        revision: "zarr-metadata-sha256:00".into(),
+        ..base.clone()
+    };
+    let response = get(content_chunk_url(&stale, &list)).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_ne!(
+        response.headers().get(header::CACHE_CONTROL),
+        Some(&HeaderValue::from_static(
+            "private, max-age=31536000, immutable"
+        ))
+    );
+    // The full source revision (with its publication counter) is not a content revision.
+    let with_publication = endpoints::DatasetSourceContentChunksPath {
+        revision: source_revision.replace(';', "_"),
+        ..base.clone()
+    };
+    assert_eq!(
+        get(content_chunk_url(&with_publication, &list))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    // After a publication the old revision stays valid only if the content is unchanged; a
+    // republished dataset with changed metadata answers 409.
+    std::fs::write(
+        root.join("0/zarr.json"),
+        std::fs::read_to_string(root.join("0/zarr.json"))
+            .unwrap()
+            .replace("\"attributes\":{}", "\"attributes\":{\"edited\":true}"),
+    )
+    .unwrap();
+    state
+        .sessions
+        .evict_dataset(dataset.as_str(), &root)
+        .unwrap();
+    assert_eq!(
+        get(content_chunk_url(&base, &list)).await.status(),
+        StatusCode::CONFLICT
+    );
+    let republished = state.sessions.revision_for("A", &root).unwrap();
+    let current = endpoints::DatasetSourceContentChunksPath {
+        revision: source_content_revision(&republished).to_owned(),
+        ..base.clone()
+    };
+    assert_eq!(
+        get(content_chunk_url(&current, &list)).await.status(),
+        StatusCode::OK
+    );
+
+    // Unknown dataset and catalog aliases are not content addresses.
+    let unknown = endpoints::DatasetSourceContentChunksPath {
+        dataset: "ds_unknown".into(),
+        ..current.clone()
+    };
+    assert_eq!(
+        get(content_chunk_url(&unknown, &list)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let alias = endpoints::DatasetSourceContentChunksPath {
+        dataset: "A".into(),
+        ..current.clone()
+    };
+    assert_eq!(
+        get(content_chunk_url(&alias, &list)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Malformed keys are client errors.
+    let route =
+        newvolim_api_contracts::render_path::<endpoints::PortableSourceContentChunks>(&current)
+            .unwrap();
+    for query in [
+        "",
+        "chunks=",
+        "chunks=0.0",
+        "chunks=00.0.0",
+        "chunks=1.0.0_0.0.0",
+        "chunks=0.0.0&regions=0.0.0.0.0.1.1",
+        "chunks=0.0.0&viewScope=x",
+        "regions=0.0.0.0.0.0.1",
+    ] {
+        assert_eq!(
+            get(format!("{route}?{query}")).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{query}"
+        );
+    }
+    for bad in [
+        // Plane token, cut outside the source, chunk outside the grid, chunk off the cut,
+        // channel outside the source, crop outside its chunk, missing level, timepoint without T.
+        endpoints::DatasetSourceContentChunksPath {
+            plane: "xw".into(),
+            ..current.clone()
+        },
+        endpoints::DatasetSourceContentChunksPath {
+            cut: 4,
+            ..current.clone()
+        },
+        endpoints::DatasetSourceContentChunksPath {
+            channel: 2,
+            ..current.clone()
+        },
+        endpoints::DatasetSourceContentChunksPath {
+            level: 1,
+            ..current.clone()
+        },
+        endpoints::DatasetSourceContentChunksPath {
+            timepoint: 1,
+            ..current.clone()
+        },
+    ] {
+        assert_eq!(
+            get(content_chunk_url(&bad, &list)).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad:?}"
+        );
+    }
+    for list in [
+        SourceContentChunkList::Chunks(vec![Xyz([2, 0, 0])]),
+        SourceContentChunkList::Chunks(vec![Xyz([0, 0, 1])]),
+        SourceContentChunkList::Regions(vec![newvolim_protocol::SourcePlaneChunkRegion {
+            chunk: Xyz([0, 0, 0]),
+            offset_uv: [3, 0],
+            extent_uv: [2, 1],
+        }]),
+    ] {
+        assert_eq!(
+            get(content_chunk_url(&current, &list)).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{list:?}"
+        );
+    }
+}
+
+#[test]
+fn content_chunk_paths_render_and_etags_follow_the_key() {
+    use crate::dataset::scene::routes::{content_chunks_etag, if_none_match_hits};
+    use newvolim_protocol::{SourceContentChunkList, Xyz};
+    let path = endpoints::DatasetSourceContentChunksPath {
+        dataset: "ds_abc".into(),
+        revision: "zarr-metadata-sha256:0f".into(),
+        level: 2,
+        channel: 1,
+        timepoint: 0,
+        plane: "xz".into(),
+        cut: 17,
+    };
+    let list = SourceContentChunkList::Chunks(vec![Xyz([0, 1, 2]), Xyz([3, 1, 2])]);
+    assert_eq!(
+        content_chunk_url(&path, &list),
+        "/v1/datasets/ds_abc/content/zarr-metadata-sha256%3A0f/source-chunks/2/1/0/xz/17?chunks=0.1.2_3.1.2"
+    );
+    let etag = content_chunks_etag(&path, &list);
+    assert_eq!(etag, content_chunks_etag(&path.clone(), &list.clone()));
+    for changed in [
+        endpoints::DatasetSourceContentChunksPath {
+            revision: "zarr-metadata-sha256:10".into(),
+            ..path.clone()
+        },
+        endpoints::DatasetSourceContentChunksPath {
+            cut: 18,
+            ..path.clone()
+        },
+        endpoints::DatasetSourceContentChunksPath {
+            channel: 0,
+            ..path.clone()
+        },
+    ] {
+        assert_ne!(content_chunks_etag(&changed, &list), etag);
+    }
+    assert_ne!(
+        content_chunks_etag(&path, &SourceContentChunkList::Chunks(vec![Xyz([0, 1, 2])])),
+        etag
+    );
+    let mut headers = HeaderMap::new();
+    assert!(!if_none_match_hits(&headers, &etag));
+    headers.insert(
+        header::IF_NONE_MATCH,
+        HeaderValue::from_str(&format!("\"other\", W/{etag}")).unwrap(),
+    );
+    assert!(if_none_match_hits(&headers, &etag));
+    headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+    assert!(if_none_match_hits(&headers, &etag));
+}

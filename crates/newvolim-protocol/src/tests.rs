@@ -881,6 +881,101 @@ fn source_plane_chunks_share_a_strict_request_and_binary_contract() {
 }
 
 #[test]
+fn content_chunk_keys_are_canonical_and_round_trip() {
+    let mut chunks =
+        SourceContentChunkList::Chunks(vec![Xyz([2, 0, 1]), Xyz([0, 10, 3]), Xyz([2, 0, 1])]);
+    chunks.canonicalize();
+    let query = chunks.to_query();
+    assert_eq!(query.chunks.as_deref(), Some("0.10.3_2.0.1"));
+    assert_eq!(query.regions, None);
+    assert_eq!(
+        serde_urlencoded::to_string(&query).unwrap(),
+        "chunks=0.10.3_2.0.1"
+    );
+    assert_eq!(SourceContentChunkList::from_query(&query).unwrap(), chunks);
+
+    let mut regions = SourceContentChunkList::Regions(vec![
+        SourcePlaneChunkRegion {
+            chunk: Xyz([1, 1, 0]),
+            offset_uv: [64, 0],
+            extent_uv: [64, 32],
+        },
+        SourcePlaneChunkRegion {
+            chunk: Xyz([1, 1, 0]),
+            offset_uv: [0, 0],
+            extent_uv: [64, 32],
+        },
+    ]);
+    regions.canonicalize();
+    let query = regions.to_query();
+    assert_eq!(
+        query.regions.as_deref(),
+        Some("1.1.0.0.0.64.32_1.1.0.64.0.64.32")
+    );
+    assert_eq!(SourceContentChunkList::from_query(&query).unwrap(), regions);
+    assert_eq!(
+        regions.chunk_coordinates(),
+        vec![Xyz([1, 1, 0]), Xyz([1, 1, 0])]
+    );
+
+    let parse = |chunks: Option<&str>, regions: Option<&str>| {
+        SourceContentChunkList::from_query(&SourceContentChunksQuery {
+            chunks: chunks.map(str::to_owned),
+            regions: regions.map(str::to_owned),
+        })
+    };
+    // Exactly one list, canonical numbers, strictly ascending, bounded, nonzero crops.
+    assert!(parse(None, None).is_err());
+    assert!(parse(Some("0.0.0"), Some("0.0.0.0.0.1.1")).is_err());
+    assert!(parse(Some(""), None).is_err());
+    assert!(parse(Some("01.0.0"), None).is_err());
+    assert!(parse(Some("+1.0.0"), None).is_err());
+    assert!(parse(Some("1.0"), None).is_err());
+    assert!(parse(Some("1.0.0.0"), None).is_err());
+    assert!(parse(Some("1.0.0_0.0.0"), None).is_err());
+    assert!(parse(Some("1.0.0_1.0.0"), None).is_err());
+    assert!(parse(Some("4294967296.0.0"), None).is_err());
+    assert!(parse(None, Some("0.0.0.0.0.0.1")).is_err());
+    let too_many = (0..=MAX_CONTENT_CHUNKS_PER_GET as u32)
+        .map(|x| format!("{x}.0.0"))
+        .collect::<Vec<_>>()
+        .join("_");
+    assert!(parse(Some(&too_many), None).is_err());
+    let at_limit = (0..MAX_CONTENT_CHUNKS_PER_GET as u32)
+        .map(|x| format!("{x}.0.0"))
+        .collect::<Vec<_>>()
+        .join("_");
+    assert_eq!(
+        parse(Some(&at_limit), None).unwrap().len(),
+        MAX_CONTENT_CHUNKS_PER_GET
+    );
+    // Unknown query fields (for example a view scope) are refused.
+    assert!(
+        serde_urlencoded::from_str::<SourceContentChunksQuery>("chunks=0.0.0&viewScope=abc")
+            .is_err()
+    );
+}
+
+#[test]
+fn content_revision_ignores_the_publication_counter() {
+    let digest = "zarr-metadata-sha256:0123abcd";
+    assert_eq!(
+        source_content_revision(&format!("dataset-v1;{digest}")),
+        digest
+    );
+    assert_eq!(
+        source_content_revision(&format!("dataset-v7;{digest}")),
+        digest
+    );
+    assert_eq!(source_content_revision(digest), digest);
+    assert!(is_content_revision_token(digest));
+    assert!(!is_content_revision_token(""));
+    assert!(!is_content_revision_token("a/b"));
+    assert!(!is_content_revision_token("a;b"));
+    assert!(!is_content_revision_token(&"a".repeat(161)));
+}
+
+#[test]
 fn label_paint_wire_contract_is_strict_and_camel_case() {
     let request = LabelPaintRequest {
         expected_revision: 7,

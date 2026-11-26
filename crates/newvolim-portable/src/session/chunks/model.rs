@@ -67,7 +67,23 @@ pub(in crate::session) fn chunk_address(
     channel: &newvolim_render::SelectedChannel,
     chunk_xyz: [u64; 3],
 ) -> Result<LocalChunkAddress, SessionError> {
-    let source = &request.source;
+    if request.source.channel_axis.is_none() && channel.source_index != 0 {
+        return Err(SessionError::LayerSource(format!(
+            "layer {} selects C={} but source has no C axis",
+            request.layer.layer_id.0, channel.source_index
+        )));
+    }
+    source_chunk_address(&request.source, channel.source_index, chunk_xyz)
+}
+
+/// The storage address of one XYZ chunk of one source channel at the source's own timepoint.
+/// Layer planning and the session-free content reader both use it, so they name identical
+/// storage blocks.
+pub(in crate::session) fn source_chunk_address(
+    source: &LocalOmeZarrSource,
+    source_index: u32,
+    chunk_xyz: [u64; 3],
+) -> Result<LocalChunkAddress, SessionError> {
     let mut coordinates = vec![0_u64; source.axes.len()];
     for axis in 0..3 {
         if let Some(source_axis) = source.spatial_axis(axis) {
@@ -79,11 +95,10 @@ pub(in crate::session) fn chunk_address(
         }
     }
     if let Some(axis) = source.channel_axis {
-        coordinates[axis as usize] = u64::from(channel.source_index);
-    } else if channel.source_index != 0 {
+        coordinates[axis as usize] = u64::from(source_index);
+    } else if source_index != 0 {
         return Err(SessionError::LayerSource(format!(
-            "layer {} selects C={} but source has no C axis",
-            request.layer.layer_id.0, channel.source_index
+            "source selects C={source_index} but has no C axis"
         )));
     }
     if let Some(axis) = source.time_axis {
@@ -119,7 +134,7 @@ pub(in crate::session) fn chunk_address(
     Ok(LocalChunkAddress {
         asset_path,
         coordinates,
-        channel: channel.source_index,
+        channel: source_index,
         timepoint: source.timepoint,
         spatial_chunk_xyz: chunk_xyz,
         logical_extent,

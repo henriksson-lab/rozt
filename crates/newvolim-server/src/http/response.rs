@@ -8,6 +8,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+/// Response extension of a content-addressed route: its URL names immutable content, so the
+/// route's own `Cache-Control` stands instead of the server-wide `no-cache` API policy.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContentAddressedResponse;
+
 /// A binary HTTP response whose media type is checked against the route's shared contract.
 ///
 /// Keeping the route marker in the output type makes a contract media-type change break (or,

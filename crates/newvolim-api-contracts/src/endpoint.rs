@@ -357,6 +357,7 @@ mod tests {
             "/v1/datasets/{dataset}/portable/chunks",
             "/v1/datasets/{dataset}/portable/source-plan",
             "/v1/datasets/{dataset}/portable/source-chunks",
+            "/v1/datasets/{dataset}/content/{revision}/source-chunks/{level}/{channel}/{timepoint}/{plane}/{cut}",
             "/v1/datasets/{dataset}/labels/{label}/raw/{plane}/{level}/{cut}/{tileU}/{tileV}",
         ] {
             assert!(

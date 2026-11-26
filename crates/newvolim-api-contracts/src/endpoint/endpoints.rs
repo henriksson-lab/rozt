@@ -1503,6 +1503,31 @@ declare_transport_route!(PortableSourceChunks, Post,
         query = NoParameters, body = SourcePlaneChunksRequest, response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
+/// Content address of a batch of source-plane chunks: the canonical dataset ID, the dataset's
+/// publication-independent content revision ([`newvolim_protocol::source_content_revision`]),
+/// pyramid level, source channel, the index on the array's own T axis, plane and source-level cut.
+/// Nothing names a view session, layer instance or publication counter.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatasetSourceContentChunksPath {
+    pub dataset: String,
+    pub revision: String,
+    pub level: u32,
+    pub channel: u32,
+    pub timepoint: u32,
+    pub plane: String,
+    pub cut: u32,
+}
+
+// Stateless, immutable source-plane chunks. Same RZC1 reply as `PortableSourceChunks`; the
+// response is `Cache-Control: private, max-age=31536000, immutable` with a strong ETag. A
+// revision other than the dataset's current one is 409; an unknown dataset is 404.
+declare_transport_route!(PortableSourceContentChunks, Get,
+        "/v1/datasets/{dataset}/content/{revision}/source-chunks/{level}/{channel}/{timepoint}/{plane}/{cut}",
+        path_params = DatasetSourceContentChunksPath,
+        query = SourceContentChunksQuery, body = (), response = Vec<u8>,
+        access = AccessClass::Read, request_content = WireContentType::Json,
+        response_content = WireContentType::Binary("application/octet-stream"));
 declare_route!(
     PORTABLE_SOURCE_STREAM_RETIRE,
     PortableSourceStreamRetire,

@@ -139,9 +139,10 @@ pub use properties::{
     PropertySubjectKind, PropertyValue, PropertyValueKind,
 };
 pub use render::chunks::{
-    decode_source_chunks_binary, encode_source_chunks_binary, SceneChunksRequest,
+    decode_source_chunks_binary, encode_source_chunks_binary, is_content_revision_token,
+    source_content_revision, SceneChunksRequest, SourceContentChunkList, SourceContentChunksQuery,
     SourceChunkScalar, SourceChunkValues, SourcePlaneChunkRegion, SourcePlaneChunksRequest,
-    MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
+    MAX_CONTENT_CHUNKS_PER_GET, MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
     SOURCE_CHUNK_BUDGET_HEADER_BYTES, SOURCE_CHUNK_BUDGET_RECORD_BYTES, UNIFORM_CHUNK_MARKER,
 };
 pub use render::dataset::{

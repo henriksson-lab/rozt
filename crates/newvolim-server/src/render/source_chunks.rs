@@ -17,12 +17,14 @@ use axum::body::{Body, Bytes};
 use http_body::{Frame, SizeHint};
 use newvolim_portable::{
     render::demand::{
-        layer_chunk_native_plane, layer_chunk_native_plane_regions, layer_chunk_words_le_bytes,
+        dataset_chunk_native_plane, layer_chunk_native_plane, layer_chunk_native_plane_regions,
+        layer_chunk_words_le_bytes,
     },
-    session::{LocalSession, NativeChunkScalar},
+    session::{DatasetLevelContent, DatasetPixels, LocalSession, NativeChunkScalar},
 };
 use newvolim_protocol::{
-    RenderStreamId, SceneChunksRequest, SourceIdentity, SourcePlaneChunksRequest, Xyz,
+    RenderStreamId, SceneChunksRequest, SourceContentChunkList, SourceIdentity,
+    SourcePlaneChunksRequest, Xyz,
 };
 use rayon::prelude::*;
 
@@ -99,9 +101,21 @@ impl Drop for BatchLease<'_> {
     }
 }
 
+/// Single-flight key of a content-addressed read: nothing session or instance scoped.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ContentDecodeKey {
+    dataset_id: String,
+    content_revision: String,
+    level: u32,
+    timepoint: u32,
+    source_index: u32,
+    chunk: Xyz<u32>,
+}
+
 #[derive(Default)]
 struct ChunkScheduler {
     flights: newvolim_cache::MutexFlightRegistry<ChunkDecodeKey>,
+    content_flights: newvolim_cache::MutexFlightRegistry<ContentDecodeKey>,
     latest: Mutex<HashMap<BatchKey, LatestBatch>>,
 }
 
@@ -821,6 +835,199 @@ impl SourceChunkService {
             _lease: lease,
         })
     }
+
+    /// Content-addressed plane read: no session, layer, view scope or stream generation. The
+    /// array is resolved from the dataset root and level by the caller; admission, single-flight
+    /// decoding and the decode pool are the same as for [`Self::read_plane`]. Superseding is the
+    /// client's concern (it aborts the GET), so there is no generation check.
+    pub(crate) fn read_content_plane(
+        &self,
+        content: &ContentPlaneRead<'_>,
+    ) -> Result<AdmittedSourceBatch<(NativeChunkScalar, Vec<Vec<u8>>)>, SourceChunkError> {
+        let ContentPlaneRead {
+            dataset_id,
+            content_revision,
+            source,
+            pixels,
+            source_index,
+            plane,
+            cut,
+            list,
+        } = *content;
+        validate_content_geometry(source, plane, cut, list).map_err(SourceChunkError::Invalid)?;
+        let mut coordinates = list.chunk_coordinates();
+        coordinates.sort_unstable_by_key(|chunk| chunk.0);
+        coordinates.dedup();
+        let grid = coordinates
+            .iter()
+            .map(|chunk| chunk.0.map(u64::from))
+            .collect::<Vec<_>>();
+        let budget = source
+            .transport_budget(source_index, &grid)
+            .map_err(|error| SourceChunkError::Invalid(error.to_string()))?;
+        let (chunks, regions): (&[Xyz<u32>], &[newvolim_protocol::SourcePlaneChunkRegion]) =
+            match list {
+                SourceContentChunkList::Chunks(chunks) => (chunks, &[]),
+                SourceContentChunkList::Regions(regions) => (&[], regions),
+            };
+        let budget = if regions.is_empty() {
+            budget
+        } else {
+            cropped_plane_transport_budget(budget, regions).map_err(SourceChunkError::Invalid)?
+        };
+        let lease = admit_bytes(&self.state.admission, budget)?;
+        let flights = self
+            .state
+            .scheduler
+            .content_flights
+            .acquire_many(coordinates.iter().map(|chunk| ContentDecodeKey {
+                dataset_id: dataset_id.to_owned(),
+                content_revision: content_revision.to_owned(),
+                level: source.source().level,
+                timepoint: source.source().timepoint,
+                source_index,
+                chunk: *chunk,
+            }))
+            .map_err(|message| SourceChunkError::Internal(message.to_owned()))?;
+        let _guards = flights
+            .iter()
+            .map(|flight| {
+                flight
+                    .lock()
+                    .map_err(|_| "source chunk flight lock was poisoned".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(SourceChunkError::Internal)?;
+        let frame = plane.frame();
+        let pool = &self.state.decode_pool;
+        let group_size = list.len().div_ceil(pool.current_num_threads()).max(1);
+        let groups = pool
+            .install(|| {
+                if regions.is_empty() {
+                    chunks
+                        .par_chunks(group_size)
+                        .map(|group| {
+                            dataset_chunk_native_plane(
+                                source,
+                                pixels,
+                                source_index,
+                                group,
+                                &[],
+                                frame,
+                                cut,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                } else {
+                    regions
+                        .par_chunks(group_size)
+                        .map(|group| {
+                            dataset_chunk_native_plane(
+                                source,
+                                pixels,
+                                source_index,
+                                &[],
+                                group,
+                                frame,
+                                cut,
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                }
+            })
+            // Geometry was validated above; what remains is storage or decoding.
+            .map_err(SourceChunkError::Internal)?;
+        let scalar = groups.first().map(|group| group.0).ok_or_else(|| {
+            SourceChunkError::Internal("native chunk request produced no groups".into())
+        })?;
+        let mut planes = Vec::with_capacity(list.len());
+        for (group_scalar, group_planes) in groups {
+            if group_scalar != scalar {
+                return Err(SourceChunkError::Internal(
+                    "native chunk groups disagree on scalar type".into(),
+                ));
+            }
+            planes.extend(group_planes);
+        }
+        Ok(AdmittedSourceBatch {
+            value: (scalar, planes),
+            _lease: lease,
+        })
+    }
+}
+
+/// Reject a cut outside the array, chunks outside the grid or off the cut, and crops outside
+/// their chunk, before any admission or IO, so the read's remaining failures are server-side.
+fn validate_content_geometry(
+    source: &DatasetLevelContent,
+    plane: newvolim_protocol::OrthogonalPlane,
+    cut: u32,
+    list: &SourceContentChunkList,
+) -> Result<(), String> {
+    let frame = plane.frame();
+    let dimensions = Xyz(source.dimensions_xyz());
+    let chunk_shape = Xyz(source.chunk_shape_xyz());
+    if cut >= dimensions[frame.cut] {
+        return Err(format!(
+            "plane cut {cut} is outside source dimension {}",
+            dimensions[frame.cut]
+        ));
+    }
+    let extent_of = |chunk: Xyz<u32>| -> Result<Xyz<u32>, String> {
+        let mut extent = Xyz([0_u32; 3]);
+        for axis in 0..3 {
+            let origin = chunk.0[axis]
+                .checked_mul(chunk_shape.0[axis])
+                .filter(|origin| *origin < dimensions.0[axis])
+                .ok_or_else(|| format!("chunk {chunk:?} is outside the source grid"))?;
+            extent.0[axis] = chunk_shape.0[axis].min(dimensions.0[axis] - origin);
+        }
+        let origin = chunk[frame.cut] * chunk_shape[frame.cut];
+        if cut < origin || cut >= origin + extent[frame.cut] {
+            return Err(format!(
+                "chunk {chunk:?} does not intersect plane cut {cut}"
+            ));
+        }
+        Ok(extent)
+    };
+    match list {
+        SourceContentChunkList::Chunks(chunks) => {
+            for chunk in chunks {
+                extent_of(*chunk)?;
+            }
+        }
+        SourceContentChunkList::Regions(regions) => {
+            for region in regions {
+                let extent = extent_of(region.chunk)?;
+                let limits = [extent[frame.horizontal], extent[frame.vertical]];
+                for axis in 0..2 {
+                    if region.offset_uv[axis]
+                        .checked_add(region.extent_uv[axis])
+                        .is_none_or(|end| end > limits[axis])
+                    {
+                        return Err(format!(
+                            "plane region {:?}+{:?} is outside chunk {:?}",
+                            region.offset_uv, region.extent_uv, region.chunk
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inputs of one content-addressed plane read.
+#[derive(Clone, Copy)]
+pub(crate) struct ContentPlaneRead<'a> {
+    pub(crate) dataset_id: &'a str,
+    pub(crate) content_revision: &'a str,
+    pub(crate) source: &'a DatasetLevelContent,
+    pub(crate) pixels: &'a DatasetPixels,
+    pub(crate) source_index: u32,
+    pub(crate) plane: newvolim_protocol::OrthogonalPlane,
+    pub(crate) cut: u32,
+    pub(crate) list: &'a SourceContentChunkList,
 }
 
 #[cfg(test)]

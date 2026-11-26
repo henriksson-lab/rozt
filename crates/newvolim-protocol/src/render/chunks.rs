@@ -220,3 +220,187 @@ pub fn decode_source_chunks_binary(
     }
     Ok(chunks)
 }
+
+/// Chunks (or crop regions) named by one content-addressed source-chunk `GET`. Small batches keep
+/// URLs short and make a batch likely to recur verbatim across panes, instances and tabs.
+pub const MAX_CONTENT_CHUNKS_PER_GET: usize = 64;
+
+/// The publication-independent part of a server source revision. Server revisions read
+/// `dataset-v{publication};{metadata revision}`; only the metadata revision identifies pixels, so
+/// it alone keys content-addressed URLs. A revision without `;` is returned whole.
+pub fn source_content_revision(source_revision: &str) -> &str {
+    source_revision
+        .rsplit_once(';')
+        .map_or(source_revision, |(_, content)| content)
+}
+
+/// Whether a content revision can appear verbatim in a URL path segment and is plausibly a digest
+/// (e.g. `zarr-metadata-sha256:<hex>`): 1..=160 characters from `[A-Za-z0-9:._-]`.
+pub fn is_content_revision_token(value: &str) -> bool {
+    (1..=160).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'))
+}
+
+/// Query of the content-addressed source-chunk route. Exactly one field is present. Chunks are
+/// `x.y.z` joined by `_`; regions are `x.y.z.u.v.width.height` (plane-relative crop of the chunk)
+/// joined by `_`. Entries are strictly ascending and numbers canonical (no sign or leading
+/// zeros), so one chunk set has exactly one URL.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceContentChunksQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions: Option<String>,
+}
+
+/// The parsed chunk list of a content-addressed request, in canonical (ascending) order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceContentChunkList {
+    Chunks(Vec<Xyz<u32>>),
+    Regions(Vec<SourcePlaneChunkRegion>),
+}
+
+fn region_order_key(region: &SourcePlaneChunkRegion) -> ([u32; 3], [u32; 2], [u32; 2]) {
+    (region.chunk.0, region.offset_uv, region.extent_uv)
+}
+
+fn parse_canonical_numbers<const N: usize>(item: &str) -> Result<[u32; N], String> {
+    let mut values = [0_u32; N];
+    let mut parts = item.split('.');
+    for value in &mut values {
+        let part = parts
+            .next()
+            .ok_or_else(|| format!("chunk entry {item:?} needs {N} numbers"))?;
+        let parsed = part
+            .parse::<u32>()
+            .map_err(|_| format!("chunk entry {item:?} has a non-numeric field"))?;
+        if parsed.to_string() != part {
+            return Err(format!("chunk entry {item:?} is not canonical"));
+        }
+        *value = parsed;
+    }
+    if parts.next().is_some() {
+        return Err(format!("chunk entry {item:?} has more than {N} numbers"));
+    }
+    Ok(values)
+}
+
+impl SourceContentChunkList {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Chunks(chunks) => chunks.len(),
+            Self::Regions(regions) => regions.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The storage chunks in list order (a region names its chunk).
+    pub fn chunk_coordinates(&self) -> Vec<Xyz<u32>> {
+        match self {
+            Self::Chunks(chunks) => chunks.clone(),
+            Self::Regions(regions) => regions.iter().map(|region| region.chunk).collect(),
+        }
+    }
+
+    /// Sort into the one canonical order the route accepts; duplicates are removed.
+    pub fn canonicalize(&mut self) {
+        match self {
+            Self::Chunks(chunks) => {
+                chunks.sort_unstable();
+                chunks.dedup();
+            }
+            Self::Regions(regions) => {
+                regions.sort_unstable_by_key(region_order_key);
+                regions.dedup();
+            }
+        }
+    }
+
+    /// The query for this list. The list must already be canonical; see [`Self::canonicalize`].
+    pub fn to_query(&self) -> SourceContentChunksQuery {
+        match self {
+            Self::Chunks(chunks) => SourceContentChunksQuery {
+                chunks: Some(
+                    chunks
+                        .iter()
+                        .map(|chunk| format!("{}.{}.{}", chunk.0[0], chunk.0[1], chunk.0[2]))
+                        .collect::<Vec<_>>()
+                        .join("_"),
+                ),
+                regions: None,
+            },
+            Self::Regions(regions) => SourceContentChunksQuery {
+                chunks: None,
+                regions: Some(
+                    regions
+                        .iter()
+                        .map(|region| {
+                            format!(
+                                "{}.{}.{}.{}.{}.{}.{}",
+                                region.chunk.0[0],
+                                region.chunk.0[1],
+                                region.chunk.0[2],
+                                region.offset_uv[0],
+                                region.offset_uv[1],
+                                region.extent_uv[0],
+                                region.extent_uv[1]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("_"),
+                ),
+            },
+        }
+    }
+
+    /// Parse and validate a query: exactly one list, 1..=[`MAX_CONTENT_CHUNKS_PER_GET`] entries,
+    /// canonical numbers, strictly ascending entries, nonzero crop extents.
+    pub fn from_query(query: &SourceContentChunksQuery) -> Result<Self, String> {
+        let list = match (&query.chunks, &query.regions) {
+            (Some(chunks), None) => Self::Chunks(
+                chunks
+                    .split('_')
+                    .map(|item| parse_canonical_numbers::<3>(item).map(Xyz))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            (None, Some(regions)) => Self::Regions(
+                regions
+                    .split('_')
+                    .map(|item| {
+                        let [x, y, z, u, v, width, height] = parse_canonical_numbers::<7>(item)?;
+                        if width == 0 || height == 0 {
+                            return Err(format!("region {item:?} has an empty crop"));
+                        }
+                        Ok(SourcePlaneChunkRegion {
+                            chunk: Xyz([x, y, z]),
+                            offset_uv: [u, v],
+                            extent_uv: [width, height],
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            ),
+            _ => return Err("name exactly one of chunks or regions".into()),
+        };
+        if !(1..=MAX_CONTENT_CHUNKS_PER_GET).contains(&list.len()) {
+            return Err(format!(
+                "name 1..={MAX_CONTENT_CHUNKS_PER_GET} chunks per content request"
+            ));
+        }
+        let ascending = match &list {
+            Self::Chunks(chunks) => chunks.windows(2).all(|pair| pair[0] < pair[1]),
+            Self::Regions(regions) => regions
+                .windows(2)
+                .all(|pair| region_order_key(&pair[0]) < region_order_key(&pair[1])),
+        };
+        if !ascending {
+            return Err("content chunk entries must be strictly ascending".into());
+        }
+        Ok(list)
+    }
+}

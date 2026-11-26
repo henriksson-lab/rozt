@@ -1,7 +1,10 @@
 use crate::{
     dataset::imaging::apply_tile_recipe,
     render::{
-        source_chunks::{AdmittedSourceBytes, SourceChunkError, SourceChunkService, WordsTiming},
+        source_chunks::{
+            AdmittedSourceBatch, AdmittedSourceBytes, ContentPlaneRead, SourceChunkError,
+            SourceChunkService, WordsTiming,
+        },
         validation::validate_render_extent,
     },
     scene_projection::scene_settings,
@@ -14,7 +17,7 @@ use newvolim_portable::{
         error::PortableRenderFailureKind,
         model::NativePortableDrawRequest,
     },
-    session::LocalSession,
+    session::{DatasetLevelContent, LocalSession, NativeChunkScalar},
 };
 use newvolim_protocol::{
     encode_source_chunks_binary, RenderStreamRetireQuery, RenderView, SceneChunksRequest,
@@ -72,6 +75,22 @@ impl SceneError {
             message: error.message().to_owned(),
         }
     }
+}
+
+/// One validated content-addressed request: the dataset's canonical ID and root, its current
+/// full source revision (keys the shared decoded cache) and content revision (keys URLs and
+/// single-flight), and the array coordinates of the plane batch.
+pub(crate) struct ContentSourceChunks {
+    pub(crate) dataset_id: String,
+    pub(crate) root: PathBuf,
+    pub(crate) source_revision: String,
+    pub(crate) content_revision: String,
+    pub(crate) level: u32,
+    pub(crate) channel: u32,
+    pub(crate) timepoint: u32,
+    pub(crate) plane: newvolim_protocol::OrthogonalPlane,
+    pub(crate) cut: u32,
+    pub(crate) list: newvolim_protocol::SourceContentChunkList,
 }
 
 pub(crate) struct EncodedSourceChunks {
@@ -248,6 +267,50 @@ impl SceneApplication {
         })
         .await
         .map_err(|_| SceneError::task_failed("source chunks"))??;
+        Self::encode_plane_batch(batch, started)
+    }
+
+    /// Content-addressed source chunks: resolved from the dataset root and level, independent of
+    /// any session or layer. The caller has already proven `content_revision` current.
+    pub(crate) async fn content_source_chunks(
+        &self,
+        query: ContentSourceChunks,
+    ) -> Result<EncodedSourceChunks, SceneError> {
+        let started = Instant::now();
+        let pixels = self.sessions.pixels.clone();
+        let source_chunks = self.source_chunks.clone();
+        let batch = scoped_blocking(move || {
+            let content = DatasetLevelContent::open(
+                &query.root,
+                query.level,
+                query.timepoint,
+                &query.source_revision,
+            )
+            .map_err(|error| SceneError::invalid(error.to_string()))?;
+            source_chunks
+                .read_content_plane(&ContentPlaneRead {
+                    dataset_id: &query.dataset_id,
+                    content_revision: &query.content_revision,
+                    source: &content,
+                    pixels: &pixels,
+                    source_index: query.channel,
+                    plane: query.plane,
+                    cut: query.cut,
+                    list: &query.list,
+                })
+                .map_err(SceneError::source)
+        })
+        .await
+        .map_err(|_| SceneError::task_failed("content source chunks"))??;
+        Self::encode_plane_batch(batch, started)
+    }
+
+    /// The RZC1 reply for a plane batch; one encoder for the session and content routes keeps
+    /// their bytes identical.
+    fn encode_plane_batch(
+        batch: AdmittedSourceBatch<(NativeChunkScalar, Vec<Vec<u8>>)>,
+        started: Instant,
+    ) -> Result<EncodedSourceChunks, SceneError> {
         let source_ms = started.elapsed().as_secs_f64() * 1_000.0;
         let encode_started = Instant::now();
         let scalar =
