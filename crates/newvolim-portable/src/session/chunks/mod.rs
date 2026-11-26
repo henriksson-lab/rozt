@@ -1,11 +1,13 @@
 //! Source chunk addressing, decoding, and portable render admission.
 
+mod content;
 mod io;
 mod model;
 mod occupancy;
 mod plans;
 mod session;
 
+pub use content::DatasetLevelContent;
 pub use io::DatasetPixels;
 pub use occupancy::chunk_occupancy;
 pub(in crate::session) use model::portable_words;

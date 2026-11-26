@@ -12,15 +12,17 @@ pub(in crate::app) use model::{
 };
 
 use crate::app::core::plane_support::label_supports_plane;
-use crate::app::services::http_client::{get_route_bytes, post_route, post_route_array_buffer};
+use crate::app::services::http_client::{
+    get_content_route_array_buffer, get_route_bytes, post_route, post_route_array_buffer,
+};
 use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::source_decode_worker::{
     decode_in_worker, worker_decode_enabled, SourceDecodeAuthority, WORKER_MIN_WIRE_BYTES,
 };
 use crate::lifecycle::CancellationToken;
 use crate::plane_loading::{
-    plane_transport_crops, DecodedResource, RawChunkCache, RawChunkKey, RawChunkRequest,
-    SourcePlanKey,
+    plan_content_batches, plane_transport_crops, ContentGroupKey, DecodedResource, RawChunkCache,
+    RawChunkKey, RawChunkRequest, SourcePlanKey,
 };
 use crate::plane_loading::{RawLabelTileCache, RawLabelTileKey, RawSourcePlanCache};
 use crate::plane_mapping::{pyramid_level_matching_reference, PlaneLayerMapping};
@@ -32,7 +34,7 @@ use newvolim_protocol::decode_source_chunks_binary as source_chunks_from_le_byte
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{SourcePlaneChunksRequest, TileDisplayRecipe};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -884,6 +886,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                                 plane,
                                 source_cut,
                                 crop_uv,
+                                array_timepoint: layer.array_timepoint,
                                 priority: {
                                     let center_h = f64::from(chunk_origin_h + region_u)
                                         + f64::from(region_width) * 0.5;
@@ -1423,6 +1426,155 @@ async fn build_raw_label_tiles(
     Ok((output, complete))
 }
 
+/// How one source-plane batch crosses the wire.
+enum WireRequest {
+    /// Session-scoped POST (layer instance, view session, render stream generation).
+    Session(SourcePlaneChunksRequest),
+    /// Stateless content-addressed GET.
+    Content(
+        crate::transport::core::RouteTarget<
+            newvolim_api_contracts::endpoints::PortableSourceContentChunks,
+        >,
+    ),
+}
+
+/// One request and, per entry of its reply, the owned requests that entry answers.
+struct WireBatch {
+    wire: WireRequest,
+    members: Vec<Vec<RawChunkRequest>>,
+}
+
+type OwnerClaims = Rc<
+    RefCell<
+        HashMap<
+            crate::plane_loading::RawChunkKey,
+            crate::resource_cache::FetchClaim<
+                crate::plane_loading::RawChunkKey,
+                Arc<newvolim_protocol::SourceChunkValues>,
+            >,
+        >,
+    >,
+>;
+
+/// Fetch, decode and publish one batch: bounded retries, RZC1 decode (in the worker for large
+/// replies) and completion of every member's ownership claim. Failures fail every member.
+async fn fetch_wire_batch(
+    cache: &RawChunkCache,
+    owner_claims: &OwnerClaims,
+    session_target: &crate::transport::core::RouteTarget<
+        newvolim_api_contracts::endpoints::PortableSourceChunks,
+    >,
+    batch: &WireBatch,
+    batch_generation: u64,
+    cancellation: &CancellationToken,
+    on_retry: &dyn Fn(),
+) -> Result<(), String> {
+    let fail = |failure: FetchFailure| {
+        for request in batch.members.iter().flatten() {
+            let key = cache.key(request);
+            if let Some(claim) = owner_claims.borrow_mut().remove(&key) {
+                claim.fail(failure.clone());
+            }
+        }
+    };
+    let first = batch
+        .members
+        .first()
+        .and_then(|members| members.first())
+        .ok_or("source chunk batch is empty")?;
+    let seed = (batch_generation as u32)
+        ^ first.source.layer_id as u32
+        ^ first.source.level.rotate_left(5)
+        ^ first.source.source_index.rotate_left(11)
+        ^ first.source.chunk_index;
+    let mut retry = TransportRetryState::with_jitter_seed(seed);
+    let buffer = loop {
+        let result = match &batch.wire {
+            WireRequest::Session(body) => post_route_array_buffer(session_target, body)
+                .await
+                .map_err(|error| error.fetch_failure()),
+            WireRequest::Content(target) => get_content_route_array_buffer(target)
+                .await
+                .map_err(|error| error.fetch_failure()),
+        };
+        match result {
+            Ok(buffer) => break buffer,
+            Err(failure) => match retry.retry_delay(failure.kind) {
+                Some(delay) => {
+                    on_retry();
+                    gloo_timers::future::TimeoutFuture::new(delay).await;
+                    cancellation.check()?;
+                }
+                None => {
+                    let failure = if failure.kind == FetchFailureKind::Retryable {
+                        FetchFailure::permanent(format!(
+                            "{} after {} bounded attempts",
+                            failure.message,
+                            retry.attempts() + 1
+                        ))
+                    } else {
+                        failure
+                    };
+                    let message = failure.message.clone();
+                    fail(failure);
+                    return Err(message);
+                }
+            },
+        }
+    };
+    let expected = batch.members.len();
+    let wire_bytes = buffer.byte_length() as usize;
+    let decode_started = decode_clock_ms();
+    let use_worker = wire_bytes >= WORKER_MIN_WIRE_BYTES && worker_decode_enabled();
+    let decoded = if use_worker {
+        // The echoed authority names the exact request: the serialized body, or the URL of a
+        // content GET, which names its bytes completely.
+        let request = match &batch.wire {
+            WireRequest::Session(body) => serde_json::to_string(body)
+                .map_err(|error| format!("source decode authority failed: {error}"))?,
+            WireRequest::Content(target) => target.as_str().to_owned(),
+        };
+        decode_in_worker(
+            buffer,
+            SourceDecodeAuthority {
+                nonce: next_decode_authority_nonce(),
+                expected_chunks: expected,
+                request,
+            },
+        )
+        .await
+        .map(|(chunks, _)| chunks)
+    } else {
+        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+        source_chunks_from_le_bytes(&bytes, expected)
+    };
+    let chunks = match decoded {
+        Ok(chunks) => chunks,
+        Err(message) => {
+            fail(FetchFailure::permanent(message.clone()));
+            return Err(message);
+        }
+    };
+    record_source_decode(
+        wire_bytes,
+        &chunks,
+        decode_clock_ms() - decode_started,
+        use_worker,
+    );
+    for (members, values) in batch.members.iter().zip(chunks) {
+        let values = Arc::new(values);
+        for request in members {
+            let key = cache.key(request);
+            let claim = owner_claims
+                .borrow_mut()
+                .remove(&key)
+                .ok_or("source chunk fetch lost its ownership claim")?;
+            claim.complete(values.clone());
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_source_chunk_requests(
     origin: &str,
     dataset: &str,
@@ -1449,22 +1601,29 @@ async fn fetch_source_chunk_requests(
             waiters.push(request.clone());
         }
     }
-    let mut groups =
+    // Content-addressed GETs (stateless, HTTP-cacheable, shared by every instance of a dataset)
+    // for every request whose plan names its array timepoint; the session-scoped POST for the
+    // rest, i.e. plans from servers that predate the content route.
+    let mut content_groups = BTreeMap::<ContentGroupKey, Vec<RawChunkRequest>>::new();
+    let mut session_groups =
         HashMap::<(u64, u32, u32, newvolim_protocol::SourceIdentity, Plane, u32), Vec<_>>::new();
     for request in &owners {
-        groups
-            .entry((
-                request.source.layer_id,
-                request.source.level,
-                request.source.source_index,
-                request.source.source.clone(),
-                request.plane,
-                request.source_cut,
-            ))
-            .or_default()
-            .push(request.clone());
+        match ContentGroupKey::of(request) {
+            Some(key) => content_groups.entry(key).or_default().push(request.clone()),
+            None => session_groups
+                .entry((
+                    request.source.layer_id,
+                    request.source.level,
+                    request.source.source_index,
+                    request.source.source.clone(),
+                    request.plane,
+                    request.source_cut,
+                ))
+                .or_default()
+                .push(request.clone()),
+        }
     }
-    let target = crate::transport::core::route_target::<
+    let session_target = crate::transport::core::route_target::<
         newvolim_api_contracts::endpoints::PortableSourceChunks,
     >(
         origin,
@@ -1473,159 +1632,114 @@ async fn fetch_source_chunk_requests(
         },
         &newvolim_protocol::NoParameters {},
     )?;
-    let fetches = groups.into_iter().map(
-        |((layer_id, level, source_index, source, plane, cut), requests)| {
-            let target = target.clone();
-            let owner_claims = owner_claims.clone();
-            let cancellation = cancellation.clone();
-            async move {
-                let ranges = crate::source_batching::source_batch_ranges(
-                    requests.iter().map(|request| request.chunk_extent_xyz),
-                )?;
-                for range in ranges {
-                    let batch = &requests[range];
-                    cancellation.check()?;
-                    let cropped = batch[0].crop_uv.is_some();
-                    if batch
-                        .iter()
-                        .any(|request| request.crop_uv.is_some() != cropped)
-                    {
-                        return Err("source chunk batch mixes full and cropped transport".into());
-                    }
-                    let body = SourcePlaneChunksRequest {
-                        render_client,
-                        batch_generation,
-                        render_stream,
-                        source: source.clone(),
-                        layer_id,
-                        level,
-                        source_index,
-                        plane,
-                        cut,
-                        chunks: if cropped {
-                            Vec::new()
-                        } else {
-                            batch
-                                .iter()
-                                .map(|request| request.source.chunk_xyz)
-                                .collect()
-                        },
-                        regions: if cropped {
-                            batch
-                                .iter()
-                                .map(|request| {
-                                    let [u, v, width, height] =
-                                        request.crop_uv.expect("cropped batch checked above");
-                                    newvolim_protocol::SourcePlaneChunkRegion {
-                                        chunk: request.source.chunk_xyz,
-                                        offset_uv: [u, v],
-                                        extent_uv: [width, height],
-                                    }
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        },
-                    };
-                    let seed = (batch_generation as u32)
-                        ^ layer_id as u32
-                        ^ level.rotate_left(5)
-                        ^ source_index.rotate_left(11)
-                        ^ batch[0].source.chunk_index;
-                    let mut retry = TransportRetryState::with_jitter_seed(seed);
-                    let buffer = loop {
-                        match post_route_array_buffer(&target, &body).await {
-                            Ok(buffer) => break buffer,
-                            Err(error) => {
-                                let failure = error.fetch_failure();
-                                match retry.retry_delay(failure.kind) {
-                                    Some(delay) => {
-                                        on_retry();
-                                        gloo_timers::future::TimeoutFuture::new(delay).await;
-                                        cancellation.check()?;
-                                    }
-                                    None => {
-                                        let failure = if failure.kind == FetchFailureKind::Retryable
-                                        {
-                                            FetchFailure::permanent(format!(
-                                                "{} after {} bounded attempts",
-                                                failure.message,
-                                                retry.attempts() + 1
-                                            ))
-                                        } else {
-                                            failure
-                                        };
-                                        let message = failure.message.clone();
-                                        for request in batch {
-                                            let key = cache.key(request);
-                                            if let Some(claim) =
-                                                owner_claims.borrow_mut().remove(&key)
-                                            {
-                                                claim.fail(failure.clone());
-                                            }
-                                        }
-                                        return Err(message);
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    let wire_bytes = buffer.byte_length() as usize;
-                    let decode_started = decode_clock_ms();
-                    let use_worker = wire_bytes >= WORKER_MIN_WIRE_BYTES && worker_decode_enabled();
-                    let decoded = if use_worker {
-                        let request = serde_json::to_string(&body)
-                            .map_err(|error| format!("source decode authority failed: {error}"))?;
-                        decode_in_worker(
-                            buffer,
-                            SourceDecodeAuthority {
-                                nonce: next_decode_authority_nonce(),
-                                expected_chunks: batch.len(),
-                                request,
-                            },
-                        )
-                        .await
-                        .map(|(chunks, _)| chunks)
-                    } else {
-                        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                        source_chunks_from_le_bytes(&bytes, batch.len())
-                    };
-                    let chunks = match decoded {
-                        Ok(chunks) => chunks,
-                        Err(message) => {
-                            let failure = FetchFailure::permanent(message.clone());
-                            for request in batch {
-                                let key = cache.key(request);
-                                if let Some(claim) = owner_claims.borrow_mut().remove(&key) {
-                                    claim.fail(failure.clone());
-                                }
-                            }
-                            return Err(message);
-                        }
-                    };
-                    record_source_decode(
-                        wire_bytes,
-                        &chunks,
-                        decode_clock_ms() - decode_started,
-                        use_worker,
-                    );
-                    for (request, values) in batch.iter().zip(chunks) {
-                        let key = cache.key(request);
-                        let claim = owner_claims
-                            .borrow_mut()
-                            .remove(&key)
-                            .ok_or("source chunk fetch lost its ownership claim")?;
-                        claim.complete(Arc::new(values));
-                    }
-                    // Decoded scalar fragments are immutable and shared by every pane. A newer
-                    // pane epoch may reject this task's presentation, but must not discard bytes
-                    // which have already crossed the network and validated successfully.
-                    cancellation.check()?;
-                }
-                Ok::<(), String>(())
+    let mut group_plans = Vec::<Vec<WireBatch>>::new();
+    for (key, requests) in content_groups {
+        let path = key.path();
+        let mut batches = Vec::new();
+        for batch in plan_content_batches(&requests)? {
+            let target = crate::transport::core::route_target::<
+                newvolim_api_contracts::endpoints::PortableSourceContentChunks,
+            >(origin, &path, &batch.list.to_query())?;
+            batches.push(WireBatch {
+                wire: WireRequest::Content(target),
+                members: batch
+                    .members
+                    .iter()
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .map(|&index| requests[index].clone())
+                            .collect()
+                    })
+                    .collect(),
+            });
+        }
+        group_plans.push(batches);
+    }
+    for ((layer_id, level, source_index, source, plane, cut), requests) in session_groups {
+        let ranges = crate::source_batching::source_batch_ranges(
+            requests.iter().map(|request| request.chunk_extent_xyz),
+        )?;
+        let mut batches = Vec::new();
+        for range in ranges {
+            let batch = &requests[range];
+            let cropped = batch[0].crop_uv.is_some();
+            if batch
+                .iter()
+                .any(|request| request.crop_uv.is_some() != cropped)
+            {
+                return Err("source chunk batch mixes full and cropped transport".into());
             }
-        },
-    );
+            let body = SourcePlaneChunksRequest {
+                render_client,
+                batch_generation,
+                render_stream,
+                source: source.clone(),
+                layer_id,
+                level,
+                source_index,
+                plane,
+                cut,
+                chunks: if cropped {
+                    Vec::new()
+                } else {
+                    batch
+                        .iter()
+                        .map(|request| request.source.chunk_xyz)
+                        .collect()
+                },
+                regions: if cropped {
+                    batch
+                        .iter()
+                        .map(|request| {
+                            let [u, v, width, height] =
+                                request.crop_uv.expect("cropped batch checked above");
+                            newvolim_protocol::SourcePlaneChunkRegion {
+                                chunk: request.source.chunk_xyz,
+                                offset_uv: [u, v],
+                                extent_uv: [width, height],
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            };
+            batches.push(WireBatch {
+                wire: WireRequest::Session(body),
+                members: batch.iter().map(|request| vec![request.clone()]).collect(),
+            });
+        }
+        group_plans.push(batches);
+    }
+    // Groups run concurrently and each group's batches in order. A superseded acquisition
+    // starts no further batch; replies already in flight complete and fill the caches (content
+    // replies also the browser HTTP cache), so a GET needs no server-side generation check.
+    let fetches = group_plans.into_iter().map(|batches| {
+        let owner_claims = owner_claims.clone();
+        let cancellation = cancellation.clone();
+        let session_target = session_target.clone();
+        async move {
+            for batch in &batches {
+                cancellation.check()?;
+                fetch_wire_batch(
+                    cache,
+                    &owner_claims,
+                    &session_target,
+                    batch,
+                    batch_generation,
+                    &cancellation,
+                    on_retry,
+                )
+                .await?;
+                // Decoded scalar fragments are immutable and shared by every pane. A newer pane
+                // epoch may reject this task's presentation, but must not discard bytes which
+                // have already crossed the network and validated successfully.
+                cancellation.check()?;
+            }
+            Ok::<(), String>(())
+        }
+    });
     let outcomes = futures::stream::iter(fetches)
         .buffer_unordered(ProgressivePlaneFetchPolicy::SHARED.concurrency)
         .collect::<Vec<_>>()

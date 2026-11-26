@@ -10,8 +10,9 @@ use super::model::{
     portable_dtype_width, portable_native_bytes_xyz, portable_words_xyz, ChunkTransportBudget,
     LoadedLocalChunk, LocalLayerChunkPlan, NativeChunkScalar,
 };
-use super::ChunkSessionView;
+use super::{ChunkSessionView, DatasetPixels, LocalChunkAddress};
 use crate::session::model::{CachePublicationProof, SessionError};
+use crate::session::open::LocalOmeZarrSource;
 
 impl ChunkSessionView<'_> {
     /// Native-width X-fastest XYZ chunks from the shared decoded source cache.
@@ -58,21 +59,25 @@ impl ChunkSessionView<'_> {
             .ok_or_else(|| {
                 SessionError::LayerSource(format!("scene has no image layer {}", layer_id.0))
             })?;
+        let addresses = coordinates
+            .iter()
+            .map(|coordinate| {
+                plan.chunks
+                    .iter()
+                    .find(|address| {
+                        address.channel == channel && address.spatial_chunk_xyz == *coordinate
+                    })
+                    .ok_or_else(|| {
+                        SessionError::LayerSource(format!(
+                            "chunk {coordinate:?} of channel {channel} was not planned"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if cache_publication != CachePublicationProof::PinnedPublication {
-            let chunks = coordinates
+            let chunks = addresses
                 .iter()
-                .map(|coordinate| {
-                    let address = plan
-                        .chunks
-                        .iter()
-                        .find(|address| {
-                            address.channel == channel && address.spatial_chunk_xyz == *coordinate
-                        })
-                        .ok_or_else(|| {
-                            SessionError::LayerSource(format!(
-                                "chunk {coordinate:?} of channel {channel} was not planned"
-                            ))
-                        })?;
+                .map(|address| {
                     let start = address
                         .coordinates
                         .iter()
@@ -104,78 +109,138 @@ impl ChunkSessionView<'_> {
             .datasets
             .get(&layer_id)
             .map_or("", |dataset| dataset.source_revision.as_str());
-        let dtype = blockflow_dtype(&source.dtype)?;
-        let identity = format!(
-            "{}::{}::{source_revision}::{:?}::{:?}::{}",
-            root.display(),
-            source.array_path,
-            source.shape,
-            source.chunk_shape,
-            source.dtype
-        );
-        let fetcher = self
-            .runtime
-            .pixels()
-            .local_fetcher(&identity, &root, &source.array_path);
-        let array = self
-            .runtime
-            .pixels()
-            .cache
-            .register_shared(
-                &identity,
-                &source
-                    .shape
-                    .iter()
-                    .map(|&value| value as usize)
-                    .collect::<Vec<_>>(),
-                &source
-                    .chunk_shape
-                    .iter()
-                    .map(|&value| value as usize)
-                    .collect::<Vec<_>>(),
-                dtype,
-                ArrayPolicy::default(),
-                Arc::new(fetcher),
-            )
-            .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-        let chunks = coordinates
-            .iter()
-            .map(|coordinate| {
-                let address = plan
-                    .chunks
-                    .iter()
-                    .find(|address| {
-                        address.channel == channel && address.spatial_chunk_xyz == *coordinate
-                    })
-                    .ok_or_else(|| {
-                        SessionError::LayerSource(format!(
-                            "chunk {coordinate:?} of channel {channel} was not planned"
-                        ))
-                    })?;
-                let start = address
-                    .coordinates
-                    .iter()
-                    .zip(&source.chunk_shape)
-                    .map(|(coordinate, chunk)| (coordinate * chunk) as usize)
-                    .collect::<Vec<_>>();
-                let shape = address
-                    .logical_extent
-                    .iter()
-                    .map(|&value| value as usize)
-                    .collect::<Vec<_>>();
-                let region = Region::new(&start, &shape);
-                let bytes = self
-                    .runtime
-                    .pixels()
-                    .cache
-                    .read_region_bytes(array, &region)
-                    .map_err(|error| SessionError::LayerSource(error.to_string()))?;
-                portable_native_bytes_xyz(&bytes, address, source, scalar).map(Arc::new)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let chunks = read_native_chunks_cached(
+            self.runtime.pixels(),
+            &root,
+            source,
+            source_revision,
+            &addresses,
+            scalar,
+        )?;
         Ok((scalar, chunks))
     }
+}
 
+/// Native-width X-fastest XYZ chunks of one source through the shared decoded cache. The cache
+/// identity names root, array, source revision and array geometry; it is the same for a layer
+/// read and a session-free content read of the same array, so both share decoded blocks.
+pub(in crate::session) fn read_native_chunks_cached(
+    pixels: &DatasetPixels,
+    root: &std::path::Path,
+    source: &LocalOmeZarrSource,
+    source_revision: &str,
+    addresses: &[&LocalChunkAddress],
+    scalar: NativeChunkScalar,
+) -> Result<Vec<Arc<Vec<u8>>>, SessionError> {
+    let dtype = blockflow_dtype(&source.dtype)?;
+    let identity = format!(
+        "{}::{}::{source_revision}::{:?}::{:?}::{}",
+        root.display(),
+        source.array_path,
+        source.shape,
+        source.chunk_shape,
+        source.dtype
+    );
+    let fetcher = pixels.local_fetcher(&identity, root, &source.array_path);
+    let array = pixels
+        .cache
+        .register_shared(
+            &identity,
+            &source
+                .shape
+                .iter()
+                .map(|&value| value as usize)
+                .collect::<Vec<_>>(),
+            &source
+                .chunk_shape
+                .iter()
+                .map(|&value| value as usize)
+                .collect::<Vec<_>>(),
+            dtype,
+            ArrayPolicy::default(),
+            Arc::new(fetcher),
+        )
+        .map_err(|error| SessionError::LayerSource(error.to_string()))?;
+    addresses
+        .iter()
+        .map(|address| {
+            let start = address
+                .coordinates
+                .iter()
+                .zip(&source.chunk_shape)
+                .map(|(coordinate, chunk)| (coordinate * chunk) as usize)
+                .collect::<Vec<_>>();
+            let shape = address
+                .logical_extent
+                .iter()
+                .map(|&value| value as usize)
+                .collect::<Vec<_>>();
+            let region = Region::new(&start, &shape);
+            let bytes = pixels
+                .cache
+                .read_region_bytes(array, &region)
+                .map_err(|error| SessionError::LayerSource(error.to_string()))?;
+            portable_native_bytes_xyz(&bytes, address, source, scalar).map(Arc::new)
+        })
+        .collect()
+}
+
+/// Pre-IO charge of the named chunk addresses of one source: decoded storage blocks plus the
+/// widest browser representation with framing. Shared by layer and content admission.
+pub(in crate::session) fn source_transport_budget(
+    source: &LocalOmeZarrSource,
+    addresses: &[&LocalChunkAddress],
+) -> Result<ChunkTransportBudget, SessionError> {
+    let scalar = native_chunk_scalar(&source.dtype)?;
+    let mut decoded_bytes = 0_usize;
+    // Both binary chunk routes carry a fixed envelope plus a per-chunk length record. Charge
+    // a conservative common framing bound in addition to the widest scalar representation.
+    let mut response_bytes = newvolim_protocol::SOURCE_CHUNK_BUDGET_HEADER_BYTES;
+    for address in addresses {
+        let decoded_scalars = address
+            .logical_extent
+            .iter()
+            .try_fold(1_usize, |count, value| {
+                count.checked_mul(usize::try_from(*value).ok()?)
+            })
+            .ok_or_else(|| {
+                SessionError::LayerSource("decoded source-chunk size overflow".into())
+            })?;
+        let spatial_scalars = (0..3)
+            .try_fold(1_usize, |count, axis| {
+                count.checked_mul(
+                    usize::try_from(source.logical_extent_xyz(&address.logical_extent, axis))
+                        .ok()?,
+                )
+            })
+            .ok_or_else(|| {
+                SessionError::LayerSource("source-chunk response size overflow".into())
+            })?;
+        decoded_bytes = decoded_bytes
+            .checked_add(decoded_scalars.checked_mul(scalar.bytes()).ok_or_else(|| {
+                SessionError::LayerSource("decoded source-chunk byte size overflow".into())
+            })?)
+            .ok_or_else(|| SessionError::LayerSource("decoded source request overflow".into()))?;
+        response_bytes = response_bytes
+            .checked_add(
+                spatial_scalars
+                    .checked_mul(4)
+                    .and_then(|bytes| {
+                        bytes.checked_add(newvolim_protocol::SOURCE_CHUNK_BUDGET_RECORD_BYTES)
+                    })
+                    .ok_or_else(|| {
+                        SessionError::LayerSource("source response byte size overflow".into())
+                    })?,
+            )
+            .ok_or_else(|| SessionError::LayerSource("source response size overflow".into()))?;
+    }
+    Ok(ChunkTransportBudget {
+        decoded_bytes,
+        response_bytes,
+    })
+}
+
+impl ChunkSessionView<'_> {
     /// Plan and charge source chunks before any asset IO or decoding. This shares the same address
     /// planner as `layer_chunk_native_cached`, so resource admission cannot underestimate edge
     /// chunks, channel/time chunks, or non-spatial axes through a second coordinate model.
@@ -187,71 +252,22 @@ impl ChunkSessionView<'_> {
         chunks_xyz: &[[u64; 3]],
     ) -> Result<ChunkTransportBudget, SessionError> {
         let plan = self.source_chunk_plan_at_level(layer_id, level, channel, chunks_xyz, 4_096)?;
-        let request = &plan.request;
-        let scalar = native_chunk_scalar(&request.source.dtype)?;
-        let mut decoded_bytes = 0_usize;
-        // Both binary chunk routes carry a fixed envelope plus a per-chunk length record. Charge
-        // a conservative common framing bound in addition to the widest scalar representation.
-        let mut response_bytes = newvolim_protocol::SOURCE_CHUNK_BUDGET_HEADER_BYTES;
-        for coordinate in chunks_xyz {
-            let address = plan
-                .chunks
-                .iter()
-                .find(|address| {
-                    address.channel == channel && address.spatial_chunk_xyz == *coordinate
-                })
-                .ok_or_else(|| {
-                    SessionError::LayerSource(format!(
-                        "chunk {coordinate:?} of channel {channel} was not planned"
-                    ))
-                })?;
-            let decoded_scalars = address
-                .logical_extent
-                .iter()
-                .try_fold(1_usize, |count, value| {
-                    count.checked_mul(usize::try_from(*value).ok()?)
-                })
-                .ok_or_else(|| {
-                    SessionError::LayerSource("decoded source-chunk size overflow".into())
-                })?;
-            let spatial_scalars = (0..3)
-                .try_fold(1_usize, |count, axis| {
-                    count.checked_mul(
-                        usize::try_from(
-                            request
-                                .source
-                                .logical_extent_xyz(&address.logical_extent, axis),
-                        )
-                        .ok()?,
-                    )
-                })
-                .ok_or_else(|| {
-                    SessionError::LayerSource("source-chunk response size overflow".into())
-                })?;
-            decoded_bytes = decoded_bytes
-                .checked_add(decoded_scalars.checked_mul(scalar.bytes()).ok_or_else(|| {
-                    SessionError::LayerSource("decoded source-chunk byte size overflow".into())
-                })?)
-                .ok_or_else(|| {
-                    SessionError::LayerSource("decoded source request overflow".into())
-                })?;
-            response_bytes = response_bytes
-                .checked_add(
-                    spatial_scalars
-                        .checked_mul(4)
-                        .and_then(|bytes| {
-                            bytes.checked_add(newvolim_protocol::SOURCE_CHUNK_BUDGET_RECORD_BYTES)
-                        })
-                        .ok_or_else(|| {
-                            SessionError::LayerSource("source response byte size overflow".into())
-                        })?,
-                )
-                .ok_or_else(|| SessionError::LayerSource("source response size overflow".into()))?;
-        }
-        Ok(ChunkTransportBudget {
-            decoded_bytes,
-            response_bytes,
-        })
+        let addresses = chunks_xyz
+            .iter()
+            .map(|coordinate| {
+                plan.chunks
+                    .iter()
+                    .find(|address| {
+                        address.channel == channel && address.spatial_chunk_xyz == *coordinate
+                    })
+                    .ok_or_else(|| {
+                        SessionError::LayerSource(format!(
+                            "chunk {coordinate:?} of channel {channel} was not planned"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        source_transport_budget(&plan.request.source, &addresses)
     }
 
     /// The words of the named chunks (grid indices, X fastest) of one layer, level and source

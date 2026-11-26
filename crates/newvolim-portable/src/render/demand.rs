@@ -191,6 +191,7 @@ pub fn source_chunk_plan_only(
                 }),
                 voxel_to_world,
                 occupancy,
+                array_timepoint: Some(request.source.timepoint),
                 channels,
             })
         })
@@ -635,6 +636,86 @@ fn layer_chunk_native_plane_inner(
             &chunk_indices,
         )
         .map_err(|error| error.to_string())?;
+    crop_plane_regions(
+        scalar,
+        &chunks,
+        regions,
+        dimensions,
+        chunk_shape,
+        frame,
+        cut,
+    )
+}
+
+/// Native-width plane pixels of one dataset's source array, without a session or layer: the
+/// content-addressed route's reader. Values are identical to [`layer_chunk_native_plane`] and
+/// [`layer_chunk_native_plane_regions`] for a layer that reads the same array.
+pub fn dataset_chunk_native_plane(
+    content: &crate::session::DatasetLevelContent,
+    pixels: &crate::session::DatasetPixels,
+    source_index: u32,
+    chunks_xyz: &[Xyz<u32>],
+    regions: &[SourcePlaneChunkRegion],
+    frame: PlaneFrame,
+    cut: u32,
+) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    let regions = match (chunks_xyz.is_empty(), regions.is_empty()) {
+        (false, true) => chunks_xyz
+            .iter()
+            .copied()
+            .map(|chunk| RequestedPlaneRegion { chunk, crop: None })
+            .collect::<Vec<_>>(),
+        (true, false) => regions
+            .iter()
+            .map(|region| RequestedPlaneRegion {
+                chunk: region.chunk,
+                crop: Some((region.offset_uv, region.extent_uv)),
+            })
+            .collect(),
+        _ => return Err("name exactly one of chunks or regions".into()),
+    };
+    let dimensions = Xyz(content.dimensions_xyz());
+    let chunk_shape = Xyz(content.chunk_shape_xyz());
+    if cut >= dimensions[frame.cut] {
+        return Err(format!(
+            "plane cut {cut} is outside source dimension {}",
+            dimensions[frame.cut]
+        ));
+    }
+    let coordinates = regions
+        .iter()
+        .map(|region| region.chunk.0.map(u64::from))
+        .collect::<Vec<_>>();
+    let (scalar, chunks) = content
+        .native_chunks(pixels, source_index, &coordinates)
+        .map_err(|error| error.to_string())?;
+    crop_plane_regions(
+        scalar,
+        &chunks,
+        &regions,
+        dimensions,
+        chunk_shape,
+        frame,
+        cut,
+    )
+}
+
+fn crop_plane_regions(
+    scalar: crate::session::NativeChunkScalar,
+    chunks: &[std::sync::Arc<Vec<u8>>],
+    regions: &[RequestedPlaneRegion],
+    dimensions: Xyz<u32>,
+    chunk_shape: Xyz<u32>,
+    frame: PlaneFrame,
+    cut: u32,
+) -> Result<(crate::session::NativeChunkScalar, Vec<Vec<u8>>), String> {
+    if chunks.len() != regions.len() {
+        return Err(format!(
+            "read {} chunks for {} plane regions",
+            chunks.len(),
+            regions.len()
+        ));
+    }
     let width = scalar.bytes();
     let planes = regions
         .iter()

@@ -105,6 +105,12 @@ pub struct SourcePlanLayer {
     /// unknown (sharded or non-zero fill), in which case every chunk is requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occupancy: Option<SourceChunkOccupancy>,
+    /// The index on this source array's own T axis that the plan's timepoint selects (0 for a
+    /// source without T). `source.timepoint` is the scene's timepoint, which maps to a different
+    /// array index for a layer on another timeline. Content-addressed chunk URLs name this
+    /// index; `None` from older servers, whose clients keep the session-scoped route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array_timepoint: Option<u32>,
 }
 
 /// Chunk occupancy of one source level: per channel a bitset over the XYZ chunk grid

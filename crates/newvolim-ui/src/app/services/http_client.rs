@@ -485,37 +485,67 @@ where
     let request = mutation_request(gloo_net::http::Request::post(url))
         .json(body)
         .map_err(|error| transport_error("POST", url, error))?;
+    send_array_buffer::<R>("POST", request, url).await
+}
+
+/// A content-addressed binary `GET`. No view-session or CSRF header is sent: the URL alone names
+/// the bytes, so the browser HTTP cache can answer it for any tab, view or image instance.
+pub(in crate::app) async fn get_content_route_array_buffer<R>(
+    target: &crate::transport::core::RouteTarget<R>,
+) -> Result<js_sys::ArrayBuffer, RouteClientError<R::Error>>
+where
+    R: newvolim_api_contracts::RouteContract<Body = (), Response = Vec<u8>>
+        + newvolim_api_contracts::GetRouteContract,
+    R::Query: serde::Serialize,
+    R::Error: serde::de::DeserializeOwned,
+{
+    let url = target.as_str();
+    let request = gloo_net::http::Request::get(url)
+        .build()
+        .map_err(|error| transport_error("GET", url, error))?;
+    send_array_buffer::<R>("GET", request, url).await
+}
+
+async fn send_array_buffer<R>(
+    method: &'static str,
+    request: gloo_net::http::Request,
+    url: &str,
+) -> Result<js_sys::ArrayBuffer, RouteClientError<R::Error>>
+where
+    R: newvolim_api_contracts::RouteContract<Response = Vec<u8>>,
+    R::Error: serde::de::DeserializeOwned,
+{
     let response = request
         .send()
         .await
-        .map_err(|error| transport_error("POST", url, error))?;
+        .map_err(|error| transport_error(method, url, error))?;
     let status = response.status();
     if !response.ok() {
         let text = response
             .text()
             .await
             .map_err(|error| RouteClientError::Decode {
-                method: "POST",
+                method,
                 url: url.to_owned(),
                 status,
                 message: error.to_string(),
             })?;
         let problem =
             serde_json::from_str::<R::Error>(&text).map_err(|error| RouteClientError::Decode {
-                method: "POST",
+                method,
                 url: url.to_owned(),
                 status,
                 message: format!("invalid error response: {error}"),
             })?;
         return Err(RouteClientError::Status {
-            method: "POST",
+            method,
             url: url.to_owned(),
             status,
             problem,
         });
     }
     validate_response_content::<R::Error>(
-        "POST",
+        method,
         url,
         status,
         R::RESPONSE_CONTENT,
@@ -525,7 +555,7 @@ where
     let promise = response
         .array_buffer()
         .map_err(|error| RouteClientError::Decode {
-            method: "POST",
+            method,
             url: url.to_owned(),
             status,
             message: js_error(error),
@@ -533,14 +563,14 @@ where
     wasm_bindgen_futures::JsFuture::from(promise)
         .await
         .map_err(|error| RouteClientError::Decode {
-            method: "POST",
+            method,
             url: url.to_owned(),
             status,
             message: js_error(error),
         })?
         .dyn_into::<js_sys::ArrayBuffer>()
         .map_err(|_| RouteClientError::Decode {
-            method: "POST",
+            method,
             url: url.to_owned(),
             status,
             message: "binary response did not resolve to an ArrayBuffer".to_owned(),

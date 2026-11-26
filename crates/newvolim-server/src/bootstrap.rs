@@ -80,8 +80,9 @@ use crate::{
             undo_dataset_segment_map,
         },
         scene::routes::{
-            browser_scene_chunks, browser_scene_plan, browser_source_chunks, browser_source_plan,
-            dataset_settings, retire_source_stream, set_dataset_settings,
+            browser_scene_chunks, browser_scene_plan, browser_source_chunks,
+            browser_source_content_chunks, browser_source_plan, dataset_settings,
+            retire_source_stream, set_dataset_settings,
         },
         tracking::{
             dataset_lineage_annotations, dataset_tracking_band, dataset_tracking_lineage,
@@ -208,6 +209,14 @@ fn fingerprinted_asset_path(path: &str) -> bool {
 async fn cache_response_by_resource_identity(request: Request, next: Next) -> Response {
     let immutable = fingerprinted_asset_path(request.uri().path());
     let mut response = next.run(request).await;
+    if response
+        .extensions()
+        .get::<crate::http::response::ContentAddressedResponse>()
+        .is_some()
+        && response.headers().contains_key(header::CACHE_CONTROL)
+    {
+        return response;
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         if immutable {
@@ -1270,6 +1279,13 @@ pub(super) fn app_router(
         )
         .bound_transport_layered_route::<endpoints::PortableSourceChunks, _, _, _>(
             browser_source_chunks,
+            CompressionLayer::new()
+                .gzip(true)
+                .zstd(true)
+                .quality(CompressionLevel::Fastest),
+        )
+        .bound_transport_layered_route::<endpoints::PortableSourceContentChunks, _, _, _>(
+            browser_source_content_chunks,
             CompressionLayer::new()
                 .gzip(true)
                 .zstd(true)

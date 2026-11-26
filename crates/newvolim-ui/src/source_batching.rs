@@ -14,6 +14,22 @@ use std::ops::Range;
 pub(crate) fn source_batch_ranges(
     extents: impl IntoIterator<Item = [u32; 3]>,
 ) -> Result<Vec<Range<usize>>, String> {
+    source_batch_ranges_with_limit(extents, MAX_SOURCE_CHUNKS_PER_REQUEST)
+}
+
+/// Batches for the content-addressed `GET`, which names at most
+/// [`newvolim_protocol::MAX_CONTENT_CHUNKS_PER_GET`] entries under the same byte budget.
+pub(crate) fn content_batch_ranges(
+    extents: impl IntoIterator<Item = [u32; 3]>,
+) -> Result<Vec<Range<usize>>, String> {
+    source_batch_ranges_with_limit(extents, newvolim_protocol::MAX_CONTENT_CHUNKS_PER_GET)
+}
+
+fn source_batch_ranges_with_limit(
+    extents: impl IntoIterator<Item = [u32; 3]>,
+    max_count: usize,
+) -> Result<Vec<Range<usize>>, String> {
+    let max_count = max_count.clamp(1, MAX_SOURCE_CHUNKS_PER_REQUEST);
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut end = 0;
@@ -30,9 +46,7 @@ pub(crate) fn source_batch_ranges(
         if charge > MAX_SOURCE_CHUNK_BYTES_PER_REQUEST - SOURCE_CHUNK_BUDGET_HEADER_BYTES {
             return Err("one source chunk exceeds the per-request byte budget".into());
         }
-        if end - start == MAX_SOURCE_CHUNKS_PER_REQUEST
-            || bytes > MAX_SOURCE_CHUNK_BYTES_PER_REQUEST - charge
-        {
+        if end - start == max_count || bytes > MAX_SOURCE_CHUNK_BYTES_PER_REQUEST - charge {
             ranges.push(start..end);
             start = end;
             bytes = SOURCE_CHUNK_BUDGET_HEADER_BYTES;
@@ -83,5 +97,20 @@ mod tests {
         assert!(source_batch_ranges([[u32::MAX; 3]]).is_err());
         assert!(source_batch_ranges([[0, 1, 1]]).is_err());
         assert!(source_batch_ranges([[256, 256, 256]]).is_err());
+    }
+
+    #[test]
+    fn content_batches_name_at_most_the_get_limit_under_the_same_byte_budget() {
+        let limit = newvolim_protocol::MAX_CONTENT_CHUNKS_PER_GET;
+        assert_eq!(
+            content_batch_ranges(vec![[1, 1, 1]; 2 * limit + 1]).unwrap(),
+            vec![0..limit, limit..2 * limit, 2 * limit..2 * limit + 1]
+        );
+        // The byte budget still splits earlier than the count limit.
+        assert_eq!(
+            content_batch_ranges(vec![[128, 128, 32]; 32]).unwrap(),
+            vec![0..31, 31..32]
+        );
+        assert!(content_batch_ranges([[0, 1, 1]]).is_err());
     }
 }

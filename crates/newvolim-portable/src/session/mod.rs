@@ -12,7 +12,7 @@ mod mesh_resources;
 mod open;
 mod orchestration;
 
-pub use chunks::DatasetPixels;
+pub use chunks::{DatasetLevelContent, DatasetPixels};
 pub use model::{
     DepthScale, InstanceAnnotationPrimitives, LocalSession, NativeDisplacement,
     PalaceNativeScalarChannel,

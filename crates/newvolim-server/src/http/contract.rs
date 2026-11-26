@@ -526,6 +526,43 @@ where
 {
 }
 
+/// Conditional GET routes read their validators (`If-None-Match`) from the request headers.
+impl<R, S, A, F, Fut, Out, M>
+    TypedContractHandler<
+        R,
+        S,
+        (
+            M,
+            State<A>,
+            AxumPath<R::HandlerPath>,
+            Query<R::Query>,
+            HeaderMap,
+        ),
+    > for F
+where
+    R: newvolim_api_contracts::RouteContract<Body = ()>,
+    S: Clone + Send + Sync + 'static,
+    F: FnOnce(State<A>, AxumPath<R::HandlerPath>, Query<R::Query>, HeaderMap) -> Fut
+        + Clone
+        + Send
+        + Sync
+        + 'static
+        + Handler<
+            (
+                M,
+                State<A>,
+                AxumPath<R::HandlerPath>,
+                Query<R::Query>,
+                HeaderMap,
+            ),
+            S,
+        >,
+    Fut: Future<Output = Out> + Send + 'static,
+    Out: ContractOutput<R> + IntoResponse,
+    M: 'static,
+{
+}
+
 impl<R, S, A, F, Fut, Out, M> TypedContractHandler<R, S, (M, State<A>, Json<R::Body>)> for F
 where
     R: newvolim_api_contracts::RouteContract<
