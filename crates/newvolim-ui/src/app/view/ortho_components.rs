@@ -531,6 +531,10 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 }
             }
         }
+        if let Some(tool) = pose_tool {
+            // A press always starts a new gesture: a drag whose release was missed ends here.
+            tool.end_any(session);
+        }
         if let (Some(tool), Some((at, input_viewport))) = (pose_tool, world_at(&ev)) {
             if let Some(part) = pose_gizmo_part(tool, at, input_viewport) {
                 let mode = match part {
@@ -962,7 +966,10 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     };
     let on_move = move |ev: web_sys::PointerEvent| {
         if let Some(tool) = pose_tool {
-            if crate::app::features::layer_pose::dragging(tool) {
+            if crate::app::features::layer_pose::dragging(tool) && ev.buttons() & 1 == 0 {
+                // The release was missed: end the drag instead of continuing it.
+                tool.end_any(session);
+            } else if crate::app::features::layer_pose::dragging(tool) {
                 if let Some((at, _)) = world_at(&ev) {
                     if crate::app::features::layer_pose::drag_to(session, tool, pane_voxel(at), ev.pointer_id(), ev.shift_key()) {
                         return;
@@ -1724,6 +1731,11 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             on:pointermove=on_move
             on:pointerup=on_up
             on:pointercancel=on_cancel
+            on:lostpointercapture=move |_: web_sys::PointerEvent| {
+                if let Some(tool) = pose_tool {
+                    tool.end_any(session);
+                }
+            }
             on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default()
             on:pointerleave=move |_| {
                 gestures.clear_cursors();

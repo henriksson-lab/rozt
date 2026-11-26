@@ -67,6 +67,9 @@ pub(in crate::app) struct PoseTool {
     readout: RwSignal<Option<(u8, String)>>,
     /// Mode of the drag in progress (for handle highlighting).
     active_mode: RwSignal<Option<(u8, PoseDragMode)>>,
+    /// Pivot while its square handle is dragged (dataset physical): drawn by the gizmos only;
+    /// the per-layer pivot is written once at release, so a pivot drag touches nothing else.
+    live_pivot: RwSignal<Option<[f64; 3]>>,
     /// Gizmo part under the pointer: (pane slot, part).
     hover: RwSignal<Option<(u8, crate::app::features::plane_gizmo::GizmoPart)>>,
 }
@@ -85,7 +88,12 @@ impl PoseTool {
             readout: RwSignal::new(None),
             active_mode: RwSignal::new(None),
             hover: RwSignal::new(None),
+            live_pivot: RwSignal::new(None),
         };
+        // A release the panes never saw (pointer up outside the window, focus lost while the
+        // main thread was busy) must still end the drag, or a later pan would continue it.
+        let blur = window_event_listener(leptos::ev::blur, move |_| tool.end_any(session));
+        std::mem::forget(blur);
         provide_context(tool);
         tool
     }
@@ -109,6 +117,13 @@ impl PoseTool {
     pub(in crate::app) fn set_hover(self, hover: Option<(u8, crate::app::features::plane_gizmo::GizmoPart)>) {
         if self.hover.get_untracked() != hover {
             self.hover.set(hover);
+        }
+    }
+
+    /// End any drag in progress (committing a pose change as one undo step).
+    pub(in crate::app) fn end_any(self, session: Session) {
+        if let Some(drag) = self.drag.get_value() {
+            end_drag(session, self, drag.pointer_id);
         }
     }
 
@@ -169,6 +184,7 @@ impl PoseTool {
         // layer, and drag, preview, readout and hover state are dropped. Pivots are per layer.
         self.flush_nudges(session);
         self.drag.set_value(None);
+        self.live_pivot.set(None);
         self.pending_preview.set_value(None);
         self.readout.set(None);
         self.active_mode.set(None);
@@ -328,6 +344,10 @@ pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plan
             .cloned()
     })?;
     let (h, v, c) = plane.axes();
+    if let Some(live) = tool.live_pivot.get() {
+        let voxel = world_to_voxel(session, live)?;
+        return Some(([voxel[h], voxel[v]], true));
+    }
     match tool.pivot_of(&layer.instance_id) {
         Some(pivot) => {
             let voxel = world_to_voxel(session, pivot)?;
@@ -417,8 +437,7 @@ pub(in crate::app) fn drag_to(session: Session, tool: PoseTool, at_voxel: [f64; 
     let (next, readout) = match drag.mode {
         PoseDragMode::Pivot => {
             let pivot = std::array::from_fn(|d| drag.pivot[d] + delta[d]);
-            tool.set_armed_pivot(Some(pivot));
-            tool.readout.set(Some((drag.pane, "pivot".to_owned())));
+            tool.live_pivot.set(Some(pivot));
             return true;
         }
         PoseDragMode::Translate => (
@@ -461,6 +480,12 @@ pub(in crate::app) fn end_drag(session: Session, tool: PoseTool, pointer_id: i32
     tool.drag.set_value(None);
     tool.readout.set(None);
     tool.active_mode.set(None);
+    if let Some(live) = tool.live_pivot.get_untracked() {
+        tool.live_pivot.set(None);
+        if drag.mode == PoseDragMode::Pivot {
+            tool.set_armed_pivot(Some(live));
+        }
+    }
     if drag.mode != PoseDragMode::Pivot && drag.current != drag.start_pose {
         apply_local(session, drag.layer_id, drag.current);
         session.set_image_placement_since(drag.layer_id, drag.current, Some(Some(drag.start_pose)));

@@ -42,6 +42,10 @@ pub(in crate::app) fn PoseVolumeGizmo() -> impl IntoView {
         let _ = session.resources.presentation().volume_focus().get();
         let _ = session.resources.presentation().volume_center_locked().get();
         let _ = session.shell.layout_revision().get();
+        // Re-project once a 2D gizmo drag ends, not on every preview frame of it.
+        if tool.active_mode().get().is_some() {
+            return;
+        }
         let state = volume_gizmo_state(session, tool);
         if drag.with_value(Option::is_some) {
             return;
@@ -123,6 +127,12 @@ pub(in crate::app) fn PoseVolumeGizmo() -> impl IntoView {
         let Some(mut d) = drag.get_value() else {
             return;
         };
+        if ev.buttons() & 1 == 0 {
+            // Release missed: finish this drag rather than continue it.
+            drag.set_value(None);
+            volume_translate(session, d.layer_id, d.start_pose, d.delta, true);
+            return;
+        }
         ev.prevent_default();
         ev.stop_propagation();
         let Some(p) = d.axis.position([ev.client_x() as f64, ev.client_y() as f64]) else {
