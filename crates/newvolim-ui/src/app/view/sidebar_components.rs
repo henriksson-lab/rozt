@@ -194,6 +194,14 @@ pub(in crate::app) fn LayerCard(
             .unwrap_or(layer.visible)
     };
     let metadata_open = RwSignal::new(false);
+    let pick_instance = StoredValue::new(instance_id.clone());
+    let pick_excluded = move || {
+        session
+            .resources
+            .placement()
+            .pick_excluded()
+            .with(|excluded| excluded.contains(&pick_instance.get_value()))
+    };
     let metadata_dataset = (!dataset.is_empty()).then_some(dataset.clone());
     view! {
         <div class="feature-card image-layer-card">
@@ -210,9 +218,31 @@ pub(in crate::app) fn LayerCard(
                 </label>
                 {(!layer.visible).then(|| view! { <span class="layer-meta">"hidden"</span> })}
                 <details class="card-menu layer-info-menu">
-                    <summary aria-label="Image layer information" title="Image layer information">"…"</summary>
+                    <summary aria-label="Image layer actions and information" title="Image layer actions and information">"…"</summary>
                     <div class="card-menu-popover layer-info-popover">
-                        {metadata_dataset.clone().map(|_| view! { <button class="plain-button" on:click=move |_| metadata_open.set(true)>"Edit metadata…"</button> })}
+                        <button class="plain-button" disabled=!can_move_up title="Composite this image before the one above it"
+                            on:click=move |ev| { close_card_menu(&ev); session.move_image_layer(layer_id, -1); }>"Draw earlier (below)"</button>
+                        <button class="plain-button" disabled=!can_move_down title="Composite this image after the one below it"
+                            on:click=move |ev| { close_card_menu(&ev); session.move_image_layer(layer_id, 1); }>"Draw later (on top)"</button>
+                        <label class="card-menu-check" title="Right-click picking in 2D and 3D ignores this image">
+                            <input type="checkbox" prop:checked=pick_excluded
+                                on:change=move |ev| session.resources.placement().apply(
+                                    crate::app::services::placement_store::PlacementCommand::PickExclusionChanged {
+                                        instance_id: pick_instance.get_value(),
+                                        excluded: event_target_checked(&ev),
+                                    })/>
+                            "Exclude from picking"
+                        </label>
+                        <Show when=move || layer_id != 0>
+                            <button class="plain-button danger-button" on:click=move |ev| {
+                                close_card_menu(&ev);
+                                if window().confirm_with_message("Remove this image from the current view?").unwrap_or(false) {
+                                    session.remove_image_layer(layer_id);
+                                }
+                            }>"Remove from view"</button>
+                        </Show>
+                        <hr/>
+                        {metadata_dataset.clone().map(|_| view! { <button class="plain-button" on:click=move |ev| { close_card_menu(&ev); metadata_open.set(true); }>"Edit metadata…"</button> })}
                         <strong>{instance_id.clone()}</strong>
                         <div title=source_path.clone()>{source_path.clone()}</div>
                         <div title=source_revision.clone()>{source_revision.clone()}</div>
@@ -245,21 +275,20 @@ pub(in crate::app) fn LayerCard(
                 <For each=move || layer.channels.clone() key=|channel| channel.source_index children=move |channel| {
                     view! { <ChannelRow layer_id=layer_id channel=channel/> }
                 }/>
-                <div class="row image-instance-actions">
-                    <button class="plain-button" disabled=!can_move_up title="Composite earlier"
-                        on:click=move |_| session.move_image_layer(layer_id, -1)>"↑"</button>
-                    <button class="plain-button" disabled=!can_move_down title="Composite later"
-                        on:click=move |_| session.move_image_layer(layer_id, 1)>"↓"</button>
-                    <Show when=move || layer_id != 0>
-                        <button class="plain-button danger-button" on:click=move |_| {
-                            if window().confirm_with_message("Remove this image from the current view?").unwrap_or(false) {
-                                session.remove_image_layer(layer_id);
-                            }
-                        }>"Remove"</button>
-                    </Show>
-                </div>
             </div>
             {metadata_dataset.map(|dataset| view! { <ImageMetadataEditor dataset=dataset open=metadata_open/> })}
         </div>
+    }
+}
+
+/// Close the `<details>` card menu that contains the clicked control.
+fn close_card_menu(event: &web_sys::MouseEvent) {
+    use wasm_bindgen::JsCast;
+    if let Some(menu) = event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        .and_then(|element| element.closest("details").ok().flatten())
+    {
+        let _ = menu.remove_attribute("open");
     }
 }

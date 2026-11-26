@@ -24,6 +24,34 @@ use super::{
     table_metadata::{length_unit_meters, measurement_binding},
 };
 
+/// Cheap presence check mirroring [`discover`]: `(has labels, has object tables)`. It lists the
+/// `labels` and `tables` groups and reads at most each table's small metadata document to skip
+/// measurement-only tables; it never parses table rows or opens label arrays.
+pub(super) fn source_presence(root: &Path) -> (bool, bool) {
+    let visible = |entry: &fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
+    let labels = fs::read_dir(root.join("labels")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| visible(&entry) && entry.path().is_dir())
+    });
+    let objects = fs::read_dir(root.join("tables")).is_ok_and(|entries| {
+        entries.flatten().filter(visible).any(|entry| {
+            let path = entry.path();
+            if matches!(measurement_binding(&path), Ok(Some(_))) {
+                return false;
+            }
+            if path.is_dir() {
+                path.join("zarr.json").is_file()
+                    || path.join("table.csv").is_file()
+                    || path.join("table.parquet").is_file()
+            } else {
+                path.extension().and_then(|v| v.to_str()) == Some("csv")
+            }
+        })
+    });
+    (labels, objects)
+}
+
 pub(super) fn discover(root: &Path) -> Result<DatasetFeatures, String> {
     let mut out = DatasetFeatures::default();
     let label_dir = root.join("labels");

@@ -509,6 +509,9 @@ button { cursor: pointer; }
 .card-menu-popover button:hover { color: #fff; background: var(--accent); }
 .layer-info-popover { min-width: 215px; max-width: calc(var(--sidebar) - 24px); display: grid; gap: 3px; padding: 6px; color: var(--muted-light); font-size: 10px; line-height: 1.3; }
 .layer-info-popover strong { color: var(--text); font-size: 11px; }
+.layer-info-popover hr { width: 100%; margin: 2px 0; border: 0; border-top: 1px solid var(--border-soft); }
+.card-menu-check { display: flex; align-items: center; gap: 6px; padding: 4px 7px; color: var(--text); font-size: 11px; cursor: pointer; }
+.card-menu-popover button:disabled { color: var(--muted); background: none; cursor: default; }
 .section-card-header h3 { flex: 1; min-width: 0; margin: 0; }
 .compact-button { padding: 3px 6px; font-size: 11px; }
 .image-layer-card { padding: 4px; }

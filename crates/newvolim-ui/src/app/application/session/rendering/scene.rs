@@ -768,6 +768,11 @@ impl Session {
                 .into_iter()
                 .map(|layer| {
                     let pose = effective_placement(&layer);
+                    let pick_excluded = self
+                        .resources
+                        .placement()
+                        .pick_excluded()
+                        .with_untracked(|excluded| excluded.contains(&layer.instance_id));
                     SavedImageInstance {
                         instance_id: layer.instance_id,
                         dataset_id: layer.dataset_id,
@@ -779,6 +784,7 @@ impl Session {
                             .deformation
                             .as_ref()
                             .map(|deformation| deformation.field.clone()),
+                        pick_excluded,
                     }
                 })
                 .collect(),
@@ -823,6 +829,16 @@ impl Session {
         );
         self.resources.placement().apply(
             crate::app::services::placement_store::PlacementCommand::OverlayRevisionAdvanced,
+        );
+        self.resources.placement().apply(
+            crate::app::services::placement_store::PlacementCommand::PickExclusionsLoaded(
+                snapshot
+                    .image_instances
+                    .iter()
+                    .filter(|instance| instance.pick_excluded)
+                    .map(|instance| instance.instance_id.clone())
+                    .collect(),
+            ),
         );
         let available_channels = self
             .resources

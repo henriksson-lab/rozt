@@ -176,6 +176,7 @@ impl SceneContextController {
             focus_xyz: None,
             image_volume_visible: false,
             plane_world_xyz: Some(world),
+            excluded_instances: pick_excluded_instances(session),
         };
         self.menu.set(Some(SceneContextMenu {
             client, plane: Some(plane), plane_position, hits: vec![], selected: 0, loading: true, error: None,
@@ -243,6 +244,7 @@ impl SceneContextController {
                 .image_volume_visible()
                 .get_untracked(),
             plane_world_xyz: None,
+            excluded_instances: pick_excluded_instances(session),
         };
         self.menu.set(Some(SceneContextMenu {
             client,
@@ -303,4 +305,18 @@ impl Session {
         self.scene_context.set_value(Some(controller));
         controller
     }
+}
+
+/// Image instances of the current view the user excluded from context picking.
+fn pick_excluded_instances(session: Session) -> Vec<String> {
+    let excluded = session.resources.placement().pick_excluded().get_untracked();
+    session
+        .resources
+        .workspace()
+        .layers
+        .get_untracked()
+        .into_iter()
+        .map(|layer| layer.instance_id)
+        .filter(|instance| excluded.contains(instance))
+        .collect()
 }

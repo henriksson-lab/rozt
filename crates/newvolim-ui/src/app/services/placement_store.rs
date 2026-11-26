@@ -50,6 +50,16 @@ pub(in crate::app) enum PlacementCommand {
         markers: Arc<newvolim_residency::points::MarkerSet>,
     },
     DisplayMarkersCleared,
+    /// Replace the set of image instances excluded from context picking (view restore).
+    PickExclusionsLoaded(HashSet<String>),
+    PickExclusionChanged {
+        instance_id: String,
+        excluded: bool,
+    },
+    /// Merge batched source label/object presence per dataset locator.
+    SourceFeaturePresenceLoaded(
+        HashMap<String, newvolim_api_contracts::endpoints::SourceFeaturePresence>,
+    ),
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +69,9 @@ pub(in crate::app) struct PlacementDomainStore {
     open: RwSignal<HashSet<String>>,
     overlay_states: RwSignal<HashMap<String, SourceOverlaySelection>>,
     overlay_revision: RwSignal<u64>,
+    pick_excluded: RwSignal<HashSet<String>>,
+    source_feature_presence:
+        RwSignal<HashMap<String, newvolim_api_contracts::endpoints::SourceFeaturePresence>>,
     display_markers: RwSignal<
         Option<(
             InstanceOverlayKey,
@@ -74,6 +87,18 @@ impl PlacementDomainStore {
         self,
     ) -> ReadSignal<HashMap<String, SourceOverlaySelection>> {
         self.overlay_states.read_only()
+    }
+    /// Image instance IDs that context picking ignores; persisted in saved views.
+    pub(in crate::app) fn pick_excluded(self) -> ReadSignal<HashSet<String>> {
+        self.pick_excluded.read_only()
+    }
+    /// Known source label/object presence keyed by dataset locator. A missing entry means
+    /// "not yet known".
+    pub(in crate::app) fn source_feature_presence(
+        self,
+    ) -> ReadSignal<HashMap<String, newvolim_api_contracts::endpoints::SourceFeaturePresence>>
+    {
+        self.source_feature_presence.read_only()
     }
     pub(in crate::app) fn overlay_revision(self) -> ReadSignal<u64> {
         self.overlay_revision.read_only()
@@ -138,6 +163,20 @@ impl PlacementDomainStore {
                 self.display_markers.set(Some((key, markers)))
             }
             PlacementCommand::DisplayMarkersCleared => self.display_markers.set(None),
+            PlacementCommand::PickExclusionsLoaded(v) => self.pick_excluded.set(v),
+            PlacementCommand::PickExclusionChanged {
+                instance_id,
+                excluded,
+            } => self.pick_excluded.update(|s| {
+                if excluded {
+                    let _ = s.insert(instance_id);
+                } else {
+                    let _ = s.remove(&instance_id);
+                }
+            }),
+            PlacementCommand::SourceFeaturePresenceLoaded(v) => {
+                self.source_feature_presence.update(|m| m.extend(v))
+            }
         }
     }
     pub fn new() -> Self {
@@ -147,6 +186,8 @@ impl PlacementDomainStore {
             open: RwSignal::new(HashSet::new()),
             overlay_states: RwSignal::new(HashMap::new()),
             overlay_revision: RwSignal::new(0),
+            pick_excluded: RwSignal::new(HashSet::new()),
+            source_feature_presence: RwSignal::new(HashMap::new()),
             display_markers: RwSignal::new(None),
         }
     }

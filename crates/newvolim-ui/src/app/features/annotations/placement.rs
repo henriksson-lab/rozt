@@ -1,9 +1,7 @@
 //! Rigid annotation/landmark scene placement.
 use crate::app::application::session::Session;
-use crate::app::core::browser_error::js_error;
 use crate::scene_requests::SceneMutation;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use newvolim_protocol::{
     ImageInstancePlacementEdit, LandmarkPosition, LayerChannelSummary, RigidPlacement,
 };
@@ -11,19 +9,6 @@ use wasm_bindgen::prelude::*;
 
 pub(in crate::app) fn effective_placement(layer: &LayerChannelSummary) -> RigidPlacement {
     layer.canonical_placement()
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(in crate::app) struct Candidate {
-    pub(in crate::app) schema_version: u32,
-    pub(in crate::app) reference_dataset_id: String,
-    pub(in crate::app) reference_revision: String,
-    pub(in crate::app) moving_dataset_id: String,
-    pub(in crate::app) moving_revision: String,
-    pub(in crate::app) physical_unit: String,
-    pub(in crate::app) placement: RigidPlacement,
-    pub(in crate::app) z_status: String,
 }
 
 #[component]
@@ -134,16 +119,6 @@ pub(in crate::app) fn PlacementControls(layer: LayerChannelSummary) -> impl Into
                     })).collect_view()}
                 </div>
                 <div class="row"><button class="plain-button" on:click=move |_| rotate(0, 180.)>"Turn over X"</button><button class="plain-button" on:click=move |_| rotate(1, 180.)>"Turn over Y"</button></div>
-                <label>"Import candidate pose"<input type="file" accept="application/json,.json" on:change=move |event| {
-                    let file = event.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).and_then(|i| i.files()).and_then(|f| f.get(0));
-                    if let Some(file) = file { spawn_local(async move {
-                        match wasm_bindgen_futures::JsFuture::from(file.text()).await {
-                            Ok(text) => if let Err(e) = session.import_placement(layer_id, &text.as_string().unwrap_or_default()) { session.fail(e.to_string()); },
-                            Err(e) => session.fail(js_error(e)),
-                        }
-                    }); }
-                }/></label>
-                <div class="hint">"Candidate requires matching dataset IDs, source revisions and physical unit. Save/share the comparison using the existing view controls."</div>
             </fieldset>
         </details>
     }

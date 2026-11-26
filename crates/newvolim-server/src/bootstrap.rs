@@ -66,7 +66,10 @@ use crate::{
             dataset_layer_deformations,
         },
         imaging::{dataset_plane_profile, dataset_thumbnail, read_zarr_asset},
-        labels::{dataset_features, dataset_label_plane_ids, dataset_label_value, dataset_objects},
+        labels::{
+            dataset_feature_presence, dataset_features, dataset_label_plane_ids,
+            dataset_label_value, dataset_objects,
+        },
         metadata::routes::{
             dataset_channels, dataset_image_descriptor, dataset_image_metadata,
             patch_dataset_metadata, replace_dataset_image_metadata,
@@ -1081,6 +1084,7 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::DatasetMetadataGet, _, _>(dataset_image_metadata)
         .bound_json_route::<endpoints::DatasetMetadataReplace, _, _>(replace_dataset_image_metadata)
         .bound_json_route::<endpoints::DatasetFeatures, _, _>(dataset_features)
+        .bound_json_route::<endpoints::DatasetFeaturePresence, _, _>(dataset_feature_presence)
         .bound_json_route::<endpoints::AnnotationSnapshotsList, _, _>(list_annotation_snapshots)
         .bound_json_route::<endpoints::AnnotationSnapshotsCreate, _, _>(create_annotation_snapshot)
         .bound_json_route::<endpoints::MoviesList, _, _>(list_movies)

@@ -359,6 +359,55 @@ fn instance_overlay_requests(context: &RenderContext) -> Vec<ImageInstanceOverla
 }
 
 impl super::Session {
+    /// One batched presence request for datasets whose source labels/objects are unknown.
+    /// Datasets the server cannot resolve are recorded as having neither. If the request
+    /// fails (for example an older server without the route) the datasets are recorded as
+    /// possibly having both, so the per-image section stays reachable as before.
+    pub(in crate::app) fn request_source_feature_presence(self, datasets: Vec<String>) {
+        use newvolim_api_contracts::endpoints::{
+            DatasetFeaturePresence, SourceFeaturePresence, SourceFeaturePresenceRequest,
+        };
+        if datasets.is_empty() {
+            return;
+        }
+        let origin = self.identity.origin().get_untracked();
+        let target = crate::transport::core::route_target::<DatasetFeaturePresence>(
+            &origin,
+            &newvolim_protocol::NoParameters {},
+            &newvolim_protocol::NoParameters {},
+        );
+        let placement = self.resources.placement();
+        let identity = self.identity;
+        spawn_local(async move {
+            let request = SourceFeaturePresenceRequest {
+                datasets: datasets.clone(),
+            };
+            let result = match target {
+                Ok(target) => crate::app::services::http_client::post_route(&target, &request)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            };
+            if identity.origin().get_untracked() != origin {
+                return;
+            }
+            let fallback = SourceFeaturePresence {
+                labels: result.is_err(),
+                objects: result.is_err(),
+            };
+            let mut found = datasets
+                .into_iter()
+                .map(|dataset| (dataset, fallback))
+                .collect::<std::collections::HashMap<_, _>>();
+            if let Ok(response) = result {
+                found.extend(response.datasets);
+            }
+            placement.apply(
+                crate::app::services::placement_store::PlacementCommand::SourceFeaturePresenceLoaded(found),
+            );
+        });
+    }
+
     pub(in crate::app) fn instance_overlay_requests(self) -> Vec<ImageInstanceOverlays> {
         instance_overlay_requests(&self.resources.render_contexts().capture())
     }
