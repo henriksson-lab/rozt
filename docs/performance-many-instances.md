@@ -613,3 +613,21 @@ root, level and source revision.
 9876 now runs a server built from newvolim `7abad1e` with palace-dev at `89dd325` (the last
 Palace revision without the unfinished constant-brick work), from a separate worktree and target
 directory. 3D reaches a final frame for the v2d view on a CPU-Vulkan test server with that build.
+
+#### Deploy build recipe (while palace-dev main carries unfinished work)
+
+9876 is built from a detached worktree pair so the main checkout's palace-dev can move on:
+
+```
+git worktree add --detach /big/henriksson/cargo-target/newvolim-deploy-src <newvolim commit>
+(cd palace-dev && git worktree add --detach /big/henriksson/cargo-target/newvolim-deploy-src/palace-dev <palace commit>)
+cd /big/henriksson/cargo-target/newvolim-deploy-src
+CARGO_TARGET_DIR=/big/henriksson/cargo-target/newvolim-deploy cargo build --release -p newvolim-server
+```
+
+To move it, run `git -C <worktree> checkout --detach <commit>` in each worktree and rebuild.
+Restart 9876 with the same arguments as `scripts/serve-teresa.sh` (plus
+`--palace-gpu-cache-max-bytes 6442450944`), using the binary
+`/big/henriksson/cargo-target/newvolim-deploy/release/newvolim-server` from the repository
+directory. The UI is published as usual with `scripts/publish-teresa-ui.sh`. Current pair: newvolim
+`7abad1e`, palace-dev `89dd325`.
