@@ -1,4 +1,5 @@
 //! Measurement gating and volume views.
+use crate::app::view::pane_slot_controls::PaneSlotControls;
 use crate::app::application::session::Session;
 use crate::app::features::measurements::object_ui_state::{selected_object_id, ObjectUiState};
 #[cfg(feature = "ui-pane-gating")]
@@ -665,6 +666,7 @@ pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
                 <summary title="3D view options" aria-label="3D view options">"…"</summary>
                 <div class="pane-menu-popover">
                     <strong>"3D view"</strong>
+                    <PaneSlotControls pane=Signal::derive(move || pane_id.0)/>
                     <label title="Keep the 3D camera target at the same point as the linked slice views. Shift-dragging the 3D view turns this off.">
                         <input type="checkbox" prop:checked=move || session.resources.presentation().volume_center_locked().get()
                             on:change=move |ev| session.set_volume_center_locked(event_target_checked(&ev))/>
