@@ -1281,6 +1281,20 @@ impl Session {
                             key: key.clone(),
                             placement: *placement,
                         });
+                        placement_store.apply(crate::app::services::placement_store::PlacementCommand::RedoCleared {
+                            key: key.clone(),
+                        });
+                        if let SceneMutation::Placement { layer, .. } = &ticket.mutation {
+                            if let Some(moved) = layers.iter().find(|candidate| candidate.layer_id == *layer) {
+                                crate::app::services::app_history::record(
+                                    crate::app::services::app_history::HistoryFeature::Placement {
+                                        key: key.clone(),
+                                        instance_id: moved.instance_id.clone(),
+                                    },
+                                    format!("Place {}", moved.name),
+                                );
+                            }
+                        }
                     }
                     if completion.publish_response {
                         let held = layers

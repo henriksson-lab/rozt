@@ -30,6 +30,15 @@ pub(in crate::app) enum PlacementCommand {
         key: String,
         placement: RigidPlacement,
     },
+    /// Push the state left by a placement undo, so redo can return to it.
+    RedoRemembered {
+        key: String,
+        placement: RigidPlacement,
+    },
+    /// A new placement edit: the redo branch of `key` no longer applies.
+    RedoCleared {
+        key: String,
+    },
     PreferenceChanged {
         key: String,
         degrees: String,
@@ -65,6 +74,7 @@ pub(in crate::app) enum PlacementCommand {
 #[derive(Clone, Copy)]
 pub(in crate::app) struct PlacementDomainStore {
     undo: StoredValue<HashMap<String, Vec<RigidPlacement>>>,
+    redo: StoredValue<HashMap<String, Vec<RigidPlacement>>>,
     preferences: StoredValue<HashMap<String, (String, bool)>>,
     open: RwSignal<HashSet<String>>,
     overlay_states: RwSignal<HashMap<String, SourceOverlaySelection>>,
@@ -122,6 +132,12 @@ impl PlacementDomainStore {
             .update_value(|h| v = h.get_mut(key).and_then(Vec::pop));
         v
     }
+    pub(in crate::app) fn pop_redo(self, key: &str) -> Option<RigidPlacement> {
+        let mut v = None;
+        self.redo
+            .update_value(|h| v = h.get_mut(key).and_then(Vec::pop));
+        v
+    }
     pub(in crate::app) fn apply(self, c: PlacementCommand) {
         match c {
             PlacementCommand::RememberPlacement { key, placement } => self.undo.update_value(|h| {
@@ -130,6 +146,16 @@ impl PlacementDomainStore {
                 if history.len() > 64 {
                     history.remove(0);
                 }
+            }),
+            PlacementCommand::RedoRemembered { key, placement } => self.redo.update_value(|h| {
+                let history = h.entry(key).or_default();
+                history.push(placement);
+                if history.len() > 64 {
+                    history.remove(0);
+                }
+            }),
+            PlacementCommand::RedoCleared { key } => self.redo.update_value(|h| {
+                h.remove(&key);
             }),
             PlacementCommand::PreferenceChanged {
                 key,
@@ -182,6 +208,7 @@ impl PlacementDomainStore {
     pub fn new() -> Self {
         Self {
             undo: StoredValue::new(HashMap::new()),
+            redo: StoredValue::new(HashMap::new()),
             preferences: StoredValue::new(HashMap::new()),
             open: RwSignal::new(HashSet::new()),
             overlay_states: RwSignal::new(HashMap::new()),

@@ -63,7 +63,7 @@ fn rotate_layer(
 }
 
 /// Placement of the selected image layer, as compact ribbon groups: translation (x/y/z, units
-/// in the tooltip, applied on change), rotation menu, reset/undo, copy/paste, and an "Options"
+/// in the tooltip, applied on change), rotation menu, reset, copy/paste (undo is the ribbon bar's app-wide Undo), and an "Options"
 /// disclosure for the rarely changed rotation step and pivot. The reference layer (id 0) is fixed.
 #[component]
 pub(in crate::app) fn PlacementRibbon(
@@ -183,14 +183,6 @@ pub(in crate::app) fn PlacementRibbon(
                 <option value="flipy">"Turn over y (180°)"</option>
             </select>
             <div class="placement-actions">
-                <button class="plain-button" title="Undo the last placement change of this image" disabled=fixed
-                    on:click=move |_| {
-                        let Some(layer) = layer.get_untracked() else { return };
-                        let key = session.placement_key(&layer.instance_id);
-                        if let Some(previous) = session.resources.placement().pop_undo(&key) {
-                            session.set_image_placement(layer.layer_id, previous, false);
-                        }
-                    }>"Undo"</button>
                 <button class="plain-button" title="Identity placement (authored scale and origin are kept)" disabled=fixed
                     on:click=move |_| if let Some(layer) = layer.get_untracked() {
                         session.set_image_placement(layer.layer_id, RigidPlacement::IDENTITY, true)

@@ -231,7 +231,8 @@ impl SegmentationDomainStore {
                 self.apply_prompt(PromptCommand::Restore(value))
             }
             SegmentationCommand::PromptEdited { z, edit } => {
-                self.apply_prompt(PromptCommand::Edit { z, edit })
+                self.apply_prompt(PromptCommand::Edit { z, edit });
+                super::app_history::record(super::app_history::HistoryFeature::SamPrompt, "Edit SAM prompts");
             }
             SegmentationCommand::PromptUndo => self.apply_prompt(PromptCommand::Undo),
             SegmentationCommand::PromptRedo => self.apply_prompt(PromptCommand::Redo),
@@ -244,7 +245,8 @@ impl SegmentationDomainStore {
             SegmentationCommand::CorrectionsLoaded(value) => self.corrections.set(value),
             SegmentationCommand::CorrectionRedoLoaded(value) => self.correction_redo.set(value),
             SegmentationCommand::CorrectionAdded(value) => {
-                self.apply_corrections(|state| state.add(value))
+                self.apply_corrections(|state| state.add(value));
+                super::app_history::record(super::app_history::HistoryFeature::LabelCorrection, "Correct label");
             }
             SegmentationCommand::CorrectionUndo => self.apply_corrections(CorrectionHistory::undo),
             SegmentationCommand::CorrectionRedo => self.apply_corrections(CorrectionHistory::redo),

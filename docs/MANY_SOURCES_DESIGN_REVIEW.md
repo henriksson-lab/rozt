@@ -183,3 +183,22 @@ See `docs/performance-many-instances.md` for measurements after each step.
   (a reference/moving pair with an axial z status) is an external slab-stitching workflow's pose
   candidate, not a general ROZT format. Nothing else used it, so `Candidate` and
   `Session::import_placement` went too. Saved/shared views still carry every instance's placement.
+- Placement and deformation editing live in the Deform tab and act on the selected layer
+  (card click, the tab's layer picker, or choosing an image channel in the pick menu).
+
+### 2026-11-26: one app-wide undo/redo
+
+- The ribbon bar has one ↶ ↷ group with a history list (tooltips name the next entry, e.g.
+  "Undo Place whole organ unit 4"). Ctrl/Cmd+Z, Shift+Ctrl/Cmd+Z and Ctrl+Y use it everywhere
+  except Proofread, which keeps its own segment-map history shortcuts.
+- `AppHistory` (`services/app_history.rs`, order model `undo_order.rs`) keeps only the order of
+  `(feature, label)` entries; each feature keeps its snapshots and is stepped by delegation:
+  placement (undo and redo; redo is new), deformation/knots (undo, redo), annotations (undo
+  only, as before), SAM prompts and SAM label corrections (undo, redo). A redo replays without
+  being recorded as a new edit; the history clears when the workspace dataset changes.
+- Removed per-feature controls: Deform tab Undo/Redo, Placement Undo, Annotate ↶, SAM prompt
+  ↶ ↷ and label-correction ↶ ↷.
+- Still separate (server-side or domain-specific histories): segment-map merge/split undo and
+  redo (Proofread, label card "Undo merge"), object review "Undo gate application", the
+  deleted-object toast, vessel tracing "Undo Through". Layer order, visibility, removal and
+  channel display settings are not undoable.

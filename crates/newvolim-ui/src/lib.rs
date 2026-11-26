@@ -79,6 +79,7 @@ mod source_batching;
 pub mod tracking_lineage;
 pub mod tracking_state;
 pub mod ui_capabilities;
+pub mod undo_order;
 pub mod vessel_workspace;
 mod volume_presentation;
 pub mod workspace_presentation;

@@ -6,8 +6,8 @@ use crate::app::application::session::Session;
 use crate::app::features::deformation::{
     add_axis, add_field, current_layer_id, download_field, download_field_with_placement,
     edit_level, editable_layer, field_status, grid_levels, grid_operation, missing_axis,
-    pending_grid, pivot_is_custom, redo, refit_report, refit_rigid, reset_pivot, reset_to_file,
-    resolve_pending_grid, rotate_selection, routing, selection_count, set_selection, undo,
+    pending_grid, pivot_is_custom, refit_report, refit_rigid, reset_pivot, reset_to_file,
+    resolve_pending_grid, rotate_selection, routing, selection_count, set_selection,
     zero_field, DeformationEditor, GridOp, Routing, SelectionEdit,
 };
 use crate::app::view::ribbon::RibbonGroup;
@@ -266,11 +266,7 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                     <button class="plain-button" on:click=move |_| if let Some(id) = layer_id() { resolve_pending_grid(session, id, false) }>"Cancel"</button>
                 })}
             </RibbonGroup>
-            <RibbonGroup label="History">
-                <button class="plain-button" title="Undo (Ctrl+Z)" disabled=move || layer_id().is_none_or(|id| !editor.can_undo(session, id))
-                    on:click=move |_| act(undo)>"Undo"</button>
-                <button class="plain-button" title="Redo (Ctrl+Shift+Z)" disabled=move || layer_id().is_none_or(|id| !editor.can_redo(session, id))
-                    on:click=move |_| act(redo)>"Redo"</button>
+            <RibbonGroup label="Field file">
                 <RibbonMenu label="More" title="Reset, refit and download" disabled=no_field
                     options=move || vec![
                         entry("reset", "Reset to file", true),

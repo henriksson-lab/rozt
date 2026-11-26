@@ -307,6 +307,13 @@ button { cursor: pointer; }
 .ribbon-pan:hover { color: var(--text); border-color: var(--border-soft); }
 .ribbon-pan.active { color: #fff; background: var(--accent); border-color: var(--accent); }
 .ribbon-pan .tool-glyph { font-size: 15px; line-height: 1; }
+.undo-redo-group { display: flex; align-items: center; gap: 1px; margin-left: 4px; }
+.ribbon-undo { width: 22px; height: 24px; display: grid; place-items: center; padding: 0; color: var(--muted-light); background: none; border: 1px solid transparent; border-radius: 4px; font-size: 15px; line-height: 1; }
+.ribbon-undo:hover:not(:disabled) { color: var(--text); border-color: var(--border-soft); }
+.ribbon-undo:disabled { opacity: .35; cursor: default; }
+.undo-history-menu > summary { width: 14px; font-size: 10px; }
+.undo-history-popover { left: 0; right: auto; min-width: 200px; max-height: 60vh; overflow-y: auto; }
+.undo-history-redo, .undo-history-empty { padding: 4px 7px; color: var(--muted); font-size: 11px; font-style: italic; }
 .ribbon-tab { height: 24px; padding: 0 12px; font-size: 12px; color: var(--muted-light); background: none; border: 1px solid transparent; border-bottom: 0; border-radius: 5px 5px 0 0; cursor: pointer; }
 .ribbon-tab:hover { color: var(--text); }
 .ribbon-tab.active { color: var(--text); background: var(--panel); border-color: var(--border); position: relative; top: 1px; }
