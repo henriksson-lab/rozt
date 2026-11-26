@@ -766,6 +766,11 @@ Keys while armed: arrows translate one reference voxel in the active pane's plan
 **Pivot** also from the pane menu ("Set pivot here"), from a pasted copied-position JSON
 (`coordinateSpace: datasetPhysical`; `physicalXyz`, or `voxelXyz` of the reference image) in the
 Transform group's "paste point JSON" box, or typed in px/py/pz. Empty means the layer centre.
+Pivots are kept per layer and stored in the layer's own frame: moving or rotating the layer
+carries its pivot along (undo restores both); only the square handle, "Set pivot here" and a
+pasted point move it relative to the image. "Select for transform" keeps the layer's own pivot
+when it lies on the clicked slice, otherwise it puts the pivot at the clicked point; the active
+pane always shows the full gizmo.
 
 **3D view.** The 3D box editor's source-axis gizmo (`view/source_axis_gizmo.rs`,
 `AxisDrag`) is drawn at the pivot (or layer centre) of the armed layer: drag an arrow to
