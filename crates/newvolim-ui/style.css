@@ -175,6 +175,12 @@ button { cursor: pointer; }
 .pane .linked-cursor-ring { position: absolute; width: 12px; height: 12px; margin: -7px 0 0 -7px; border: 1px solid rgba(255, 230, 90, 0.95); border-radius: 50%; pointer-events: none; z-index: 3; }
 .pane .linked-cursor-h.off-plane, .pane .linked-cursor-v.off-plane { border-style: dashed; border-color: rgba(255, 230, 90, 0.45); }
 .pane .linked-cursor-ring.off-plane { border-style: dashed; border-color: rgba(255, 230, 90, 0.5); }
+.pane .pose-pivot { position: absolute; width: 14px; height: 14px; margin: -8px 0 0 -8px; border: 2px solid #ff4fd8; border-radius: 50%; pointer-events: none; z-index: 4; box-shadow: 0 0 0 1px rgba(0,0,0,0.6); }
+.pane .pose-pivot::before, .pane .pose-pivot::after { content: ""; position: absolute; background: #ff4fd8; left: 50%; top: 50%; }
+.pane .pose-pivot::before { width: 22px; height: 2px; margin: -1px 0 0 -11px; }
+.pane .pose-pivot::after { width: 2px; height: 22px; margin: -11px 0 0 -1px; }
+.pane .pose-pivot.off-plane { opacity: 0.5; border-style: dashed; }
+.pose-armed-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid #ff4fd8; border-radius: 10px; color: #ff9fe8; font-size: 12px; white-space: nowrap; }
 .pane.ortho { cursor: default; touch-action: none; overscroll-behavior: contain; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
 .pane .slice-image { position: absolute; display: block; image-rendering: auto; user-select: none; -webkit-user-drag: none; pointer-events: none; }
 .pane .slice-tile-layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }

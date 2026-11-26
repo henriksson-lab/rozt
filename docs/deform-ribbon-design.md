@@ -733,3 +733,50 @@ cut replans and fetches 3D boxes for every displaced layer); the portable fallba
 and the browser WebGPU 3D renderer still bind at most four layers (`LayerRenderLimits(4, 4)`,
 four static pages); a pane's warped working set beyond the decoded cache budget loads
 progressively (layers appear as they complete).
+
+## Interactive rigid pose editing in 2D (2026-11-26)
+
+User feedback: the Rotate dropdown (fixed steps about the image centre) gave too little control
+to test positions. Rigid pose editing is now direct manipulation in the 2D panes.
+
+**Arm a layer.** Right-click a 2D pane on the image, choose it in "Object at pointer", then
+"Select for transform" (or press "Arm" in the Deform tab's Transform group for the selected
+layer). The armed layer is the Deform target, so its layer card is highlighted, and the
+Transform group shows "armed ✕". The reference image cannot be armed. Esc, or ✕, disarms.
+
+**Pivot.** Pane menu "Set pivot here" (the pointer's 3D point at the pane's slice), or paste a
+copied position JSON (pane menu: "Copy position"; `coordinateSpace: datasetPhysical`,
+`physicalXyz`, or `voxelXyz` of the reference image) into the Transform group's "paste point
+JSON" box, or type px/py/pz. Empty means the image centre. A magenta ring and cross marks it in
+the 2D panes, dashed when it is off a pane's slice.
+
+**Gestures and keys** (only while a layer is armed; nothing changes otherwise):
+
+| Input | Effect |
+|---|---|
+| Ctrl+drag | translate in the pane's plane |
+| Alt+drag (or Ctrl+Alt+drag) | rotate about the pivot, about the pane normal |
+| Shift (during a drag) | ten times finer |
+| ← → ↑ ↓ | translate one reference voxel in the active pane's plane (Shift: 10) |
+| `,` `.` | rotate −/+0.5° about the active pane's normal (Shift: 2°) |
+| Esc | disarm |
+
+Plain drag still pans, the wheel still zooms, and annotation and knot tools are unchanged
+(their own modifiers apply only when no layer is armed or without Ctrl/Alt).
+
+**Preview, commit, undo.** A drag previews by replacing the layer's local transform once per
+animation frame; tiles are re-placed from resident textures, nothing is refetched. The server
+placement is committed once at pointer-up, recording the pose at drag start, so one drag is one
+step of the app-wide undo (Ctrl+Z). A burst of key nudges is committed 0.4 s after the last key
+as one step. Placements are part of the view's image instances, so saved and shared views keep
+them.
+
+**Numbers.** The Transform group shows rx/ry/rz (degrees, `R = Rz(z)·Ry(y)·Rx(x)`; entering a
+value keeps the pivot fixed) beside the Placement group's x/y/z translation.
+
+**Export.** "Copy pose" (clipboard) and "Save pose" (file `pose_<instance>.json`) write:
+`formatVersion`, `kind: "layerPlacement"`, `coordinateSpace: "datasetPhysical"`, `units`,
+`dataset`, `layerId`, `instanceId`, `name`, `sourcePath`, `rotationXyzw`, `translationXyz`,
+`eulerZyxDegrees`, `placementMatrix` (4×4, the layer's authored physical frame to dataset
+physical: `world = R·p + t`), `voxelToPhysicalMatrix` (4×4, level-0 voxel indices to dataset
+physical) and `pivotXyz`.

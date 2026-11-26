@@ -11,6 +11,7 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
     let surfaces = session.surface_controller();
     let menu = controller.menu();
     let deform_editor = use_context::<crate::app::features::deformation::DeformationEditor>();
+    let pose_tool = use_context::<crate::app::features::layer_pose::PoseTool>();
     Effect::new(move || {
         let _ = session.identity.dataset().get();
         let _ = session.identity.origin().get();
@@ -59,6 +60,34 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                                 on:click=move |_|controller.copy_position()>"Copy position"</button>
                         })}
                         {copy_feedback.map(|message|view!{<p role="status">{message}</p>})}
+                        {pose_tool.filter(|_| is_plane).map(|tool| {
+                            let pivot = state.plane_position.as_ref().map(|position| position.physical_xyz);
+                            let picked_layer = match state.hits.get(selected).map(|hit| hit.target.clone()) {
+                                Some(SceneObjectTarget::ImageChannel { layer_id, .. }) => session.resources.workspace().layers.with_untracked(|layers| {
+                                    layers.iter().find(|layer| layer.layer_id == layer_id && layer.layer_id != 0)
+                                        .map(|layer| (layer.instance_id.clone(), layer.name.clone()))
+                                }),
+                                _ => None,
+                            };
+                            view! {
+                                <div class="pose-menu-actions">
+                                    {picked_layer.map(|(instance, name)| view! {
+                                        <button type="button" class="plain-button"
+                                            title="Arm this image for interactive transform: Ctrl+drag moves, Alt+drag rotates about the pivot, arrows / , . nudge, Esc ends"
+                                            on:click=move |_| {
+                                                tool.arm(session, Some(instance.clone()));
+                                                if let Some(editor) = deform_editor { editor.set_target(Some(instance.clone())); }
+                                                session.set_ui_status(format!("Transforming {name}: Ctrl+drag move, Alt+drag rotate, arrows / , . nudge, Esc done"));
+                                                controller.close();
+                                            }>"Select for transform"</button>
+                                    })}
+                                    {pivot.map(|pivot| view! {
+                                        <button type="button" class="plain-button" title="Rotate the transformed image about this point"
+                                            on:click=move |_| { tool.set_pivot(Some(pivot)); controller.close(); }>"Set pivot here"</button>
+                                    })}
+                                </div>
+                            }
+                        })}
                     {if state.loading {view!{<p>"Finding objects…"</p>}.into_any()}
                      else if let Some(error)=state.error {view!{<p class="error">{error}</p>}.into_any()}
                      else if state.hits.is_empty() {view!{<p>{if is_plane { "No visible image channel here." } else { "No mesh or image volume here." }}</p>}.into_any()}

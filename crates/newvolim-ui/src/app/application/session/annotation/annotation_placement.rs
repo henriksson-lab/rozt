@@ -20,6 +20,18 @@ impl Session {
         pose: RigidPlacement,
         remember: bool,
     ) {
+        self.set_image_placement_since(layer_id, pose, remember.then_some(None));
+    }
+
+    /// Commit `pose`. `remember`: `None` records no undo step; `Some(None)` records the layer's
+    /// current placement; `Some(Some(previous))` records `previous` (an interactive edit whose
+    /// live preview already changed the layer locally).
+    pub(in crate::app) fn set_image_placement_since(
+        self,
+        layer_id: u64,
+        pose: RigidPlacement,
+        remember: Option<Option<RigidPlacement>>,
+    ) {
         if self.workspace_requests.identity().is_none() {
             return;
         }
@@ -38,7 +50,9 @@ impl Session {
             return;
         }
         let key = self.placement_key(&layer.instance_id);
-        let previous = effective_placement(&layer);
+        let previous = remember
+            .flatten()
+            .unwrap_or_else(|| effective_placement(&layer));
         let edit = ImageInstancePlacementEdit {
             placement: pose,
             source_revision: layer.source_revision.clone(),
@@ -49,7 +63,7 @@ impl Session {
         self.queue_scene_mutation(SceneMutation::Placement {
             layer: layer_id,
             edit,
-            remember_previous: (remember && previous != pose).then_some((key, previous)),
+            remember_previous: (remember.is_some() && previous != pose).then_some((key, previous)),
         });
     }
 }

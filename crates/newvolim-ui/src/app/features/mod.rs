@@ -6,6 +6,7 @@ pub(in crate::app) mod deformation;
 pub(in crate::app) mod deform_ribbon;
 pub(in crate::app) mod annotations;
 pub(in crate::app) mod jobs;
+pub(in crate::app) mod layer_pose;
 pub(in crate::app) mod labels;
 pub(in crate::app) mod measurements;
 pub(in crate::app) mod plates;

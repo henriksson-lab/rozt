@@ -227,6 +227,7 @@ pub fn App() -> impl IntoView {
     let session = Session::new();
     provide_context(session);
     crate::app::features::deformation::DeformationEditor::provide();
+    let pose_tool = crate::app::features::layer_pose::PoseTool::provide();
     crate::app::features::undo_history::provide(session);
     session.connect();
     window_event_listener(leptos::ev::popstate, move |_| {
@@ -287,6 +288,12 @@ pub fn App() -> impl IntoView {
     });
     window_event_listener(leptos::ev::keydown, move |ev| {
         if keyboard_event_edits_field(&ev) {
+            return;
+        }
+        if session.route.page.get_untracked() == WorkspacePage::Dataset
+            && crate::app::features::layer_pose::handle_key(session, pose_tool, &ev)
+        {
+            ev.prevent_default();
             return;
         }
         if session.route.page.get_untracked() == WorkspacePage::Dataset

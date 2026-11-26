@@ -478,11 +478,54 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             projection.viewport,
         ))
     };
+    let pane_voxel = move |at: [f64; 2]| {
+        let (h_axis, v_axis, cut_axis) = plane.axes();
+        let mut voxel = [0.0; 3];
+        voxel[h_axis] = at[0];
+        voxel[v_axis] = at[1];
+        voxel[cut_axis] = f64::from(render_cut.get_untracked()) + 0.5;
+        voxel
+    };
     let on_down = move |ev: web_sys::PointerEvent| {
         if ev.button() != 0 {
             return;
         }
         ev.prevent_default();
+        // preventDefault keeps focus where it was; a form field left focused (a ribbon select or
+        // number box) would then swallow the pane's keyboard shortcuts.
+        if let Some(active) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.active_element())
+        {
+            if matches!(active.tag_name().as_str(), "INPUT" | "SELECT" | "TEXTAREA") {
+                if let Ok(element) = active.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = element.blur();
+                }
+            }
+        }
+        if ev.ctrl_key() || ev.alt_key() {
+            if let Some((at, _)) = world_at(&ev) {
+                if crate::app::features::layer_pose::begin_drag(
+                    session,
+                    plane,
+                    pane_voxel(at),
+                    ev.pointer_id(),
+                    ev.ctrl_key(),
+                    ev.alt_key(),
+                ) {
+                    session.resources.presentation().apply(
+                        crate::app::services::presentation_store::PresentationCommand::ActivePaneChanged(pane_id.0),
+                    );
+                    if let Some(target) = ev
+                        .current_target()
+                        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    {
+                        let _ = target.set_pointer_capture(ev.pointer_id());
+                    }
+                    return;
+                }
+            }
+        }
         if let Some((at, input_viewport)) = world_at(&ev) {
             if crate::app::features::deformation::begin_drag(
                 session,
@@ -896,6 +939,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_move = move |ev: web_sys::PointerEvent| {
+        if crate::app::features::layer_pose::dragging() {
+            if let Some((at, _)) = world_at(&ev) {
+                if crate::app::features::layer_pose::drag_to(session, pane_voxel(at), ev.pointer_id(), ev.shift_key()) {
+                    return;
+                }
+            }
+        }
         if session.resources.presentation().linked_cursor().get_untracked() {
             if let Some((at, _)) = world_at(&ev) {
                 let (h_axis, v_axis, cut_axis) = plane.axes();
@@ -1047,6 +1097,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         session.set_focus(focus);
     };
     let on_up = move |ev: web_sys::PointerEvent| {
+        if crate::app::features::layer_pose::end_drag(session, ev.pointer_id()) {
+            return;
+        }
         if crate::app::features::deformation::end_drag(session, ev.pointer_id()) {
             return;
         }
@@ -1317,6 +1370,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_cancel = move |ev: web_sys::PointerEvent| {
+        let _ = crate::app::features::layer_pose::end_drag(session, ev.pointer_id());
         crate::app::features::deformation::cancel_drag(session);
         if !gestures.cancel(ev.pointer_id()) {
             return;
@@ -1638,6 +1692,21 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     <div class="linked-cursor-v" class:off-plane=!on_plane style=format!("left:{x:.1}px")></div>
                     <div class="linked-cursor-ring" class:off-plane=!on_plane style=format!("left:{x:.1}px;top:{y:.1}px")
                         title=if on_plane { "Linked cursor (in this plane)" } else { "Linked cursor (off this plane)" }></div>
+                })
+            }}
+            {move || {
+                // Pose pivot of the layer armed for transform.
+                let tool = use_context::<crate::app::features::layer_pose::PoseTool>()?;
+                tool.target().get()?;
+                let pivot = tool.pivot().get()?;
+                let _ = session.resources.workspace().layers.get();
+                let viewport = projection()?.viewport;
+                let (at, on_plane) = crate::app::features::layer_pose::pivot_in_pane(session, pivot, plane, render_cut.get())?;
+                let [x, y] = viewport.voxel_to_screen(at);
+                let [width, height] = viewport.pane_size;
+                (x >= 0.0 && y >= 0.0 && x <= width && y <= height).then(|| view! {
+                    <div class="pose-pivot" class:off-plane=!on_plane style=format!("left:{x:.1}px;top:{y:.1}px")
+                        title=if on_plane { "Transform pivot" } else { "Transform pivot (off this plane)" }></div>
                 })
             }}
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
