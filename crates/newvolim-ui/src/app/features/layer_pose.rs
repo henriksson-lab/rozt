@@ -50,8 +50,9 @@ struct PoseDrag {
 pub(in crate::app) struct PoseTool {
     /// Instance armed for interactive transform.
     target: RwSignal<Option<String>>,
-    /// Pivot in dataset physical (scene world) coordinates.
-    pivot: RwSignal<Option<[f64; 3]>>,
+    /// Pivots per image instance, in dataset physical (scene world) coordinates. A layer
+    /// without one rotates about its own centre.
+    pivots: RwSignal<PivotBook>,
     drag: StoredValue<Option<PoseDrag>>,
     /// Pose to preview on the next animation frame (coalesced pointer moves).
     pending_preview: StoredValue<Option<(u64, RigidPlacement)>>,
@@ -71,7 +72,7 @@ impl PoseTool {
     pub(in crate::app) fn provide() -> Self {
         let tool = Self {
             target: RwSignal::new(None),
-            pivot: RwSignal::new(None),
+            pivots: RwSignal::new(PivotBook::default()),
             drag: StoredValue::new(None),
             pending_preview: StoredValue::new(None),
             preview_scheduled: StoredValue::new(false),
@@ -111,12 +112,33 @@ impl PoseTool {
         self.target.get_untracked().is_some()
     }
 
-    pub(in crate::app) fn pivot(self) -> ReadSignal<Option<[f64; 3]>> {
-        self.pivot.read_only()
+    /// The explicit pivot of `instance` (tracked).
+    pub(in crate::app) fn pivot_of(self, instance: &str) -> Option<[f64; 3]> {
+        self.pivots.with(|book| book.get(instance))
     }
 
-    pub(in crate::app) fn set_pivot(self, pivot: Option<[f64; 3]>) {
-        self.pivot.set(pivot.filter(|p| p.iter().all(|v| v.is_finite())));
+    pub(in crate::app) fn pivot_of_untracked(self, instance: &str) -> Option<[f64; 3]> {
+        self.pivots.with_untracked(|book| book.get(instance))
+    }
+
+    /// The explicit pivot of the armed layer (tracked).
+    pub(in crate::app) fn armed_pivot(self) -> Option<[f64; 3]> {
+        let instance = self.target.get()?;
+        self.pivot_of(&instance)
+    }
+
+    /// Set (or clear) the pivot of `instance`.
+    pub(in crate::app) fn set_pivot_of(self, instance: &str, pivot: Option<[f64; 3]>) {
+        self.pivots.update(|book| book.set(instance, pivot));
+    }
+
+    /// Set (or clear) the pivot of the armed layer. Returns false when no layer is armed.
+    pub(in crate::app) fn set_armed_pivot(self, pivot: Option<[f64; 3]>) -> bool {
+        let Some(instance) = self.target.get_untracked() else {
+            return false;
+        };
+        self.set_pivot_of(&instance, pivot);
+        true
     }
 
     /// Arm `instance` (or disarm with `None`). The reference image cannot be armed.
@@ -127,8 +149,14 @@ impl PoseTool {
                 return;
             }
         }
+        // Nothing of the previous target carries over: its key burst is committed onto its own
+        // layer, and drag, preview, readout and hover state are dropped. Pivots are per layer.
         self.flush_nudges(session);
         self.drag.set_value(None);
+        self.pending_preview.set_value(None);
+        self.readout.set(None);
+        self.active_mode.set(None);
+        self.hover.set(None);
         self.target.set(instance);
     }
 
@@ -182,8 +210,11 @@ pub(in crate::app) fn layer_centre(layer: &LayerChannelSummary) -> [f64; 3] {
 }
 
 fn pivot_for(tool: PoseTool, layer: &LayerChannelSummary) -> [f64; 3] {
-    tool.pivot.get_untracked().unwrap_or_else(|| layer_centre(layer))
+    tool.pivot_of_untracked(&layer.instance_id)
+        .unwrap_or_else(|| layer_centre(layer))
 }
+
+use crate::pose_pivots::PivotBook;
 
 /// Sign of a positive (h -> v) in-plane rotation about the world cut axis (right-handed).
 fn normal_sign(plane: Plane) -> f64 {
@@ -279,7 +310,7 @@ pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plan
             .cloned()
     })?;
     let (h, v, c) = plane.axes();
-    match tool.pivot.get() {
+    match tool.pivot_of(&layer.instance_id) {
         Some(pivot) => {
             let voxel = world_to_voxel(session, pivot)?;
             Some(([voxel[h], voxel[v]], voxel[c].floor() == f64::from(cut)))
@@ -294,7 +325,7 @@ pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plan
 /// The pivot a drag in `plane` at `cut` uses: the explicit pivot, or the layer centre
 /// projected onto the pane's slice.
 fn effective_pivot(session: Session, tool: PoseTool, layer: &LayerChannelSummary, plane: Plane, cut: u32) -> Option<[f64; 3]> {
-    if let Some(pivot) = tool.pivot.get_untracked() {
+    if let Some(pivot) = tool.pivot_of_untracked(&layer.instance_id) {
         return Some(pivot);
     }
     let mut voxel = world_to_voxel(session, layer_centre(layer))?;
@@ -368,7 +399,7 @@ pub(in crate::app) fn drag_to(session: Session, tool: PoseTool, at_voxel: [f64; 
     let (next, readout) = match drag.mode {
         PoseDragMode::Pivot => {
             let pivot = std::array::from_fn(|d| drag.pivot[d] + delta[d]);
-            tool.set_pivot(Some(pivot));
+            tool.set_armed_pivot(Some(pivot));
             tool.readout.set(Some((drag.pane, "pivot".to_owned())));
             return true;
         }
@@ -638,7 +669,7 @@ pub(in crate::app) fn pose_json(session: Session, layer: &LayerChannelSummary) -
         "placementMatrixNote": "maps the layer's authored physical coordinates (OME-Zarr scale and translation applied) to dataset physical: world = R * p + t",
         "voxelToPhysicalMatrix": voxel_matrix,
         "voxelToPhysicalNote": "maps level-0 voxel indices (x, y, z) of this layer to dataset physical",
-        "pivotXyz": tool.and_then(|tool| tool.pivot.get_untracked()),
+        "pivotXyz": tool.and_then(|tool| tool.pivot_of_untracked(&layer.instance_id)),
     }))
     .unwrap_or_default()
 }
@@ -678,7 +709,7 @@ pub(in crate::app) fn volume_gizmo_state(session: Session, tool: PoseTool) -> Op
             .find(|layer| layer.instance_id == instance && layer.layer_id != 0)
             .cloned()
     })?;
-    let point = tool.pivot.get().unwrap_or_else(|| layer_centre(&layer));
+    let point = tool.pivot_of(&layer.instance_id).unwrap_or_else(|| layer_centre(&layer));
     Some((layer, point))
 }
 
@@ -704,3 +735,4 @@ pub(in crate::app) fn volume_translate(
         session.set_image_placement_since(layer_id, next, None);
     }
 }
+

@@ -80,6 +80,8 @@ pub mod tracking_lineage;
 pub mod tracking_state;
 pub mod ui_capabilities;
 pub mod undo_order;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) mod pose_pivots;
 pub mod vessel_workspace;
 mod volume_presentation;
 pub mod workspace_presentation;

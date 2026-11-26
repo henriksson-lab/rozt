@@ -161,29 +161,33 @@ pub(in crate::app) fn PlacementRibbon(
     };
     let pivot_value = move |axis: usize| {
         pose_tool
-            .and_then(|tool| tool.pivot().get())
+            .zip(layer.with(|layer| layer.as_ref().map(|layer| layer.instance_id.clone())))
+            .and_then(|(tool, instance)| tool.pivot_of(&instance))
             .map(|pivot| format!("{:.2}", pivot[axis]))
             .unwrap_or_default()
     };
     let set_pivot_axis = move |axis: usize, text: String| {
         let Some(tool) = pose_tool else { return };
+        let Some(instance) = layer.with_untracked(|layer| layer.as_ref().map(|layer| layer.instance_id.clone())) else {
+            return;
+        };
         let text = text.trim().to_owned();
         if text.is_empty() {
-            tool.set_pivot(None);
+            tool.set_pivot_of(&instance, None);
             return;
         }
         let Ok(value) = text.parse::<f64>() else {
             session.fail("Pivot must be a finite number");
             return;
         };
-        let mut pivot = tool.pivot().get_untracked().unwrap_or_else(|| {
+        let mut pivot = tool.pivot_of_untracked(&instance).unwrap_or_else(|| {
             layer
                 .get_untracked()
                 .map(|layer| crate::app::features::layer_pose::layer_centre(&layer))
                 .unwrap_or([0.; 3])
         });
         pivot[axis] = value;
-        tool.set_pivot(Some(pivot));
+        tool.set_pivot_of(&instance, Some(pivot));
     };
     let armed = move || {
         let armed = pose_tool.and_then(|tool| tool.target().get());
@@ -238,7 +242,10 @@ pub(in crate::app) fn PlacementRibbon(
                         input.set_value("");
                         if text.trim().is_empty() { return; }
                         match crate::app::features::layer_pose::parse_point(session, &text) {
-                            Ok(point) => if let Some(tool) = pose_tool { tool.set_pivot(Some(point)); session.set_ui_status("Pivot set from point"); },
+                            Ok(point) => if let (Some(tool), Some(instance)) = (pose_tool, layer.with_untracked(|layer| layer.as_ref().map(|layer| layer.instance_id.clone()))) {
+                                tool.set_pivot_of(&instance, Some(point));
+                                session.set_ui_status("Pivot set from point");
+                            },
                             Err(message) => session.fail(message),
                         }
                     }/>

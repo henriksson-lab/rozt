@@ -69,6 +69,7 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                                 }),
                                 _ => None,
                             };
+                            let picked_instance = picked_layer.as_ref().map(|(instance, _)| instance.clone());
                             view! {
                                 <div class="pose-menu-actions">
                                     {picked_layer.map(|(instance, name)| view! {
@@ -81,9 +82,14 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                                                 controller.close();
                                             }>"Select for transform"</button>
                                     })}
-                                    {pivot.map(|pivot| view! {
-                                        <button type="button" class="plain-button" title="Rotate the transformed image about this point"
-                                            on:click=move |_| { tool.set_pivot(Some(pivot)); controller.close(); }>"Set pivot here"</button>
+                                    {pivot.map(|pivot| {
+                                        // The armed layer's pivot; without an armed layer, the picked image's.
+                                        let owner = tool.target().get_untracked()
+                                            .or_else(|| picked_instance.clone());
+                                        owner.map(|owner| view! {
+                                            <button type="button" class="plain-button" title="Rotate the transformed image about this point"
+                                                on:click=move |_| { tool.set_pivot_of(&owner, Some(pivot)); controller.close(); }>"Set pivot here"</button>
+                                        })
                                     })}
                                 </div>
                             }
