@@ -91,6 +91,10 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
   displacement bound instead of whole chunks.
 - Coarse-first acquisition across instances: a coarse level for the whole viewport first, then
   refinement ordered by screen area and distance to focus, independent of instance order.
+  Evaluated 2026-11-26 and skipped for now: with occupancy, identity fields and the level-source
+  cache, the 23- and 41-instance views fetch ~60 small requests and complete all 2D panes in
+  3-9 s, with the first chunks requested ~2 s after navigation (after layer restore). A coarse
+  pass would add requests without a visible gain.
 - A scene of peer sources: no primary-owned session, no 32-channel cap, layers added and removed
   without rebuilding the session.
 - A shared sparse brick atlas for 3D: one page table over all sources' non-empty bricks, so the
