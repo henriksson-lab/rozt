@@ -515,6 +515,14 @@ button { cursor: pointer; }
 .section-card-header h3 { flex: 1; min-width: 0; margin: 0; }
 .compact-button { padding: 3px 6px; font-size: 11px; }
 .image-layer-card { padding: 4px; }
+.image-layer-card.selected-layer { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.layer-channels > summary { cursor: pointer; color: var(--muted-light); font-size: 10px; }
+.placement-axes { display: flex; gap: 3px; }
+.placement-axes .ribbon-number input { width: 58px; }
+.placement-actions { display: grid; grid-template-columns: repeat(2, auto); gap: 1px 3px; }
+.placement-actions .plain-button { padding: 1px 5px; font-size: 11px; }
+.placement-options-popover { top: auto; bottom: 23px; min-width: 210px; display: grid; gap: 4px; padding: 6px; }
+.placement-options-popover .ribbon-check { white-space: normal; }
 .image-layer-content { margin-top: 2px; }
 .image-placement { margin: 2px 0 4px; padding: 2px 3px; border: 1px solid var(--border); border-radius: 4px; }
 .image-placement summary { cursor: pointer; color: var(--muted-light); font-size: 10px; }

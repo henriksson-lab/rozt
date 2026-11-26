@@ -1694,28 +1694,6 @@ fn download_text(name: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One-line field summary for a layer card; the tools live in the Deform ribbon tab.
-#[component]
-pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl IntoView {
-    let session = expect_context::<Session>();
-    let Some(editor) = use_context::<DeformationEditor>() else {
-        return ().into_any();
-    };
-    let instance_id = StoredValue::new(layer.instance_id.clone());
-    view! {
-        <div class="deformation-summary hint">
-            {move || field_status(session, editor, &instance_id.get_value()).map(|status| status.into_view())}
-            " "
-            <button class="plain-button" title="Edit this layer's displacement in the Deform ribbon tab"
-                on:click=move |_| {
-                    editor.set_target(Some(instance_id.get_value()));
-                    editor.request_open();
-                }>"Open Deform tab"</button>
-        </div>
-    }
-    .into_any()
-}
-
 /// Live status of one instance's field: grid, spacing, max |c|, fold bound, clamp or excess.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct FieldStatus {

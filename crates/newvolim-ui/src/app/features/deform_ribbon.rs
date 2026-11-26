@@ -55,9 +55,10 @@ fn check(on: bool, text: &str) -> String {
     format!("{} {text}", if on { "✓" } else { "\u{2003}" })
 }
 
-/// Instance id of the layer the Deform tools act on: the explicit target if it still exists,
-/// otherwise the first visible displaced layer.
-fn active_instance(session: Session, editor: DeformationEditor) -> Option<String> {
+/// Instance id of the selected image layer, which the Deform tools act on: the explicit target
+/// (set by clicking a layer card or choosing it here) if it still exists, otherwise the first
+/// visible displaced layer, otherwise the first layer.
+pub(in crate::app) fn active_instance(session: Session, editor: DeformationEditor) -> Option<String> {
     let target = editor.target();
     session.resources.workspace().layers.with(|layers| {
         target
@@ -65,6 +66,7 @@ fn active_instance(session: Session, editor: DeformationEditor) -> Option<String
             .filter(|target| layers.iter().any(|layer| layer.instance_id == *target))
             .map(str::to_owned)
             .or_else(|| editable_layer(layers, None).map(|layer| layer.instance_id.clone()))
+            .or_else(|| layers.first().map(|layer| layer.instance_id.clone()))
     })
 }
 
@@ -98,8 +100,8 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
         // `display: contents` keeps the ribbon groups laid out as direct children of the ribbon
         // body while giving tests and styles one container for the Deform controls.
         <div class="deformation-controls deform-ribbon" style="display: contents">
-            <RibbonGroup label="Layer">
-                <select aria-label="Layer to deform" style="max-width:15em" on:change=move |ev| {
+            <RibbonGroup label="Selected layer">
+                <select class="deform-layer-select" aria-label="Layer to deform" title="Image layer the Deform tools act on (click a layer card to select it)" style="max-width:15em" on:change=move |ev| {
                     let value = event_target_value(&ev);
                     editor.set_target((!value.is_empty()).then_some(value));
                 }>
@@ -121,6 +123,7 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                         disabled=move || session.readonly() on:click=move |_| act(add_field)>"Add field"</button>
                 })}
             </RibbonGroup>
+            <crate::app::features::annotations::placement::PlacementRibbon instance=Signal::derive(instance)/>
             <RibbonGroup label="Edit">
                 <label class="ribbon-check" title="Show knot handles and edit them. Click selects (Shift adds, Ctrl toggles), drag a knot moves the selection, drag on empty space draws a selection rectangle, A = all, Alt+A or Esc = none, G / R = move / rotate, Ctrl+Z = undo">
                     <input type="checkbox" aria-label="Edit knots"

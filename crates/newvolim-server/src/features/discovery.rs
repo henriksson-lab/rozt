@@ -1174,6 +1174,36 @@ fn read_label_properties(root: &Path) -> HashMap<u64, AtlasEntry> {
 }
 
 #[cfg(test)]
+mod source_presence_tests {
+    use super::source_presence;
+
+    #[test]
+    fn presence_lists_labels_and_object_tables_but_not_hidden_or_measurement_tables() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(source_presence(root.path()), (false, false));
+        std::fs::create_dir_all(root.path().join("labels/.staging")).unwrap();
+        std::fs::create_dir_all(root.path().join("tables/.partial")).unwrap();
+        std::fs::write(root.path().join("tables/.partial/table.csv"), "x\n").unwrap();
+        assert_eq!(source_presence(root.path()), (false, false));
+        let measured = root.path().join("tables/measured");
+        std::fs::create_dir_all(&measured).unwrap();
+        std::fs::write(measured.join("table.csv"), "label,area\n1,2\n").unwrap();
+        std::fs::write(
+            measured.join("zarr.json"),
+            r#"{"attributes":{"rozt_features":{"label":"cells"}}}"#,
+        )
+        .unwrap();
+        let (_, objects) = source_presence(root.path());
+        if super::measurement_binding(&measured).is_ok_and(|binding| binding.is_some()) {
+            assert!(!objects, "measurement-only tables are not object tables");
+        }
+        std::fs::create_dir_all(root.path().join("labels/cells")).unwrap();
+        std::fs::write(root.path().join("tables/objects.csv"), "x,y,z\n1,2,3\n").unwrap();
+        assert_eq!(source_presence(root.path()), (true, true));
+    }
+}
+
+#[cfg(test)]
 mod image_label_metadata_tests {
     use super::{read_label_colors, read_label_properties};
     use serde_json::json;
