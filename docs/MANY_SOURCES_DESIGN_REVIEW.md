@@ -82,19 +82,19 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
    payload is small) and warp decode/crop in the worker (identity fields no longer take the warp
    path).
 
-### Phase 2 (design only; not implemented)
+### Phase 2
 
-- A content-addressed, stateless `GET` chunk route keyed by (dataset, publication-independent
-  content revision, level, channel, chunk), without layer instance or view session, so bytes are
-  shared across instances, tabs and HTTP caches. Implemented for 2D plain tiles (branch
-  `content-chunk-get-route`):
-  `GET /v1/datasets/{canonical id}/content/{metadata revision}/source-chunks/{level}/{channel}/{array timepoint}/{plane}/{cut}?chunks=x.y.z_…`
+- A content-addressed, stateless `GET` chunk route keyed by (dataset, source revision, level,
+  channel, chunk), without layer instance or view session, so bytes are shared across
+  instances, tabs and HTTP caches. Implemented for 2D plain tiles (merged in `8e2e2e3`):
+  `GET /v1/datasets/{canonical id}/content/{revision}/source-chunks/{level}/{channel}/{array timepoint}/{plane}/{cut}?chunks=x.y.z_…`
   (or `regions=x.y.z.u.v.w.h_…`), at most 64 entries in canonical ascending order, the same RZC1
   reply as `source-chunks`, `Cache-Control: private, max-age=31536000, immutable`, a strong ETag
   and 304 on `If-None-Match`; a stale revision is 409. The source plan carries each layer's
-  `arrayTimepoint`; plans without it keep the POST. The revision is the Zarr metadata hash only,
-  so an in-place rewrite of chunk bytes that leaves every metadata file unchanged is not
-  detected by browser caches. `/chunks` (3D, warp) is unchanged.
+  `arrayTimepoint`; plans without it keep the POST. The revision token is the full source
+  revision (`dataset-vN.zarr-metadata-sha256:…`): an in-place rewrite of chunk bytes republishes
+  the dataset (new counter), so immutable browser caches cannot serve stale pixels; counters are
+  stable across restarts since `54dc24a`. `/chunks` (3D, warp) is unchanged.
 - Plane-thick sub-box fetches for the warp path: request the voxel box around the cut plus the
   displacement bound instead of whole chunks.
 - Coarse-first acquisition across instances: a coarse level for the whole viewport first, then

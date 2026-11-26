@@ -1504,9 +1504,9 @@ declare_transport_route!(PortableSourceChunks, Post,
         access = AccessClass::Read, request_content = WireContentType::Json,
         response_content = WireContentType::Binary("application/octet-stream"));
 /// Content address of a batch of source-plane chunks: the canonical dataset ID, the dataset's
-/// publication-independent content revision ([`newvolim_protocol::source_content_revision`]),
+/// URL-safe source revision ([`newvolim_protocol::source_content_revision`]),
 /// pyramid level, source channel, the index on the array's own T axis, plane and source-level cut.
-/// Nothing names a view session, layer instance or publication counter.
+/// Nothing names a view session or layer instance.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DatasetSourceContentChunksPath {

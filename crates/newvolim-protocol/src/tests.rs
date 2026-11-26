@@ -957,17 +957,19 @@ fn content_chunk_keys_are_canonical_and_round_trip() {
 }
 
 #[test]
-fn content_revision_ignores_the_publication_counter() {
+fn content_revision_keeps_the_publication_counter() {
     let digest = "zarr-metadata-sha256:0123abcd";
     assert_eq!(
         source_content_revision(&format!("dataset-v1;{digest}")),
-        digest
+        format!("dataset-v1.{digest}")
     );
-    assert_eq!(
+    assert_ne!(
         source_content_revision(&format!("dataset-v7;{digest}")),
-        digest
+        source_content_revision(&format!("dataset-v1;{digest}"))
     );
-    assert_eq!(source_content_revision(digest), digest);
+    assert!(is_content_revision_token(&source_content_revision(&format!(
+        "dataset-v7;{digest}"
+    ))));
     assert!(is_content_revision_token(digest));
     assert!(!is_content_revision_token(""));
     assert!(!is_content_revision_token("a/b"));

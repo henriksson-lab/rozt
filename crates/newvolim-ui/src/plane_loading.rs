@@ -414,12 +414,12 @@ impl ContentGroupKey {
     pub(crate) fn of(request: &RawChunkRequest) -> Option<Self> {
         let source = &request.source.source;
         let content_revision = newvolim_protocol::source_content_revision(&source.source_revision);
-        if !newvolim_protocol::is_content_revision_token(content_revision) {
+        if !newvolim_protocol::is_content_revision_token(&content_revision) {
             return None;
         }
         Some(Self {
             dataset_id: source.dataset_id.as_str().to_owned(),
-            content_revision: content_revision.to_owned(),
+            content_revision,
             level: request.source.level,
             source_index: request.source.source_index,
             array_timepoint: request.array_timepoint?,
@@ -1422,14 +1422,17 @@ mod tests {
     }
 
     #[test]
-    fn content_addresses_ignore_instance_publication_and_view() {
+    fn content_addresses_ignore_instance_and_view_but_not_publication() {
         let one = ContentGroupKey::of(&content_request("base", 1, [0, 0, 0], None, 0.0)).unwrap();
-        let two = ContentGroupKey::of(&content_request("copy", 7, [0, 0, 0], None, 0.0)).unwrap();
+        let two = ContentGroupKey::of(&content_request("copy", 1, [0, 0, 0], None, 0.0)).unwrap();
         assert_eq!(one, two);
-        assert_eq!(one.content_revision, "zarr-metadata-sha256:abc123");
+        let republished =
+            ContentGroupKey::of(&content_request("copy", 7, [0, 0, 0], None, 0.0)).unwrap();
+        assert_ne!(one, republished);
+        assert_eq!(one.content_revision, "dataset-v1.zarr-metadata-sha256:abc123");
         let path = one.path();
         assert_eq!(path.dataset, "image");
-        assert_eq!(path.revision, "zarr-metadata-sha256:abc123");
+        assert_eq!(path.revision, "dataset-v1.zarr-metadata-sha256:abc123");
         assert_eq!((path.level, path.channel, path.timepoint), (0, 0, 0));
         assert_eq!((path.plane.as_str(), path.cut), ("xy", 1));
         // Without the plan's array timepoint (an older server) the session route remains.

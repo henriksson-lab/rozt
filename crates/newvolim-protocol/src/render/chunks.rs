@@ -225,13 +225,13 @@ pub fn decode_source_chunks_binary(
 /// URLs short and make a batch likely to recur verbatim across panes, instances and tabs.
 pub const MAX_CONTENT_CHUNKS_PER_GET: usize = 64;
 
-/// The publication-independent part of a server source revision. Server revisions read
-/// `dataset-v{publication};{metadata revision}`; only the metadata revision identifies pixels, so
-/// it alone keys content-addressed URLs. A revision without `;` is returned whole.
-pub fn source_content_revision(source_revision: &str) -> &str {
-    source_revision
-        .rsplit_once(';')
-        .map_or(source_revision, |(_, content)| content)
+/// The URL token of a server source revision (`dataset-v{publication};{metadata revision}`), with
+/// `;` replaced by `.`. The publication counter stays in the key: jobs may rewrite an array in
+/// place without changing its metadata, and such a rewrite republishes the dataset (a new
+/// counter), so immutable cached bytes can never outlive it. Counters are stable across server
+/// restarts, so this still shares bytes across tabs and instances of one publication.
+pub fn source_content_revision(source_revision: &str) -> String {
+    source_revision.replace(';', ".")
 }
 
 /// Whether a content revision can appear verbatim in a URL path segment and is plausibly a digest

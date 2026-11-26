@@ -4624,9 +4624,9 @@ async fn content_chunk_route_serves_session_route_bytes_with_immutable_caching()
     let state = content_chunk_test_state(&root);
     let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
     let source_revision = state.sessions.revision_for("A", &root).unwrap();
-    let revision = source_content_revision(&source_revision).to_owned();
+    let revision = source_content_revision(&source_revision);
     assert!(source_revision.starts_with("dataset-v"));
-    assert!(revision.starts_with("zarr-metadata-sha256:"));
+    assert!(revision.starts_with("dataset-v") && revision.contains(".zarr-metadata-sha256:"));
     // The router with a page directory, so the server-wide API cache policy is in force.
     let pages = tempfile::tempdir().unwrap();
     let app = app_router(state.clone(), Vec::new(), Some(pages.path().to_path_buf()));
@@ -4818,7 +4818,7 @@ async fn content_chunk_route_rejects_stale_revisions_aliases_and_bad_keys() {
     let state = content_chunk_test_state(&root);
     let dataset = dataset_identity::stable_dataset_id(&root).unwrap();
     let source_revision = state.sessions.revision_for("A", &root).unwrap();
-    let revision = source_content_revision(&source_revision).to_owned();
+    let revision = source_content_revision(&source_revision);
     let app = app_router(state.clone(), Vec::new(), None);
     let get = |uri: String| {
         let app = app.clone();
@@ -4886,7 +4886,7 @@ async fn content_chunk_route_rejects_stale_revisions_aliases_and_bad_keys() {
     );
     let republished = state.sessions.revision_for("A", &root).unwrap();
     let current = endpoints::DatasetSourceContentChunksPath {
-        revision: source_content_revision(&republished).to_owned(),
+        revision: source_content_revision(&republished),
         ..base.clone()
     };
     assert_eq!(

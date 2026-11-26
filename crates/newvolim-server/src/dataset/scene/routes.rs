@@ -314,7 +314,7 @@ pub(crate) async fn browser_source_content_chunks(
             })?
             .map_err(|message| CanonicalApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message))?
     };
-    let content_revision = newvolim_protocol::source_content_revision(&source_revision).to_owned();
+    let content_revision = newvolim_protocol::source_content_revision(&source_revision);
     if content_revision != path.revision {
         return Err(CanonicalApiError::new(
             StatusCode::CONFLICT,
