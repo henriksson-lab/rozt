@@ -540,6 +540,9 @@ button { cursor: pointer; }
 .placement-axes .ribbon-number input { width: 58px; }
 .placement-actions { display: grid; grid-template-columns: repeat(2, auto); gap: 1px 3px; }
 .placement-actions .plain-button { padding: 1px 5px; font-size: 11px; }
+.saved-views-popover { min-width: 260px; max-width: 360px; max-height: 60vh; overflow: auto; padding: 6px; z-index: 2000; }
+.saved-views-popover button { width: auto; }
+.saved-views-popover .movie-list-row button.movie-open { flex: 1; text-align: left; }
 .placement-options-popover { top: auto; bottom: 23px; min-width: 210px; display: grid; gap: 4px; padding: 6px; }
 .placement-options-popover .ribbon-check { white-space: normal; }
 .image-layer-content { margin-top: 2px; }

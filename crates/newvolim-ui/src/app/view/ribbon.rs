@@ -395,11 +395,12 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                 "Linked cursor"
             </label>
         </RibbonGroup>
+        <super::sidebar_saved_views::BookmarkRibbon/>
         <div class="ribbon-group active-pane-group"><div class="ribbon-group-body">
             <PaneSlotControls
                 pane=Signal::derive(move || session.resources.presentation().active_pane().get())
                 compact=true/>
-            <button class="tool-button" title="Previous plane bookmark ([)"
+            <button class="tool-button" title="Previous plane bookmark of this view ([); saved views are under Saved views"
                 on:click=move |_| super::pane_slot_controls::step_plane_bookmark(session, -1)>"◀"</button>
             <button class="tool-button" title="Next plane bookmark (])"
                 on:click=move |_| super::pane_slot_controls::step_plane_bookmark(session, 1)>"▶"</button>

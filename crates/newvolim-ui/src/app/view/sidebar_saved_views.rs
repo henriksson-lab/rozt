@@ -32,49 +32,56 @@ use newvolim_scene::authoring;
 use newvolim_scene::authoring::AnnotationRole;
 use wasm_bindgen::prelude::*;
 
+/// Saved views in the View ribbon: Share and Save as buttons, the saved views and shared
+/// links in a popover. (Plane bookmarks, which only move panes, stay in the active-pane group.)
 #[component]
-pub(super) fn BookmarkControls() -> impl IntoView {
+pub(in crate::app) fn BookmarkRibbon() -> impl IntoView {
     let session = expect_context::<Session>();
-    let expanded = RwSignal::new(false);
+    let popover_style = RwSignal::new(String::new());
     view! {
-        <div class="layer-block bookmark-controls">
-            <div class="card-header section-card-header">
-                <button class="card-disclosure" aria-label="Show or hide bookmarks" aria-expanded=move||expanded.get().to_string()
-                    on:click=move |_|expanded.update(|value| *value = !*value)>{move||if expanded.get(){"▼"}else{"▶"}}</button>
-                <h3>"Bookmarks"</h3>
-                <button class="plain-button compact-button" title="Create a link to the current view" on:click=move |_|session.share_current_view()>"Share"</button>
-                <button class="plain-button compact-button" on:click=move |_|{
-                    if let Ok(Some(name))=window().prompt_with_message_and_default("Bookmark name","View") {
-                        let name=name.trim(); if !name.is_empty(){session.create_bookmark(name.into())}
-                    }
-                }>"Save"</button>
-            </div>
-            <Show when=move||expanded.get()>
-                <Show when=move||!session.resources.presentation().bookmarks().get().is_empty() fallback=||view!{<div class="hint">"No saved views."</div>}>
-                    <div class="movie-list">
-                        {move||session.resources.presentation().bookmarks().get().into_iter().map(|bookmark|{
-                            let open_id=bookmark.id.clone(); let update_enabled_id=bookmark.id.clone(); let update_id=bookmark.id.clone(); let share_id=bookmark.id.clone(); let delete_id=bookmark.id.clone(); let selected_id=bookmark.id.clone();
-                            view!{<div class="movie-list-row" class:selected=move||session.resources.presentation().active_bookmark().get().is_some_and(|v|v.id==selected_id)>
-                                <button class="plain-button movie-open" on:click=move |_|session.open_bookmark(open_id.clone())><span>{bookmark.name}</span></button>
-                                <button class="icon-button" title="Replace with current view" disabled=move||!session.resources.presentation().active_bookmark().get().is_some_and(|v|v.id==update_enabled_id) on:click=move |_|session.update_bookmark_from_current(update_id.clone())>"↻"</button>
-                                <button class="icon-button" title="Create shared link" on:click=move |_|session.share_bookmark(share_id.clone())>"↗"</button>
-                                <button class="icon-button" title="Delete bookmark" on:click=move |_|if window().confirm_with_message("Delete this bookmark?").unwrap_or(false){session.delete_bookmark(delete_id.clone())}>"×"</button>
+        <crate::app::view::ribbon::RibbonGroup label="Saved views">
+            <button class="plain-button" title="Create a link to the current view" on:click=move |_|session.share_current_view()>"Share"</button>
+            <button class="plain-button" title="Save the current view as a bookmark" on:click=move |_|{
+                if let Ok(Some(name))=window().prompt_with_message_and_default("Bookmark name","View") {
+                    let name=name.trim(); if !name.is_empty(){session.create_bookmark(name.into())}
+                }
+            }>"Save"</button>
+            <details class="card-menu saved-views-menu"
+                on:toggle=move |ev| {
+                    // The ribbon body clips overflow; the popover is fixed under its button.
+                    let details = event_target::<web_sys::HtmlElement>(&ev);
+                    let rect = details.get_bounding_client_rect();
+                    popover_style.set(format!("position:fixed;left:{:.0}px;top:{:.0}px;right:auto", rect.left(), rect.bottom() + 2.0));
+                }>
+                <summary title="Saved views and shared links" style="width:auto;padding:0 6px;font-size:12px">
+                    {move || format!("Views ({}) ▾", session.resources.presentation().bookmarks().get().len())}</summary>
+                <div class="card-menu-popover saved-views-popover" style=move || popover_style.get()>
+                    <Show when=move||!session.resources.presentation().bookmarks().get().is_empty() fallback=||view!{<div class="hint">"No saved views."</div>}>
+                        <div class="movie-list">
+                            {move||session.resources.presentation().bookmarks().get().into_iter().map(|bookmark|{
+                                let open_id=bookmark.id.clone(); let update_enabled_id=bookmark.id.clone(); let update_id=bookmark.id.clone(); let share_id=bookmark.id.clone(); let delete_id=bookmark.id.clone(); let selected_id=bookmark.id.clone();
+                                view!{<div class="movie-list-row" class:selected=move||session.resources.presentation().active_bookmark().get().is_some_and(|v|v.id==selected_id)>
+                                    <button class="plain-button movie-open" on:click=move |_|session.open_bookmark(open_id.clone())><span>{bookmark.name}</span></button>
+                                    <button class="icon-button" title="Replace with current view" disabled=move||!session.resources.presentation().active_bookmark().get().is_some_and(|v|v.id==update_enabled_id) on:click=move |_|session.update_bookmark_from_current(update_id.clone())>"↻"</button>
+                                    <button class="icon-button" title="Create shared link" on:click=move |_|session.share_bookmark(share_id.clone())>"↗"</button>
+                                    <button class="icon-button" title="Delete bookmark" on:click=move |_|if window().confirm_with_message("Delete this bookmark?").unwrap_or(false){session.delete_bookmark(delete_id.clone())}>"×"</button>
+                                </div>}
+                            }).collect_view()}
+                        </div>
+                    </Show>
+                    <Show when=move||!session.resources.presentation().shared_views().get().is_empty()>
+                        <div class="hint">"Shared links"</div>
+                        <div class="movie-list">{move||session.resources.presentation().shared_views().get().into_iter().map(|share|{
+                            let show_token=share.token.clone(); let revoke_token=share.token.clone(); let label=share.source_bookmark_id.as_deref().and_then(|id|session.resources.presentation().bookmarks().get_untracked().into_iter().find(|bookmark|bookmark.id==id).map(|bookmark|bookmark.name)).unwrap_or_else(||"Current view".into());
+                            view!{<div class="movie-list-row">
+                                <button class="plain-button movie-open" title="Show link" on:click=move |_|show_share_link(&format!("/?sharedView={show_token}"))><span>{label}</span><small>{share.token.chars().take(12).collect::<String>()}</small></button>
+                                <button class="icon-button" title="Revoke shared link" on:click=move |_|if window().confirm_with_message("Revoke this shared link?").unwrap_or(false){session.revoke_shared_view(revoke_token.clone())}>"×"</button>
                             </div>}
-                        }).collect_view()}
-                    </div>
-                </Show>
-                <Show when=move||!session.resources.presentation().shared_views().get().is_empty()>
-                    <div class="hint">"Shared links"</div>
-                    <div class="movie-list">{move||session.resources.presentation().shared_views().get().into_iter().map(|share|{
-                        let show_token=share.token.clone(); let revoke_token=share.token.clone(); let label=share.source_bookmark_id.as_deref().and_then(|id|session.resources.presentation().bookmarks().get_untracked().into_iter().find(|bookmark|bookmark.id==id).map(|bookmark|bookmark.name)).unwrap_or_else(||"Current view".into());
-                        view!{<div class="movie-list-row">
-                            <button class="plain-button movie-open" title="Show link" on:click=move |_|show_share_link(&format!("/?sharedView={show_token}"))><span>{label}</span><small>{share.token.chars().take(12).collect::<String>()}</small></button>
-                            <button class="icon-button" title="Revoke shared link" on:click=move |_|if window().confirm_with_message("Revoke this shared link?").unwrap_or(false){session.revoke_shared_view(revoke_token.clone())}>"×"</button>
-                        </div>}
-                    }).collect_view()}</div>
-                </Show>
-            </Show>
-        </div>
+                        }).collect_view()}</div>
+                    </Show>
+                </div>
+            </details>
+        </crate::app::view::ribbon::RibbonGroup>
     }
 }
 

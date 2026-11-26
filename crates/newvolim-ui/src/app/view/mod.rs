@@ -29,7 +29,7 @@ pub(in crate::app) mod box_annotations;
 pub(in crate::app) mod source_axis_gizmo;
 pub(in crate::app) mod sidebar_components;
 mod sidebar_feature_cards;
-mod sidebar_saved_views;
+pub(in crate::app) mod sidebar_saved_views;
 pub(in crate::app) mod slice_pane;
 pub(in crate::app) mod surface_controls;
 pub(in crate::app) mod workspace_components;

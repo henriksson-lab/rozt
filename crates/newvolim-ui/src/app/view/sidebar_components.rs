@@ -38,7 +38,7 @@ use super::sidebar_feature_cards::{
     CardMenu, FeatureControls, LabelCardMenu, LandmarkControls, LayerCardShell, ObjectCardMenu,
     SamObjectControls,
 };
-use super::sidebar_saved_views::{BookmarkControls, MovieControls};
+use super::sidebar_saved_views::MovieControls;
 
 #[component]
 pub(in crate::app) fn Sidebar() -> impl IntoView {
@@ -70,7 +70,6 @@ pub(in crate::app) fn Sidebar() -> impl IntoView {
                         on:click=move |_| session.add_layer(add_choice.get())>"Add"</button>
                 </div>
             </div>
-            <BookmarkControls/>
             <Show when=move || compiled(UiCapability::Overlay(OverlayCapability::Movies))><MovieControls/></Show>
             <FeatureControls/>
             <Show when=move || compiled(UiCapability::Overlay(OverlayCapability::SamObjects))><SamObjectControls/></Show>
