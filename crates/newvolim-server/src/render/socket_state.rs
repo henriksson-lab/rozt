@@ -452,7 +452,10 @@ impl SocketRenderSession {
                         generation: completion.generation,
                         request: completion.request,
                         preview_sent: true,
-                        refinement_passes: 0,
+                        // Count the fallback as a pass: with 0, a non-final fallback render
+                        // followed by another failed first refinement looped here silently,
+                        // with no frame and no error.
+                        refinement_passes: 1,
                         refinement: completion.refinement,
                         work: VolumeRenderWork::Present(VolumeRenderIntent::Settled),
                         prepared_scene: completion.prepared_scene,
