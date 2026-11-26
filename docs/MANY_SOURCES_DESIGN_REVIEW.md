@@ -96,7 +96,11 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
   the dataset (new counter), so immutable browser caches cannot serve stale pixels; counters are
   stable across restarts since `54dc24a`. `/chunks` (3D, warp) is unchanged.
 - Plane-thick sub-box fetches for the warp path: request the voxel box around the cut plus the
-  displacement bound instead of whole chunks.
+  displacement bound instead of whole chunks. Built and measured 2026-11-26 on branch
+  `plane-thick-subbox` (optional per-chunk `subBoxes` on `/chunks`, adaptive client), not
+  merged: on the 9-instance view the first load fetches 2.9× fewer bytes and completes ~1.1 s
+  sooner, but a 40-cut scrub then needs 14-28 requests where whole chunks need none
+  (`docs/performance-many-instances.md`).
 - Coarse-first acquisition across instances: a coarse level for the whole viewport first, then
   refinement ordered by screen area and distance to focus, independent of instance order.
   Evaluated 2026-11-26 and skipped for now: with occupancy, identity fields and the level-source

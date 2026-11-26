@@ -655,3 +655,45 @@ directory. The UI is published as usual with `scripts/publish-teresa-ui.sh`. Cur
 | after | 1.1 s | 45-87 ms | 1.3 s (779 ms render) |
 
 2D, both views: 65 content GETs, last chunk at 4.5 s on the first open after the restart.
+
+### Plane-thick sub-box fetches for the warp path (branch `plane-thick-subbox`, not merged)
+
+`/chunks` (`SceneChunksRequest`) gained an optional `subBoxes` list: empty (whole chunks, what
+older clients send), or per chunk `null` or a chunk-local voxel box `[x0, y0, z0, x1, y1, z1)`.
+The server still decodes and caches whole chunks; the reply carries only the box's words (X
+fastest), keeps uniform-record compaction, and byte admission charges the box sizes for the
+response. The warp path asks, per chunk, for its warp box grown by 8 voxels and aligned to 16 on
+every axis the box does not span (the whole chunk when that is half the chunk or more), caches
+it in the block cache under a key that includes the box, and crops warp boxes from a resident
+whole chunk first, else from the sub-box. `localStorage["rozt.warpSubBoxes"]` = `off` / `on` /
+`adaptive` (default adaptive: sub-boxes until a plane's cut has changed twice within 30 s, then
+whole chunks).
+
+9-instance deformed view `sv_329ced1d...`, XZ-only layout, test server on CPU Vulkan, headless
+Chromium with SwiftShader; `off` and `on` from the same build, loads interleaved:
+
+| first load (warm server) | `/chunks` requests | decoded / wire | last `/chunks` reply |
+|---|---|---|---|
+| main (`349da87`) | 13 | 206.5 / 51.1 MB | 5.6 s |
+| `off` (4 runs) | 13 | 206.5 / 51.1 MB | 4.4-5.4 s (median 4.6) |
+| `on` = `adaptive` (4 runs) | 13 | 71.9 / 19.9 MB | 3.4-3.7 s (median 3.45) |
+
+Only ~2.9× fewer bytes, not 128×: the warp boxes are 16-32 voxels thick along y (the
+displacement bound in 64 µm quanta), and margin plus alignment make the fetched slab 32-48 of
+the chunk's 128 rows.
+
+Y-slider scrub, 40 inputs (711 -> 751) in the XZ pane, after the load settled:
+
+| scrub | `/chunks` requests | decoded MB | XZ cuts presented |
+|---|---|---|---|
+| main / `off` (4 runs) | 0 | 0 | 5 |
+| `on` (2 runs) | 28 | 124.6 | 4 |
+| `adaptive`, 4 s window (1 run) | 27 | 102.7 | 4 |
+| `adaptive`, 30 s window (2 runs) | 14 | 206.5 (whole chunks) | 4 |
+
+Whole chunks cover ±64 rows around the cut, so this scrub needs no request at all; sub-boxes
+are refetched about every 16 cuts. Load plus scrub: whole chunks 206 MB in 13 requests, `on`
+197 MB in 41, `adaptive` 278 MB in 27. Sub-boxes win a load that is not followed by slicing
+(65 % fewer bytes, ~1.1 s sooner on this host); a scrub pays for the chunks again. A 4 s scrub
+window fell back to sub-boxes mid-scrub because slow passes see few cut changes. Pixels: the XZ
+pane after load is identical between `off` and `on` (screenshot difference 0).
