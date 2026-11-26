@@ -7,7 +7,6 @@ use crate::app::core::browser_error::js_error;
 use crate::app::core::job_support::{job_state_name, BUILD_PYRAMID_DEFINITION};
 use crate::app::features::annotations::instance_annotations::AnnotationSourceControl;
 use crate::app::features::annotations::instance_overlays::InstanceOverlaysControl;
-use crate::app::features::annotations::placement::PlacementControls;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
 #[cfg(feature = "ui-overlay-tracking")]
 use crate::app::features::tracking::view::TrackingControls;
@@ -194,9 +193,30 @@ pub(in crate::app) fn LayerCard(
             .unwrap_or(layer.visible)
     };
     let metadata_open = RwSignal::new(false);
+    // The selected image layer is the Deform tab's target; clicking a card selects its layer.
+    let editor = use_context::<crate::app::features::deformation::DeformationEditor>();
+    let select_instance = StoredValue::new(instance_id.clone());
+    let selected = move || {
+        editor.is_some_and(|editor| {
+            crate::app::features::deform_ribbon::active_instance(session, editor).as_deref()
+                == Some(select_instance.get_value().as_str())
+        })
+    };
+    let pick_instance = StoredValue::new(instance_id.clone());
+    let pick_excluded = move || {
+        session
+            .resources
+            .placement()
+            .pick_excluded()
+            .with(|excluded| excluded.contains(&pick_instance.get_value()))
+    };
     let metadata_dataset = (!dataset.is_empty()).then_some(dataset.clone());
     view! {
-        <div class="feature-card image-layer-card">
+        <div class="feature-card image-layer-card" class:selected-layer=selected
+            aria-current=move || selected().then_some("true")
+            on:click=move |_| if let Some(editor) = editor {
+                if !selected() { editor.set_target(Some(select_instance.get_value())); }
+            }>
             <div class="card-header">
                 <button class="card-disclosure" aria-label="Show or hide image layer settings"
                     aria-expanded=move || expanded().to_string()
@@ -209,10 +229,41 @@ pub(in crate::app) fn LayerCard(
                     {display_name.clone()}
                 </label>
                 {(!layer.visible).then(|| view! { <span class="layer-meta">"hidden"</span> })}
+                {layer.deformation.is_some().then(|| view! { <span class="layer-meta" title="This image carries a B-spline displacement field (edit it in the Deform tab)">"B-spline"</span> })}
                 <details class="card-menu layer-info-menu">
-                    <summary aria-label="Image layer information" title="Image layer information">"…"</summary>
+                    <summary aria-label="Image layer actions and information" title="Image layer actions and information">"…"</summary>
                     <div class="card-menu-popover layer-info-popover">
-                        {metadata_dataset.clone().map(|_| view! { <button class="plain-button" on:click=move |_| metadata_open.set(true)>"Edit metadata…"</button> })}
+                        <button class="plain-button" disabled=!can_move_up title="Composite this image before the one above it"
+                            on:click=move |ev| { close_card_menu(&ev); session.move_image_layer(layer_id, -1); }>"Draw earlier (below)"</button>
+                        <button class="plain-button" disabled=!can_move_down title="Composite this image after the one below it"
+                            on:click=move |ev| { close_card_menu(&ev); session.move_image_layer(layer_id, 1); }>"Draw later (on top)"</button>
+                        <label class="card-menu-check" title="Right-click picking in 2D and 3D ignores this image">
+                            <input type="checkbox" prop:checked=pick_excluded
+                                on:change=move |ev| session.resources.placement().apply(
+                                    crate::app::services::placement_store::PlacementCommand::PickExclusionChanged {
+                                        instance_id: pick_instance.get_value(),
+                                        excluded: event_target_checked(&ev),
+                                    })/>
+                            "Exclude from picking"
+                        </label>
+                        <Show when=move || layer_id != 0>
+                            <button class="plain-button danger-button" on:click=move |ev| {
+                                close_card_menu(&ev);
+                                if window().confirm_with_message("Remove this image from the current view?").unwrap_or(false) {
+                                    session.remove_image_layer(layer_id);
+                                }
+                            }>"Remove from view"</button>
+                        </Show>
+                        {editor.map(|editor| view! {
+                            <button class="plain-button" title="Select this image and edit its placement and deformation in the Deform ribbon tab"
+                                on:click=move |ev| {
+                                    close_card_menu(&ev);
+                                    editor.set_target(Some(select_instance.get_value()));
+                                    editor.request_open();
+                                }>"Open Deform tab"</button>
+                        })}
+                        <hr/>
+                        {metadata_dataset.clone().map(|_| view! { <button class="plain-button" on:click=move |ev| { close_card_menu(&ev); metadata_open.set(true); }>"Edit metadata…"</button> })}
                         <strong>{instance_id.clone()}</strong>
                         <div title=source_path.clone()>{source_path.clone()}</div>
                         <div title=source_revision.clone()>{source_revision.clone()}</div>
@@ -237,29 +288,38 @@ pub(in crate::app) fn LayerCard(
                 }
             })}
             <div class="card-content image-layer-content" class:hidden=move || !expanded()>
-                <PlacementControls layer=layer.clone()/>
-                {layer.deformation.is_some().then(|| view! {
-                    <crate::app::features::deformation::DeformationControls layer=layer.clone()/>
-                })}
                 <InstanceOverlaysControl instance_id=layer.instance_id.clone()/>
-                <For each=move || layer.channels.clone() key=|channel| channel.source_index children=move |channel| {
-                    view! { <ChannelRow layer_id=layer_id channel=channel/> }
-                }/>
-                <div class="row image-instance-actions">
-                    <button class="plain-button" disabled=!can_move_up title="Composite earlier"
-                        on:click=move |_| session.move_image_layer(layer_id, -1)>"↑"</button>
-                    <button class="plain-button" disabled=!can_move_down title="Composite later"
-                        on:click=move |_| session.move_image_layer(layer_id, 1)>"↓"</button>
-                    <Show when=move || layer_id != 0>
-                        <button class="plain-button danger-button" on:click=move |_| {
-                            if window().confirm_with_message("Remove this image from the current view?").unwrap_or(false) {
-                                session.remove_image_layer(layer_id);
-                            }
-                        }>"Remove"</button>
-                    </Show>
-                </div>
+                {
+                    let channels = layer.channels.clone();
+                    let rows = move || view! {
+                        <For each=move || channels.clone() key=|channel| channel.source_index children=move |channel| {
+                            view! { <ChannelRow layer_id=layer_id channel=channel/> }
+                        }/>
+                    };
+                    // Long channel lists start collapsed so many-image views stay scannable.
+                    if count > LONG_CHANNEL_LIST {
+                        view! { <details class="layer-channels"><summary>{format!("{count} channels")}</summary>{rows()}</details> }.into_any()
+                    } else {
+                        rows().into_any()
+                    }
+                }
             </div>
             {metadata_dataset.map(|dataset| view! { <ImageMetadataEditor dataset=dataset open=metadata_open/> })}
         </div>
     }
 }
+
+/// Close the `<details>` card menu that contains the clicked control.
+fn close_card_menu(event: &web_sys::MouseEvent) {
+    use wasm_bindgen::JsCast;
+    if let Some(menu) = event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+        .and_then(|element| element.closest("details").ok().flatten())
+    {
+        let _ = menu.remove_attribute("open");
+    }
+}
+
+/// Image layers with more channels than this start with their channel list collapsed.
+const LONG_CHANNEL_LIST: usize = 4;

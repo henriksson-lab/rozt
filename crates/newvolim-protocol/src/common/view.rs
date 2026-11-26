@@ -45,6 +45,9 @@ pub struct SavedImageInstance {
     /// Absent: the dataset's sidecar (if any) applies when the view is restored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deformation: Option<crate::coordinates::bspline::BSplineDisplacementV1>,
+    /// Viewer option: context picking (2D and 3D) ignores this instance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pick_excluded: bool,
 }
 
 impl SavedImageInstance {
@@ -747,6 +750,7 @@ mod tests {
             translation_xyz: [15., 18., 40.],
             placement: None,
             deformation: None,
+            pick_excluded: false,
         };
         let old = instance
             .placement_for_source_origin([10., 20., 30.])
@@ -789,6 +793,7 @@ mod tests {
             translation_xyz: [0.0; 3],
             placement: None,
             deformation: None,
+            pick_excluded: false,
         };
         let peer = SavedImageInstance {
             instance_id: "aligned-copy".into(),
@@ -798,12 +803,15 @@ mod tests {
             translation_xyz: [1.25, -2.5, 3.75],
             placement: None,
             deformation: None,
+            pick_excluded: true,
         };
         let value = snapshot(vec![primary.clone(), peer.clone()]);
         value.validate().unwrap();
         let wire = serde_json::to_value(&value).unwrap();
         assert_eq!(wire["imageInstances"][1]["instanceId"], "aligned-copy");
         assert_eq!(wire["imageInstances"][1]["translationXyz"][2], 3.75);
+        assert_eq!(wire["imageInstances"][1]["pickExcluded"], true);
+        assert!(wire["imageInstances"][0].get("pickExcluded").is_none());
         assert_eq!(
             serde_json::from_value::<ViewerSnapshot>(wire).unwrap(),
             value

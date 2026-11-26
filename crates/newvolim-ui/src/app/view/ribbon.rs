@@ -244,6 +244,7 @@ pub fn Ribbon() -> impl IntoView {
                             session.resources.annotations().dispatch(AnnotationCommand::SelectTool(AnnotationTool::Pan));
                             session.resources.annotations().dispatch(AnnotationCommand::ClearDraft);
                         }>{annotation_tool_icon(AnnotationTool::Pan)}</button>
+                    <crate::app::features::undo_history::UndoRedoGroup/>
                 </span>
                 {compiled_capabilities(UiCapabilityClass::Ribbon).filter_map(|entry| match entry.capability {
                     UiCapability::Ribbon(which) => Some(match which {
@@ -445,8 +446,6 @@ fn AnnotateTab() -> impl IntoView {
         </RibbonGroup>
         <RibbonGroup label="Edit">
             {tool_button(AnnotationTool::Select)}
-            <button class="tool-button" title="Undo the last annotation edit" aria-label="Undo" disabled=move || session.readonly()
-                on:click=move |_| session.undo_annotations()>"↶"</button>
         </RibbonGroup>
     }
 }
@@ -509,8 +508,6 @@ fn SamTab() -> impl IntoView {
                 </label>
             </RibbonGroup>
             <RibbonGroup label="Prompt history">
-                <button class="tool-button" title="Undo SAM prompt" on:click=move |_| session.sam_actions().undo_sam_prompt()>"↶"</button>
-                <button class="tool-button" title="Redo SAM prompt" on:click=move |_| session.sam_actions().redo_sam_prompt()>"↷"</button>
                 <button class="tool-button" title="Clear SAM prompts" on:click=move |_| session.sam_actions().clear_sam_prompts()>"Clear"</button>
             </RibbonGroup>
             <RibbonGroup label="Edit label">
@@ -521,12 +518,6 @@ fn SamTab() -> impl IntoView {
                             class:active=move || session.resources.annotations().tool.get() == tool
                             on:click=move |_| select_tool(session, tool)>{annotation_tool_icon(tool)}</button>
                     }).collect_view()}
-                <button class="tool-button" disabled=move || session.resources.segmentation().corrections().get().is_empty()
-                    title="Undo the last direct label correction"
-                    on:click=move |_| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionUndo)>"↶"</button>
-                <button class="tool-button" disabled=move || session.resources.segmentation().correction_redo().get().is_empty()
-                    title="Redo the last direct label correction"
-                    on:click=move |_| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionRedo)>"↷"</button>
                 <button class="tool-button" disabled=move || session.resources.segmentation().corrections().get().is_empty()
                     title="Remove every direct correction and reveal the model proposal"
                     on:click=move |_| session.resources.segmentation().apply(crate::app::services::segmentation_store::SegmentationCommand::CorrectionsCleared)>"Clear"</button>

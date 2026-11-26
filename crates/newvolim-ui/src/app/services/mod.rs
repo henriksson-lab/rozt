@@ -5,6 +5,7 @@
 
 pub(in crate::app) mod analysis_display_state;
 pub(in crate::app) mod analysis_store;
+pub(in crate::app) mod app_history;
 pub(in crate::app) mod annotation_store;
 pub(in crate::app) mod browser_clipboard;
 pub(in crate::app) mod browser_geometry;

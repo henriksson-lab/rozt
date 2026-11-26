@@ -10,6 +10,7 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
     let controller = session.scene_context();
     let surfaces = session.surface_controller();
     let menu = controller.menu();
+    let deform_editor = use_context::<crate::app::features::deformation::DeformationEditor>();
     Effect::new(move || {
         let _ = session.identity.dataset().get();
         let _ = session.identity.origin().get();
@@ -64,7 +65,7 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                      else {view!{
                         <label>"Object at pointer"
                             <select aria-label=select_label prop:value=selected.to_string()
-                                on:change=move |ev|{if let Ok(index)=event_target_value(&ev).parse::<usize>() {controller.select(session,index);}}>
+                                on:change=move |ev|{if let Ok(index)=event_target_value(&ev).parse::<usize>() {controller.select(session,index);select_picked_layer(session,deform_editor,index);}}>
                                 {state.hits.into_iter().enumerate().map(|(index,hit)| {
                                     let kind=match hit.target {SceneObjectTarget::Mesh{..}=>"Mesh",SceneObjectTarget::ImageChannel{..}=>if is_plane { "Image channel" } else { "Image volume" }};
                                     view!{<option value=index.to_string() selected=(index==selected)>{format!("{kind} · {}",hit.label)}</option>}
@@ -123,4 +124,33 @@ fn current_channel(
         .find(|l| l.layer_id == layer_id)
         .and_then(|l| l.channels.into_iter().find(|c| c.source_index == channel))
         .map(|c| c.to_input())
+}
+
+/// Choosing an image channel in the pick menu also selects its image layer (the Deform tab's
+/// target and the highlighted layer card).
+fn select_picked_layer(
+    session: Session,
+    editor: Option<crate::app::features::deformation::DeformationEditor>,
+    index: usize,
+) {
+    let controller = session.scene_context();
+    let Some(editor) = editor else {
+        return;
+    };
+    let Some(SceneObjectTarget::ImageChannel { layer_id, .. }) = controller
+        .menu()
+        .get_untracked()
+        .and_then(|menu| menu.hits.get(index).map(|hit| hit.target.clone()))
+    else {
+        return;
+    };
+    let instance = session.resources.workspace().layers.with_untracked(|layers| {
+        layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .map(|layer| layer.instance_id.clone())
+    });
+    if instance.is_some() {
+        editor.set_target(instance);
+    }
 }

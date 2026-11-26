@@ -37,6 +37,32 @@ pub(in crate::app) fn ImageGroupControls() -> impl IntoView {
         controller.reconcile(&layers);
     });
     on_cleanup(move || controller.retire());
+    // One batched source label/object presence request for datasets new to this view, so each
+    // image card can decide whether to offer its labels/objects section without a manifest.
+    let presence_requested = StoredValue::new(std::collections::HashSet::<String>::new());
+    Effect::new(move |previous_origin: Option<String>| {
+        let origin = session.identity.origin().get();
+        if previous_origin.as_ref() != Some(&origin) {
+            presence_requested.set_value(Default::default());
+        }
+        let known = session.resources.placement().source_feature_presence().get_untracked();
+        let missing = session.resources.workspace().layers.with(|layers| {
+            layers
+                .iter()
+                .map(|layer| layer.dataset_id.clone())
+                .filter(|dataset| {
+                    !dataset.is_empty()
+                        && !known.contains_key(dataset)
+                        && !presence_requested.with_value(|requested| requested.contains(dataset))
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        if !missing.is_empty() {
+            presence_requested.update_value(|requested| requested.extend(missing.iter().cloned()));
+            session.request_source_feature_presence(missing.into_iter().collect());
+        }
+        origin
+    });
 
     let already_loaded = move || {
         session

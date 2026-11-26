@@ -24,6 +24,34 @@ use super::{
     table_metadata::{length_unit_meters, measurement_binding},
 };
 
+/// Cheap presence check mirroring [`discover`]: `(has labels, has object tables)`. It lists the
+/// `labels` and `tables` groups and reads at most each table's small metadata document to skip
+/// measurement-only tables; it never parses table rows or opens label arrays.
+pub(super) fn source_presence(root: &Path) -> (bool, bool) {
+    let visible = |entry: &fs::DirEntry| !entry.file_name().to_string_lossy().starts_with('.');
+    let labels = fs::read_dir(root.join("labels")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| visible(&entry) && entry.path().is_dir())
+    });
+    let objects = fs::read_dir(root.join("tables")).is_ok_and(|entries| {
+        entries.flatten().filter(visible).any(|entry| {
+            let path = entry.path();
+            if matches!(measurement_binding(&path), Ok(Some(_))) {
+                return false;
+            }
+            if path.is_dir() {
+                path.join("zarr.json").is_file()
+                    || path.join("table.csv").is_file()
+                    || path.join("table.parquet").is_file()
+            } else {
+                path.extension().and_then(|v| v.to_str()) == Some("csv")
+            }
+        })
+    });
+    (labels, objects)
+}
+
 pub(super) fn discover(root: &Path) -> Result<DatasetFeatures, String> {
     let mut out = DatasetFeatures::default();
     let label_dir = root.join("labels");
@@ -1143,6 +1171,36 @@ fn read_label_properties(root: &Path) -> HashMap<u64, AtlasEntry> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod source_presence_tests {
+    use super::source_presence;
+
+    #[test]
+    fn presence_lists_labels_and_object_tables_but_not_hidden_or_measurement_tables() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(source_presence(root.path()), (false, false));
+        std::fs::create_dir_all(root.path().join("labels/.staging")).unwrap();
+        std::fs::create_dir_all(root.path().join("tables/.partial")).unwrap();
+        std::fs::write(root.path().join("tables/.partial/table.csv"), "x\n").unwrap();
+        assert_eq!(source_presence(root.path()), (false, false));
+        let measured = root.path().join("tables/measured");
+        std::fs::create_dir_all(&measured).unwrap();
+        std::fs::write(measured.join("table.csv"), "label,area\n1,2\n").unwrap();
+        std::fs::write(
+            measured.join("zarr.json"),
+            r#"{"attributes":{"rozt_features":{"label":"cells"}}}"#,
+        )
+        .unwrap();
+        let (_, objects) = source_presence(root.path());
+        if super::measurement_binding(&measured).is_ok_and(|binding| binding.is_some()) {
+            assert!(!objects, "measurement-only tables are not object tables");
+        }
+        std::fs::create_dir_all(root.path().join("labels/cells")).unwrap();
+        std::fs::write(root.path().join("tables/objects.csv"), "x,y,z\n1,2,3\n").unwrap();
+        assert_eq!(source_presence(root.path()), (true, true));
+    }
 }
 
 #[cfg(test)]

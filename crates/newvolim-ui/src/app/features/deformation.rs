@@ -138,24 +138,6 @@ impl DeformationEditor {
         self.local_revision.get_value()
     }
 
-    pub(in crate::app) fn can_undo(self, session: Session, layer_id: u64) -> bool {
-        self.history.track();
-        let Some(key) = undo_key(session, layer_id) else {
-            return false;
-        };
-        self.undo
-            .with_value(|undo| undo.get(&key).is_some_and(|stack| !stack.is_empty()))
-    }
-
-    pub(in crate::app) fn can_redo(self, session: Session, layer_id: u64) -> bool {
-        self.history.track();
-        let Some(key) = undo_key(session, layer_id) else {
-            return false;
-        };
-        self.redo
-            .with_value(|redo| redo.get(&key).is_some_and(|stack| !stack.is_empty()))
-    }
-
     /// Show the Deform ribbon tab (for links from the layer card).
     pub(in crate::app) fn request_open(self) {
         self.open_requests.update(|value| *value += 1);
@@ -964,6 +946,17 @@ fn push_snapshot(session: Session, editor: DeformationEditor, layer_id: u64, sna
     editor.refit_report.set(None);
     push_history(editor.undo, key, snapshot);
     editor.history.update(|value| *value += 1);
+    if let Some((instance_id, name)) = session.resources.workspace().layers.with_untracked(|layers| {
+        layers
+            .iter()
+            .find(|layer| layer.layer_id == layer_id)
+            .map(|layer| (layer.instance_id.clone(), layer.name.clone()))
+    }) {
+        crate::app::services::app_history::record(
+            crate::app::services::app_history::HistoryFeature::Deformation { instance_id },
+            format!("Deform {name}"),
+        );
+    }
 }
 
 fn push_history(
@@ -990,13 +983,21 @@ fn current_placement(session: Session, layer_id: u64) -> Option<RigidPlacement> 
     })
 }
 
+/// Undo this layer's newest field edit (driven by the app-wide history, which may run outside
+/// the reactive owner, hence the explicit editor).
+pub(in crate::app) fn undo_with(session: Session, editor: DeformationEditor, layer_id: u64) {
+    step_history_with(session, editor, layer_id, false);
+}
+
+/// Redo with an explicit editor.
+pub(in crate::app) fn redo_with(session: Session, editor: DeformationEditor, layer_id: u64) {
+    step_history_with(session, editor, layer_id, true);
+}
+
 /// Pop the newest state of `from` for this layer, push the current state onto `to`, show and
 /// commit the popped state (Undo: from = undo, to = redo; Redo: the reverse). A state with a
 /// different placement is committed together with it.
-fn step_history(session: Session, layer_id: u64, redo: bool) {
-    let Some(editor) = use_context::<DeformationEditor>() else {
-        return;
-    };
+fn step_history_with(session: Session, editor: DeformationEditor, layer_id: u64, redo: bool) {
     let Some(key) = undo_key(session, layer_id) else {
         return;
     };
@@ -1152,14 +1153,6 @@ fn commit_edit(
             Err(message) => session.fail(format!("Could not save the deformation: {message}")),
         }
     });
-}
-
-pub(in crate::app) fn undo(session: Session, layer_id: u64) {
-    step_history(session, layer_id, false);
-}
-
-pub(in crate::app) fn redo(session: Session, layer_id: u64) {
-    step_history(session, layer_id, true);
 }
 
 /// Give a plain image layer a zero displacement field over its own extent (the two in-plane
@@ -1694,28 +1687,6 @@ fn download_text(name: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One-line field summary for a layer card; the tools live in the Deform ribbon tab.
-#[component]
-pub(in crate::app) fn DeformationControls(layer: LayerChannelSummary) -> impl IntoView {
-    let session = expect_context::<Session>();
-    let Some(editor) = use_context::<DeformationEditor>() else {
-        return ().into_any();
-    };
-    let instance_id = StoredValue::new(layer.instance_id.clone());
-    view! {
-        <div class="deformation-summary hint">
-            {move || field_status(session, editor, &instance_id.get_value()).map(|status| status.into_view())}
-            " "
-            <button class="plain-button" title="Edit this layer's displacement in the Deform ribbon tab"
-                on:click=move |_| {
-                    editor.set_target(Some(instance_id.get_value()));
-                    editor.request_open();
-                }>"Open Deform tab"</button>
-        </div>
-    }
-    .into_any()
-}
-
 /// Live status of one instance's field: grid, spacing, max |c|, fold bound, clamp or excess.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct FieldStatus {
@@ -1776,24 +1747,6 @@ impl FieldStatus {
         view! {
             <span class="deformation-fold" title=title>
                 {format!("{}; fold {:.3} / {BSPLINE_MAX_JACOBIAN_ENTRY}", self.grid.trim_start_matches("B-spline "), self.fold_bound)}
-                {self.exceeds.then(|| view! {
-                    <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
-                })}
-                {self.clamped.map(|fraction| view! {
-                    <span class="deformation-clamped" style="color:#e8a33d">{format!(" motion clamped at {:.0}% (fold limit)", 100.0 * fraction)}</span>
-                })}
-            </span>
-        }
-        .into_any()
-    }
-
-    pub(in crate::app) fn into_view(self) -> AnyView {
-        view! {
-            <span class="deformation-fold" title=format!(
-                "Largest neighbour coefficient difference over the knot spacing; it bounds every \
-                 Jacobian entry. Edits stop at {BSPLINE_MAX_JACOBIAN_ENTRY} so the field cannot fold.")>
-                {format!("{} ({}{}); fold bound {:.3} (edit limit {BSPLINE_MAX_JACOBIAN_ENTRY})",
-                    self.grid, self.origin, if self.unsaved { ", unsaved" } else { "" }, self.fold_bound)}
                 {self.exceeds.then(|| view! {
                     <span class="error deformation-exceeds">" exceeds the fold limit (as loaded)"</span>
                 })}

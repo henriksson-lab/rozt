@@ -10,3 +10,4 @@ pub(in crate::app) mod labels;
 pub(in crate::app) mod measurements;
 pub(in crate::app) mod plates;
 pub(in crate::app) mod tracking;
+pub(in crate::app) mod undo_history;

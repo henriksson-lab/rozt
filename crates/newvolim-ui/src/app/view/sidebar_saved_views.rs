@@ -6,7 +6,6 @@ use crate::app::core::browser_error::js_error;
 use crate::app::core::job_support::{job_state_name, BUILD_PYRAMID_DEFINITION};
 use crate::app::features::annotations::instance_annotations::AnnotationSourceControl;
 use crate::app::features::annotations::instance_overlays::InstanceOverlaysControl;
-use crate::app::features::annotations::placement::PlacementControls;
 use crate::app::features::measurements::object_ui_state::selected_object_id;
 #[cfg(feature = "ui-overlay-tracking")]
 use crate::app::features::tracking::view::TrackingControls;

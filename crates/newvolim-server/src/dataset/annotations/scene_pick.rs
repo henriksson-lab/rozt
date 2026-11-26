@@ -41,7 +41,11 @@ fn pick_plane(
     crate::movie_job::apply_scene(&mut session, &request.scene)
         .map_err(AnnotationError::bad_request)?;
     let mut hits = Vec::new();
-    for image in session.layer_channels().into_iter().filter(|l| l.visible) {
+    for image in session
+        .layer_channels()
+        .into_iter()
+        .filter(|l| l.visible && !request.excluded_instances.contains(&l.instance_id))
+    {
         let transform: newvolim_scene::LayerTransform =
             super::binding::scene_layer_transform(image.transform);
         let local = transform.world_to_voxel(world);
@@ -144,7 +148,11 @@ fn pick_with_ray(
         }
     }
     if request.image_volume_visible {
-        for image in session.layer_channels().into_iter().filter(|l| l.visible) {
+        for image in session
+            .layer_channels()
+            .into_iter()
+            .filter(|l| l.visible && !request.excluded_instances.contains(&l.instance_id))
+        {
             for channel in image
                 .channels
                 .iter()

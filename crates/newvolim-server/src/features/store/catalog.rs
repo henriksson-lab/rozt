@@ -52,6 +52,14 @@ impl FeatureCatalog {
         Some(state_root.join(format!("{hash:016x}")))
     }
 
+    /// Already-discovered feature data for `root`, without discovering or waiting on a
+    /// discovery in progress.
+    pub(in crate::features) fn cached(&self, root: &Path) -> Option<Arc<DatasetFeatures>> {
+        let slot = self.datasets.lock().ok()?.get_cloned(&root.to_owned())?;
+        let state = slot.try_lock().ok()?;
+        state.clone()
+    }
+
     pub(in crate::features) fn dataset(&self, root: &Path) -> Result<Arc<DatasetFeatures>, String> {
         let key = root.to_owned();
         let slot = {

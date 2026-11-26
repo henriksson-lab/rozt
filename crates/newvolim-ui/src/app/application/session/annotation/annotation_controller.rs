@@ -73,6 +73,10 @@ impl AnnotationController {
             return;
         };
         store.remember_undo(layer, self.active());
+        crate::app::services::app_history::record(
+            crate::app::services::app_history::HistoryFeature::Annotations,
+            "Edit annotations",
+        );
     }
 
     fn style_for(store: AnnotationDomainStore) -> AnnotationViewStyle {

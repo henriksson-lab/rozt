@@ -227,6 +227,7 @@ pub fn App() -> impl IntoView {
     let session = Session::new();
     provide_context(session);
     crate::app::features::deformation::DeformationEditor::provide();
+    crate::app::features::undo_history::provide(session);
     session.connect();
     window_event_listener(leptos::ev::popstate, move |_| {
         let route = WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
@@ -361,33 +362,17 @@ pub fn App() -> impl IntoView {
             ev.prevent_default();
             session.resources.annotations().change_temporary_pan(true);
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("z") {
+            // One app-wide history (see `undo_history`): placement, deformation, annotations,
+            // SAM prompts and label corrections, newest first.
             ev.prevent_default();
-            if session
-                .resources
-                .annotations()
-                .tool
-                .get_untracked()
-                .is_sam()
-            {
-                if ev.shift_key() {
-                    session.sam_actions().redo_sam_prompt();
-                } else {
-                    session.sam_actions().undo_sam_prompt();
-                }
+            if ev.shift_key() {
+                crate::app::features::undo_history::redo(session);
             } else {
-                session.undo_annotations();
+                crate::app::features::undo_history::undo(session);
             }
         } else if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("y") {
             ev.prevent_default();
-            if session
-                .resources
-                .annotations()
-                .tool
-                .get_untracked()
-                .is_sam()
-            {
-                session.sam_actions().redo_sam_prompt();
-            }
+            crate::app::features::undo_history::redo(session);
         } else if matches!(ev.key().as_str(), "[" | "]")
             && !(ev.ctrl_key() || ev.meta_key() || ev.alt_key())
             && session.route.page.get_untracked() == WorkspacePage::Dataset
@@ -403,6 +388,12 @@ pub fn App() -> impl IntoView {
                 .plane_bookmarks()
                 .get_untracked()
                 .is_empty()
+            && session
+                .resources
+                .features()
+                .selected_track()
+                .get_untracked()
+                .is_none()
         {
             // Step through the view's plane bookmarks on the active pane.
             ev.prevent_default();

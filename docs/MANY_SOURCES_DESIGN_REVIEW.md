@@ -165,3 +165,40 @@ See `docs/performance-many-instances.md` for measurements after each step.
   On v3.3 (`sv_a01d…`): 2D clicks on tissue give the one (or two overlapping) instance(s),
   background gives none; a 3D ray through the organ's centre lists 14 of 23 instead of all 23,
   and rays beside the organ list none. B-spline displacement is ignored by the probe.
+
+### 2026-11-26: lean image-layer cards
+
+- Composite order and removal moved from card buttons into the card's "…" menu ("Draw earlier
+  (below)", "Draw later (on top)", "Remove from view"), next to a new per-image "Exclude from
+  picking" option. Excluded instance IDs are sent with each context-pick request
+  (`excludedInstances`) and persisted per instance in saved views (`pickExcluded`).
+- "Source labels and objects" appears only when the image's dataset has labels or object tables.
+  The client asks once per view (`POST /v1/features/presence` with all new dataset locators); the
+  server lists `labels/` and `tables/` (plus authored labels) without reading table rows, and
+  uses cached discovery when it already has it.
+- "Import candidate pose" was removed from the Placement section. It read a JSON file with
+  `referenceDatasetId/referenceRevision/movingDatasetId/movingRevision/physicalUnit/placement`
+  and a required `zStatus` ("unverified" / "verified"). It came in with the first multi-image
+  comparison change (`c39afe3`, 2026-10-24), has no producer in this repository, and its format
+  (a reference/moving pair with an axial z status) is an external slab-stitching workflow's pose
+  candidate, not a general ROZT format. Nothing else used it, so `Candidate` and
+  `Session::import_placement` went too. Saved/shared views still carry every instance's placement.
+- Placement and deformation editing live in the Deform tab and act on the selected layer
+  (card click, the tab's layer picker, or choosing an image channel in the pick menu).
+
+### 2026-11-26: one app-wide undo/redo
+
+- The ribbon bar has one ↶ ↷ group with a history list (tooltips name the next entry, e.g.
+  "Undo Place whole organ unit 4"). Ctrl/Cmd+Z, Shift+Ctrl/Cmd+Z and Ctrl+Y use it everywhere
+  except Proofread, which keeps its own segment-map history shortcuts.
+- `AppHistory` (`services/app_history.rs`, order model `undo_order.rs`) keeps only the order of
+  `(feature, label)` entries; each feature keeps its snapshots and is stepped by delegation:
+  placement (undo and redo; redo is new), deformation/knots (undo, redo), annotations (undo
+  only, as before), SAM prompts and SAM label corrections (undo, redo). A redo replays without
+  being recorded as a new edit; the history clears when the workspace dataset changes.
+- Removed per-feature controls: Deform tab Undo/Redo, Placement Undo, Annotate ↶, SAM prompt
+  ↶ ↷ and label-correction ↶ ↷.
+- Still separate (server-side or domain-specific histories): segment-map merge/split undo and
+  redo (Proofread, label card "Undo merge"), object review "Undo gate application", the
+  deleted-object toast, vessel tracing "Undo Through". Layer order, visibility, removal and
+  channel display settings are not undoable.

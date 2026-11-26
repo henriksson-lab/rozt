@@ -77,7 +77,8 @@ pub mod annotations {
         AnnotationsLayerDelete, AnnotationsLayers, AnnotationsProjection,
         AnnotationsPropertiesPatch, AnnotationsRenest, AnnotationsRoiImport, AnnotationsRoiTables,
         AnnotationsSave, AnnotationsSaveRoi, AnnotationsSaveTo, AnnotationsStateReplace,
-        AnnotationsUpdate, AuthoredAnnotation, DatasetAnnotationPath, DatasetFeatures,
+        AnnotationsUpdate, AuthoredAnnotation, DatasetAnnotationPath, DatasetFeaturePresence,
+        DatasetFeatures,
         DatasetItemPath, DatasetLabelItemPath, DatasetLabelPath, DatasetLabelSegmentPath,
         DatasetLabelTilePath, DatasetLayerPath, DatasetNamePath, DatasetObjectIdPath,
         DatasetObjectItemPath, DatasetObjectRowPath, DatasetObjectsPath, DatasetPath,
@@ -90,6 +91,7 @@ pub mod annotations {
         PhysicalObjectsClear, PhysicalObjectsDelete, PhysicalObjectsDisplay, PhysicalObjectsImport,
         PhysicalObjectsList, RegionQuery, SceneObjectHit, SceneObjectPickRequest,
         SceneObjectPickResponse, SceneObjectTarget, SceneObjectsPick, SegmentInfoRoute,
+        SourceFeaturePresence, SourceFeaturePresenceRequest, SourceFeaturePresenceResponse,
         SegmentMapDetach, SegmentMapMerge, SegmentMapRedo, SegmentMapSplit, SegmentMapStatusRoute,
         SegmentMapUndo, SegmentationsRestore, SegmentationsTrash, SegmentationsTrashList,
     };

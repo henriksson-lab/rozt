@@ -31,6 +31,49 @@ pub(crate) async fn dataset_features(
         .map_err(|message| CanonicalApiError::new(StatusCode::BAD_REQUEST, message))
 }
 
+/// Batched source-label/object presence for many datasets (one request per view, not one
+/// manifest per image card). Unresolvable locators are omitted rather than failing the batch.
+pub(crate) async fn dataset_feature_presence(
+    State(state): State<DatasetLabelRouteState>,
+    Json(request): Json<endpoints::SourceFeaturePresenceRequest>,
+) -> Result<Json<endpoints::SourceFeaturePresenceResponse>, CanonicalApiError> {
+    const MAX_DATASETS: usize = 4096;
+    if request.datasets.len() > MAX_DATASETS {
+        return Err(CanonicalApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_DATASETS} datasets per presence request"),
+        ));
+    }
+    let mut datasets = request.datasets;
+    datasets.sort();
+    datasets.dedup();
+    let roots = datasets
+        .into_iter()
+        .filter_map(|dataset| {
+            let root = state.resolver.resolve_features(&dataset).ok()?;
+            Some((dataset, root))
+        })
+        .collect::<Vec<_>>();
+    let features = state.features.clone();
+    let datasets = scoped_blocking(move || {
+        roots
+            .into_iter()
+            .map(|(dataset, root)| {
+                let (labels, objects) = features.source_presence(&root);
+                (dataset, endpoints::SourceFeaturePresence { labels, objects })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "feature presence task failed".into(),
+        )
+    })?;
+    Ok(Json(endpoints::SourceFeaturePresenceResponse { datasets }))
+}
+
 pub(crate) async fn dataset_label_plane_ids(
     State(state): State<DatasetLabelRouteState>,
     AxumPath((dataset, label, plane, level, cut, tile_u, tile_v)): AxumPath<(

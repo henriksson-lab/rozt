@@ -29,7 +29,28 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
         let _ = session.identity.origin().get();
         controller.dispatch(InstanceManifestCommand::DisclosureChanged(is_open));
     });
-    view! { <details on:toggle=move |e:web_sys::Event| {open.set(e.target().and_then(|t|t.dyn_into::<web_sys::Element>().ok()).is_some_and(|e|e.has_attribute("open")));}>
+    // Offered only when the image's dataset has source labels or object tables; presence is
+    // decided by one batched request per view (see `request_source_feature_presence`).
+    let present = move || {
+        let dataset = session
+            .resources
+            .workspace()
+            .layers
+            .with(|layers| {
+                layers
+                    .iter()
+                    .find(|layer| layer.instance_id == instance_id.get_value())
+                    .map(|layer| layer.dataset_id.clone())
+            });
+        dataset.is_some_and(|dataset| {
+            session
+                .resources
+                .placement()
+                .source_feature_presence()
+                .with(|known| known.get(&dataset).is_some_and(|p| p.labels || p.objects))
+        })
+    };
+    view! { <Show when=present><details on:toggle=move |e:web_sys::Event| {open.set(e.target().and_then(|t|t.dyn_into::<web_sys::Element>().ok()).is_some_and(|e|e.has_attribute("open")));}>
         <summary>"Source labels and objects"</summary>
         <div class="hint">"Categorical mask preview uses a bounded source pyramid. Native labels and object coordinates stay unchanged."</div>
         {move || manifest.get().map(|m| {
@@ -40,7 +61,7 @@ pub(in crate::app) fn InstanceOverlaysControl(instance_id: String) -> impl IntoV
                     on:change=move |e|session.set_instance_overlay(&instance_id.get_value(),edit.clone(),label,event_target_checked(&e))/>{format!("{}: {}",if label {"Labels"} else {"Objects"},name)}</label>
             }}).collect_view().into_any()
         })}
-    </details> }
+    </details></Show> }
 }
 fn overlay_extent(images: &[LayerChannelSummary], shape: [u32; 3], plane: Plane) -> [f64; 4] {
     let (h, v, _) = plane.axes();

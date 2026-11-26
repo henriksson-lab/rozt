@@ -103,6 +103,17 @@ impl FeatureStore {
         )
     }
 
+    /// Cheap presence of labels and object tables for one feature root: directory listings and
+    /// small metadata files only, never table rows or pixels. When the full feature data of
+    /// `root` is already cached its exact answer is used.
+    pub(crate) fn source_presence(&self, root: &std::path::Path) -> (bool, bool) {
+        if let Some(data) = self.catalog.cached(root) {
+            return (!data.labels.is_empty(), !data.objects.is_empty());
+        }
+        let (labels, objects) = super::discovery::source_presence(root);
+        (labels || self.catalog.has_authored_labels(root), objects)
+    }
+
     pub(crate) fn manifests(&self) -> FeatureManifestReader {
         FeatureManifestReader::new(
             self.catalog.clone(),

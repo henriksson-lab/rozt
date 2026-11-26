@@ -42,6 +42,23 @@ fn metadata_axes(value: &mut Value) {
     }
 }
 impl FeatureCatalog {
+    /// Whether server state holds at least one authored label layer for `root`; a directory
+    /// listing only, used by the cheap source-feature presence check.
+    pub(in crate::features) fn has_authored_labels(&self, root: &Path) -> bool {
+        let Some(parent) = self
+            .state_dataset_dir(root)
+            .map(|s| s.join("authored-labels"))
+        else {
+            return false;
+        };
+        fs::read_dir(parent).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                valid_name(&entry.file_name().to_string_lossy())
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            })
+        })
+    }
+
     pub(in crate::features) fn load_authored_labels(
         &self,
         root: &Path,

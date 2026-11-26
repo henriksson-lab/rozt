@@ -298,6 +298,10 @@ pub struct SceneObjectPickRequest {
     /// channels are listed where they hold displayed tissue at that point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_world_xyz: Option<[f64; 3]>,
+    /// Image instance IDs the viewer marked "exclude from picking"; their channels are never
+    /// reported as hits, in 2D or 3D.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_instances: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(
@@ -1920,6 +1924,42 @@ declare_compat_json_route!(
     query = NoParameters,
     body = (),
     response = newvolim_protocol::DatasetImageDescriptor,
+    access = AccessClass::Read
+);
+/// Batched, cheap presence check for source labels and object tables of several datasets.
+/// It inspects only directory listings and small metadata files, never table or pixel data, so
+/// a view with many image instances can decide which layer cards offer a labels/objects
+/// section without fetching one full feature manifest per instance.
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceFeaturePresenceRequest {
+    pub datasets: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceFeaturePresence {
+    #[serde(default)]
+    pub labels: bool,
+    #[serde(default)]
+    pub objects: bool,
+}
+
+/// Presence per requested dataset locator. Locators that cannot be resolved are omitted.
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceFeaturePresenceResponse {
+    #[serde(default)]
+    pub datasets: std::collections::BTreeMap<String, SourceFeaturePresence>,
+}
+
+declare_route!(
+    DATASET_FEATURE_PRESENCE,
+    DatasetFeaturePresence,
+    Post,
+    "/v1/features/presence",
+    body = SourceFeaturePresenceRequest,
+    response = SourceFeaturePresenceResponse,
     access = AccessClass::Read
 );
 declare_compat_json_route!(
