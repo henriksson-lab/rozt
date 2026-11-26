@@ -631,3 +631,27 @@ Restart 9876 with the same arguments as `scripts/serve-teresa.sh` (plus
 `/big/henriksson/cargo-target/newvolim-deploy/release/newvolim-server` from the repository
 directory. The UI is published as usual with `scripts/publish-teresa-ui.sh`. Current pair: newvolim
 `7abad1e`, palace-dev `89dd325`.
+
+### 3D: Palace constant-brick tables, bounded dispatches; content-addressed 2D GETs (deployed)
+
+9876 restarted (PID 3170503) from newvolim `5e48126` with palace-dev `d2ba091`:
+- palace-dev `e6b3142`, `f38799b`, `27e0053`, `1f71baa`: per-source constant-brick tables built
+  from absent Zarr chunks (empty bricks are never requested or uploaded, rays jump over them),
+  byte-bounded feedback rounds, LOD pressure instead of stall, a preview deadline, interactive
+  previews no longer frozen as complete.
+- palace-dev `f53ec61`, `d2ba091`: the first integration stalled because rays no longer stopped
+  at the first empty brick and one dispatch marched the whole frame (5-12 s on CPU Vulkan); the
+  executor called that "stuck" after 5 s and the teardown under running commands segfaulted.
+  Now each ray marches a bounded number of samples per dispatch (adapted towards ~250 ms), the
+  stuck limit is 120 s while command buffers are in flight, and teardown waits for device idle.
+- newvolim `8e2e2e3`, `5e48126`: 2D plain tiles are fetched with a content-addressed GET
+  (`/v1/datasets/{id}/content/{dataset-vN.metadata-hash}/source-chunks/...`, immutable, ETag).
+
+3D on the 23-source v2d view, production GPU (headless client, `pan3d.py`):
+
+| | first final after ready | preview during orbit | final after release |
+|---|---|---|---|
+| before (palace 89dd325) | 4.7 s (2.6 s render) | 170-550 ms | never (60 s) |
+| after | 1.1 s | 45-87 ms | 1.3 s (779 ms render) |
+
+2D, both views: 65 content GETs, last chunk at 4.5 s on the first open after the restart.
