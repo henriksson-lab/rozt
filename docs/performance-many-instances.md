@@ -593,3 +593,23 @@ scheduling regression, being fixed. 9876 runs a build without those commits comp
 
 `chunk_cache_serves_repeat_frames_and_level_choice_skips_levels_that_cannot_fit` fails identically
 at ad060c3 (worktree, release build), so it predates this work.
+
+### Restore and source plan: level-source cache (7abad1e)
+
+With fetching fast, opening the 23-instance view was bound by two server calls: layer restore
+(2.4-7 s) and the full source plan (2.6-4.6 s). A profile showed `LocalOmeZarrSource::for_level`
+(re-reading and statting each level's array metadata on the network filesystem) called for every
+layer several times per plan, and for every level of every layer by each `layer_channels()`; the
+restore calls `layer_channels()` inside per-image loops. Level sources are now cached per layer
+root, level and source revision.
+
+| view (9876 after restart, PID 3013233) | restore | full source plan | last 2D chunk |
+|---|---|---|---|
+| plain `sv_555d77b6...`, before | 3.6-7.0 s | 3.6-4.6 s | 9.2-14 s |
+| plain, first open after restart | 0.64 s | 5.8 s (cold listing and metadata) | 8.8 s |
+| v2d `sv_ba4c3254...`, test server, warm | 0.3 s | 0.15 s | 3.0 s |
+| v2d, 9876 | 0.62 s | 0.38 s | 3.4 s |
+
+9876 now runs a server built from newvolim `7abad1e` with palace-dev at `89dd325` (the last
+Palace revision without the unfinished constant-brick work), from a separate worktree and target
+directory. 3D reaches a final frame for the v2d view on a CPU-Vulkan test server with that build.
