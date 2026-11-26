@@ -7,7 +7,12 @@ use newvolim_residency::{ChunkCache, ChunkRequest};
 use std::collections::HashSet;
 
 const EDGE: u32 = 64;
+/// Memory bound of one pane's oblique tiles (64x64 f32 each, 16 KiB): 64 MiB. A view never
+/// fails on it: the sampling grid is coarsened to fit the viewport, and with many oblique
+/// layers each gets an equal, nearest-to-focus share.
 const MAX_TILES: usize = 4096;
+/// Floor of one layer-channel's share, so a crowded view still shows the focus region.
+const MIN_TILES_PER_SOURCE: usize = 16;
 const FETCH_BATCH: usize = 16;
 
 struct TileWork {
@@ -53,6 +58,7 @@ fn sample(work: &TileWork, words: &HashMap<[u32; 3], Arc<[u32]>>) -> Vec<f32> {
 pub(super) async fn build(
     state: &RawPlaneState,
     plan: &newvolim_residency::SourcePlan,
+    only: &HashSet<u64>,
     plane: Plane,
     cut: u32,
     level: usize,
@@ -76,19 +82,47 @@ pub(super) async fn build(
         .pyramid_shapes_xyz
         .get(level)
         .unwrap_or(&state.shape_xyz);
-    let step = [
+    let mut step = [
         state.shape_xyz[h] as f64 / reference_level[h].max(1) as f64,
         state.shape_xyz[v] as f64 / reference_level[v].max(1) as f64,
     ];
     let bounds = viewport.unclipped_bounds();
-    let tile_span = [EDGE as f64 * step[0], EDGE as f64 * step[1]];
-    let u0 = (bounds[0] / tile_span[0]).floor() as i32;
-    let v0 = (bounds[1] / tile_span[1]).floor() as i32;
-    let u1 = (bounds[2] / tile_span[0]).ceil() as i32;
-    let v1 = (bounds[3] / tile_span[1]).ceil() as i32;
-    if (u1 as i64 - u0 as i64).max(0) * (v1 as i64 - v0 as i64).max(0) > MAX_TILES as i64 {
-        return Err("oblique view exceeds its tile budget".into());
-    }
+    // Coarsen the sampling grid (never refuse) until the viewport fits the tile budget.
+    let (tile_span, u0, v0, u1, v1) = loop {
+        let tile_span = [EDGE as f64 * step[0], EDGE as f64 * step[1]];
+        let u0 = (bounds[0] / tile_span[0]).floor() as i32;
+        let v0 = (bounds[1] / tile_span[1]).floor() as i32;
+        let u1 = (bounds[2] / tile_span[0]).ceil() as i32;
+        let v1 = (bounds[3] / tile_span[1]).ceil() as i32;
+        let count = (u1 as i64 - u0 as i64).max(0) * (v1 as i64 - v0 as i64).max(0);
+        if count <= MAX_TILES as i64 || !step.iter().all(|s| s.is_finite() && *s < 1e12) {
+            break (tile_span, u0, v0, u1, v1);
+        }
+        step = step.map(|s| s * 2.0);
+    };
+    // Equal nearest-first share per oblique layer-channel.
+    let sources = plan
+        .layers
+        .iter()
+        .filter(|layer| only.contains(&layer.layer_id))
+        .filter_map(|layer| {
+            let display = state.layers.iter().find(|l| l.layer_id == layer.layer_id && l.visible)?;
+            Some(
+                layer
+                    .channels
+                    .iter()
+                    .filter(|channel| {
+                        display
+                            .channels
+                            .iter()
+                            .any(|d| d.enabled && d.source_index as u32 == channel.source_index)
+                    })
+                    .count(),
+            )
+        })
+        .sum::<usize>()
+        .max(1);
+    let share = (MAX_TILES / sources).max(MIN_TILES_PER_SOURCE);
     let mut works = Vec::new();
     let mut needed = Vec::new();
     let mut seen = HashSet::new();
@@ -103,7 +137,8 @@ pub(super) async fn build(
         // The second key is stable when two tiles have identical focus distance.
         (distance(x, y).to_bits(), x, y)
     });
-    for layer in &plan.layers {
+    let coordinates = &coordinates[..coordinates.len().min(share)];
+    for layer in plan.layers.iter().filter(|layer| only.contains(&layer.layer_id)) {
         let Some(display_layer) = state
             .layers
             .iter()
@@ -116,7 +151,7 @@ pub(super) async fn build(
         if layer.chunk_shape_xyz.contains(&0) {
             return Err("invalid storage chunk geometry".into());
         }
-        for &(x, y) in &coordinates {
+        for &(x, y) in coordinates {
             cancellation.check()?;
             let world_frame = [
                 x as f64 * tile_span[0],
@@ -154,9 +189,6 @@ pub(super) async fn build(
                 else {
                     continue;
                 };
-                if works.len() >= MAX_TILES {
-                    return Err("oblique view exceeds its scalar tile budget".into());
-                }
                 let key = PlaneSampleId::Reslice(ResliceSampleId {
                     authority: state.tab_id.authority.clone(),
                     source: layer.source.clone(),

@@ -719,6 +719,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         .map(|layer| layer.transform)
         .ok_or("source plan has no reference image")?;
     let mut mappings = HashMap::new();
+    let mut oblique = std::collections::HashSet::<u64>::new();
     for layer in &plan.layers {
         let Some(display_layer) = layers.iter().find(|value| value.layer_id == layer.layer_id)
         else {
@@ -734,53 +735,10 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         let (source_bounds, source_cut) = match mapped {
             Ok(mapped) => mapped,
             Err(_) => {
-                let (mut tiles, complete) = reslice::build(
-                    &state,
-                    &plan,
-                    plane,
-                    cut,
-                    level,
-                    viewport,
-                    fetch_missing,
-                    fetch_limit,
-                    transport_generation,
-                    cancellation,
-                )
-                .await?;
-                if !complete {
-                    return Ok((width, height, Vec::new(), Vec::new(), false));
-                }
-                let (warped, warped_complete) = warp::build(
-                    &state,
-                    &plan,
-                    plane,
-                    cut,
-                    viewport,
-                    fetch_missing,
-                    fetch_limit,
-                    transport_generation,
-                    cancellation,
-                )
-                .await?;
-                if !warped_complete {
-                    return Ok((width, height, Vec::new(), Vec::new(), false));
-                }
-                tiles.extend(warped);
-                let (labels, labels_complete) = build_raw_label_tiles(
-                    &state,
-                    plane,
-                    cut,
-                    level,
-                    viewport,
-                    fetch_missing,
-                    fetch_limit,
-                    texture_resident,
-                    cancellation,
-                    on_retry,
-                )
-                .await?;
-                tiles.extend(labels);
-                return Ok((width, height, tiles, Vec::new(), labels_complete));
+                // This layer's placement tilts it through the plane: only it is resliced (below);
+                // every other layer keeps the ordinary thin-plane path.
+                oblique.insert(layer.layer_id);
+                continue;
             }
         };
         mappings.insert(layer.layer_id, (mapping, source_bounds, source_cut));
@@ -1095,6 +1053,25 @@ pub(in crate::app) async fn build_raw_plane_tiles(
             }
         }
     }
+    let mut oblique_complete = true;
+    if !oblique.is_empty() {
+        let (tiles, complete) = reslice::build(
+            &state,
+            &plan,
+            &oblique,
+            plane,
+            cut,
+            level,
+            viewport,
+            fetch_missing,
+            fetch_limit,
+            transport_generation,
+            cancellation,
+        )
+        .await?;
+        oblique_complete = complete;
+        output.extend(tiles);
+    }
     let (warped_tiles, warped_complete) = warp::build(
         &state,
         &plan,
@@ -1133,7 +1110,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         height,
         output,
         desired,
-        intensity_complete && labels_complete && warped_complete,
+        intensity_complete && labels_complete && warped_complete && oblique_complete,
     ))
 }
 
