@@ -164,32 +164,49 @@ impl SceneContextController {
             coordinate_units: session.resources.workspace().spatial_units.get_untracked(),
             timepoint: session.resources.workspace().timepoint.get_untracked(),
         });
-        let shape = session.resources.workspace().voxel_shape.get_untracked();
-        let mut hits = Vec::new();
-        for layer in layers.iter().filter(|layer| layer.visible) {
-            let dimensions = layer.storage.as_ref().map(|storage| {
-                let [z, y, x] = storage.level0_shape_zyx;
-                [x as f64, y as f64, z as f64]
-            }).or_else(|| shape.filter(|_| layer.instance_id == "primary").map(|s| s.map(f64::from)));
-            let Some(dimensions) = dimensions else { continue; };
-            let local = layer.transform.world_to_voxel(world);
-            if !(0..3).all(|d| local[d].is_finite() && local[d] >= 0. && local[d] < dimensions[d]) {
-                continue;
-            }
-            for channel in layer.channels.iter().filter(|channel| channel.enabled && channel.opacity > 0.) {
-                hits.push(SceneObjectHit {
-                    target: SceneObjectTarget::ImageChannel { layer_id: layer.layer_id, channel: channel.source_index },
-                    label: format!("{} · {}", layer.name, channel.label.clone().unwrap_or_else(|| format!("Channel {}", channel.source_index + 1))),
-                    distance: 0., surface_position: None,
-                });
-            }
-        }
+        // The server lists only instances with displayed tissue at this point; placed
+        // canvases of whole-organ instances overlap almost everywhere.
         self.generation.update_value(|g| *g = g.wrapping_add(1));
+        let Ok(ticket) = self.requests.issue(self.generation.get_value()) else { return; };
+        let request = SceneObjectPickRequest {
+            width: 1,
+            height: 1,
+            pixel: [0, 0],
+            scene: session.current_scientific_scene(),
+            focus_xyz: None,
+            image_volume_visible: false,
+            plane_world_xyz: Some(world),
+        };
         self.menu.set(Some(SceneContextMenu {
-            client, plane: Some(plane), plane_position, hits, selected: 0, loading: false, error: None,
+            client, plane: Some(plane), plane_position, hits: vec![], selected: 0, loading: true, error: None,
             dataset_id: format!("{}::{}", identity.workspace.source_id, identity.workspace.dataset_id.as_str()),
-            dataset_route: identity.route_name, server_origin: identity.origin, copy_feedback: None,
+            dataset_route: identity.route_name.clone(), server_origin: identity.origin.clone(), copy_feedback: None,
         }));
+        spawn_local(async move {
+            let target = crate::transport::core::route_target::<endpoints::SceneObjectsPick>(
+                &identity.origin,
+                &endpoints::DatasetPath { dataset: identity.route_name.clone() },
+                &NoParameters {},
+            );
+            let result = match target {
+                Ok(target) => post_route_abortable(&target, &request, ticket.signal()).await,
+                Err(error) => Err(error.into()),
+            };
+            if !session.workspace_requests.accepts(&identity) || !self.requests.accepts(&ticket) {
+                return;
+            }
+            self.requests.finish(&ticket);
+            self.menu.update(|menu| {
+                if let Some(menu) = menu {
+                    menu.loading = false;
+                    match result {
+                        Ok(response) => menu.hits = response.hits,
+                        Err(error) => menu.error = Some(error.to_string()),
+                    }
+                }
+            });
+            self.select(session, 0);
+        });
     }
 
     pub(in crate::app) fn open(
@@ -225,6 +242,7 @@ impl SceneContextController {
                 .presentation()
                 .image_volume_visible()
                 .get_untracked(),
+            plane_world_xyz: None,
         };
         self.menu.set(Some(SceneContextMenu {
             client,

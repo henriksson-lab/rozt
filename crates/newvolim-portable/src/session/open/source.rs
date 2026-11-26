@@ -51,7 +51,7 @@ impl LocalOmeZarrSource {
         self.spatial_axis(xyz).map_or(1, |axis| self.shape[axis])
     }
 
-    pub(crate) fn spatial_chunk_shape(&self, xyz: usize) -> u64 {
+    pub fn spatial_chunk_shape(&self, xyz: usize) -> u64 {
         self.spatial_axis(xyz)
             .map_or(1, |axis| self.chunk_shape[axis])
     }

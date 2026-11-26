@@ -293,6 +293,11 @@ pub struct SceneObjectPickRequest {
     /// Normalized fitted-camera focus, as in the renderer's camera-draw request.
     pub focus_xyz: Option<[f32; 3]>,
     pub image_volume_visible: bool,
+    /// 2D pick: the world point under the cursor on a displayed plane, in the reference
+    /// layer's voxel-edge convention. When set, the camera fields are ignored and image
+    /// channels are listed where they hold displayed tissue at that point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_world_xyz: Option<[f64; 3]>,
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(
@@ -328,7 +333,8 @@ pub struct SceneObjectHit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneObjectPickResponse {
     /// One nearest hit per object, including objects behind other surfaces.
-    /// Image channels are selectable by their calibrated volume bounds, not scalar thresholds.
+    /// Image channels are listed only where the ray (or plane point) meets displayed tissue:
+    /// a sample above the channel's window start inside its placed volume.
     pub hits: Vec<SceneObjectHit>,
 }
 

@@ -1,4 +1,5 @@
-//! Geometry-only context picking: all mesh hits plus calibrated volume domains.
+//! Context picking: all mesh hits, plus image channels whose placed volume holds displayed
+//! tissue along the ray (3D) or at the plane point (2D).
 use super::error::AnnotationError;
 use newvolim_api_contracts::endpoints::{
     SceneObjectHit, SceneObjectPickRequest, SceneObjectPickResponse, SceneObjectTarget,
@@ -6,7 +7,68 @@ use newvolim_api_contracts::endpoints::{
 use newvolim_portable::{render::rays::portable_scene_world_ray, session::LocalSession};
 use palace_frame::{CameraControls, FrameSize};
 
-pub(super) fn pick(session:LocalSession,request:SceneObjectPickRequest)->Result<SceneObjectPickResponse,AnnotationError> {pick_with_ray(session,request).map(|r|r.0)}
+pub(super) fn pick(session:LocalSession,request:SceneObjectPickRequest)->Result<SceneObjectPickResponse,AnnotationError> {
+    if let Some(world) = request.plane_world_xyz {
+        return pick_plane(session, request, world);
+    }
+    pick_with_ray(session,request).map(|r|r.0)
+}
+
+/// Coarsest pyramid level used for 3D ray content tests: about this many voxels on the
+/// longest axis, so one ray costs at most a few hundred samples per instance.
+const RAY_PROBE_MAX_AXIS: u64 = 256;
+/// 2D plane picks sample a finer level so that thin tissue edges still count.
+const PLANE_PROBE_MAX_AXIS: u64 = 1_024;
+
+fn channel_label(name: &str, channel: &newvolim_portable::session::ChannelSummary) -> String {
+    format!(
+        "{} · {}",
+        name,
+        channel
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("Channel {}", channel.source_index + 1))
+    )
+}
+
+/// 2D pick: image channels drawn on the plane (visible layer, enabled channel with opacity)
+/// whose placed volume holds tissue at the clicked point.
+fn pick_plane(
+    mut session: LocalSession,
+    request: SceneObjectPickRequest,
+    world: [f64; 3],
+) -> Result<SceneObjectPickResponse, AnnotationError> {
+    crate::movie_job::apply_scene(&mut session, &request.scene)
+        .map_err(AnnotationError::bad_request)?;
+    let mut hits = Vec::new();
+    for image in session.layer_channels().into_iter().filter(|l| l.visible) {
+        let transform: newvolim_scene::LayerTransform =
+            super::binding::scene_layer_transform(image.transform);
+        let local = transform.world_to_voxel(world);
+        for channel in image.channels.iter().filter(|c| c.enabled && c.opacity > 0.) {
+            let mut probe = super::tissue_probe::TissueProbe::new(
+                &session,
+                newvolim_scene::LayerId(image.layer_id),
+                channel.source_index,
+                PLANE_PROBE_MAX_AXIS,
+                channel.window_start,
+            )?;
+            if probe.tissue_at_edge_coordinate(local)? {
+                hits.push(SceneObjectHit {
+                    target: SceneObjectTarget::ImageChannel {
+                        layer_id: image.layer_id,
+                        channel: channel.source_index,
+                    },
+                    label: channel_label(&image.name, channel),
+                    distance: 0.,
+                    surface_position: None,
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| a.label.cmp(&b.label));
+    Ok(SceneObjectPickResponse { hits })
+}
 pub(super) fn pick_surfaces(session:LocalSession,request:SceneObjectPickRequest)->Result<newvolim_api_contracts::endpoints::SceneObjectSurfacePickResponse,AnnotationError> {
     let (_,coordinate_units)=session.spatial_calibration().map_err(|e|AnnotationError::bad_request(e.to_string()))?;
     let (response,ray)=pick_with_ray(session,request)?;
@@ -112,7 +174,24 @@ fn pick_with_ray(
                 let direction = std::array::from_fn(|d| endpoint[d] - origin[d]);
                 let dimensions: [f64; 3] =
                     std::array::from_fn(|d| source.source.spatial_shape(d) as f64);
-                if let Some(mut distance) = box_entry(origin, direction, dimensions) {
+                let Some((near, far)) = box_span(origin, direction, dimensions) else {
+                    continue;
+                };
+                // List the channel only where the ray meets displayed tissue, not merely its
+                // canvas: whole-organ instances share large, mostly empty canvases.
+                let mut probe = super::tissue_probe::TissueProbe::new(
+                    &session,
+                    newvolim_scene::LayerId(image.layer_id),
+                    channel.source_index,
+                    RAY_PROBE_MAX_AXIS,
+                    state.map_or(channel.window_start, |c| f64::from(c.window[0])),
+                )?;
+                let Some(tissue) = probe.first_tissue_on_ray(origin, direction, near, far)?
+                else {
+                    continue;
+                };
+                {
+                    let mut distance = tissue;
                     // Only a displayed isosurface defines a surface point; direct volume
                     // rendering has no well-defined surface, so it keeps the bounds-only hit.
                     let mut surface_position = None;
@@ -208,7 +287,13 @@ fn isosurface_hit(
     })))
 }
 
+#[cfg(test)]
 fn box_entry(origin: [f64; 3], direction: [f64; 3], shape: [f64; 3]) -> Option<f64> {
+    box_span(origin, direction, shape).map(|(near, _)| near)
+}
+
+/// Ray parameters where the ray enters and leaves the voxel-centre box (entry clamped to 0).
+fn box_span(origin: [f64; 3], direction: [f64; 3], shape: [f64; 3]) -> Option<(f64, f64)> {
     let mut near = 0f64;
     let mut far = f64::INFINITY;
     for d in 0..3 {
@@ -228,7 +313,7 @@ fn box_entry(origin: [f64; 3], direction: [f64; 3], shape: [f64; 3]) -> Option<f
             return None;
         }
     }
-    Some(near)
+    Some((near, far))
 }
 
 #[cfg(test)]
