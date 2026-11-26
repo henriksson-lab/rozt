@@ -160,14 +160,19 @@ impl VolumeTransportTelemetry {
     }
 }
 
+/// Refining frames of the newest request are shown: the server rate-limits them, and they are
+/// the only sign of progress during a long settled refinement. A refining frame of an older
+/// request is shown only when nothing was presented for its key yet.
 pub(in crate::app) fn should_present_server_volume_frame(
     progress: newvolim_protocol::FrameProgress,
     first_frame_for_key: bool,
+    latest_request: bool,
 ) -> bool {
     matches!(
         progress,
         newvolim_protocol::FrameProgress::Preview | newvolim_protocol::FrameProgress::Final
     ) || first_frame_for_key
+        || latest_request
 }
 
 #[derive(Clone, Copy)]

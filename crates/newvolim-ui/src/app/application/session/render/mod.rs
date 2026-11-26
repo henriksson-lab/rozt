@@ -786,8 +786,8 @@ impl Session {
         // motion alive, and the request-id guard above guarantees it cannot move backwards. Do
         // not let this older frame mark the current presentation key and suppress the newer
         // preview: that caused an abrupt frame-rate cliff exactly when input first exceeded the
-        // renderer's service rate. Refinement checkpoints are still held after the first image.
-        if should_present_server_volume_frame(frame.progress, first_frame_for_key) {
+        // renderer's service rate. Rate-limited refinement checkpoints of the newest request are shown.
+        if should_present_server_volume_frame(frame.progress, first_frame_for_key, latest_request) {
             let status = server_frame_status(
                 &frame,
                 &sample,

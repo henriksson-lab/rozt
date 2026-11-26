@@ -15,7 +15,7 @@ use newvolim_protocol::{
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -25,6 +25,10 @@ const MAX_REFINEMENT_PASSES: u16 = 512;
 const MAX_RETAINED_VOLUME_SCENES: usize = 8;
 const DEFAULT_SLICE_AXIS: u32 = 2;
 const PALACE_REFINEMENT_IDLE: Duration = Duration::from_millis(120);
+/// While a settled/final request refines server-side, present the partial image at most this
+/// often, so a long refinement (many sources, slow device) shows progress instead of the last
+/// drag preview. Each present is one bounded settled pass plus a lossless encode.
+const PROGRESSIVE_FRAME_INTERVAL: Duration = Duration::from_millis(400);
 
 const fn refinement_continuation_work(convergence: FrameConvergence) -> VolumeRenderWork {
     if convergence.is_final() {
@@ -34,8 +38,14 @@ const fn refinement_continuation_work(convergence: FrameConvergence) -> VolumeRe
     }
 }
 
-const fn emit_nonfinal_preview(preview_sent: bool) -> bool {
-    !preview_sent
+fn emit_nonfinal_preview(preview_sent: bool, progressive_due: bool) -> bool {
+    !preview_sent || progressive_due
+}
+
+/// Whether enough wall time passed since the last image (or since refinement started) to
+/// present the current partial refinement.
+fn progressive_frame_due(last_frame_at: Option<Instant>, now: Instant) -> bool {
+    last_frame_at.is_some_and(|at| now.duration_since(at) >= PROGRESSIVE_FRAME_INTERVAL)
 }
 
 #[cfg(test)]
@@ -115,6 +125,10 @@ pub(crate) struct RefinementTelemetry {
     pub(crate) gpu_ms: f64,
     pub(crate) queue_ms: f64,
     pub(crate) since_present_ms: f64,
+    /// Wall clock of the last image sent for this request, or of the first refinement pass.
+    pub(crate) last_frame_at: Option<Instant>,
+    /// The pending present was scheduled for progress, not because refinement converged.
+    pub(crate) progressive_present: bool,
 }
 
 pub(crate) enum SocketPresentation {
@@ -377,14 +391,19 @@ impl SocketRenderSession {
                     // Sending periodic refining checkpoints therefore consumed encode/wire/decode
                     // bandwidth only to be discarded. Publish one preview, keep refinement on the
                     // server, and send the next image only when convergence is final.
-                    let presentation = emit_nonfinal_preview(completion.preview_sent).then_some(
-                        SocketPresentation::Frame {
-                            request: completion.request.clone(),
-                            rendered,
-                            progress: FrameProgress::Refining,
-                            refinement: completion.refinement,
-                        },
-                    );
+                    let progressive = completion.refinement.progressive_present;
+                    let mut refinement = completion.refinement;
+                    refinement.progressive_present = false;
+                    let presentation = emit_nonfinal_preview(completion.preview_sent, progressive)
+                        .then(|| {
+                            refinement.last_frame_at = Some(Instant::now());
+                            SocketPresentation::Frame {
+                                request: completion.request.clone(),
+                                rendered,
+                                progress: FrameProgress::Refining,
+                                refinement: completion.refinement,
+                            }
+                        });
                     SocketAction::continuing(
                         presentation,
                         SocketRenderTask {
@@ -392,12 +411,13 @@ impl SocketRenderSession {
                             request: completion.request,
                             preview_sent: true,
                             refinement_passes: completion.refinement_passes,
-                            refinement: completion.refinement,
+                            refinement,
                             work: VolumeRenderWork::Refine,
                             prepared_scene: completion.prepared_scene,
                             source_authorities: completion.source_authorities,
                             captured_session: completion.captured_session,
-                            delay: Some(PALACE_REFINEMENT_IDLE),
+                            // A progress image must not slow the refinement it reports on.
+                            delay: (!progressive).then_some(PALACE_REFINEMENT_IDLE),
                         },
                     )
                 }
@@ -420,7 +440,16 @@ impl SocketRenderSession {
                         "Palace did not converge within the bounded refinement pass limit",
                     );
                 }
-                let work = refinement_continuation_work(refined.convergence);
+                let now = Instant::now();
+                let mut work = refinement_continuation_work(refined.convergence);
+                if work == VolumeRenderWork::Refine {
+                    if progressive_frame_due(refinement.last_frame_at, now) {
+                        work = VolumeRenderWork::Present(VolumeRenderIntent::Settled);
+                        refinement.progressive_present = true;
+                    } else if refinement.last_frame_at.is_none() {
+                        refinement.last_frame_at = Some(now);
+                    }
+                }
                 SocketAction::continuing(
                     None,
                     SocketRenderTask {
@@ -618,8 +647,9 @@ mod cadence_tests {
 
     #[test]
     fn refinement_stays_server_side_after_first_preview_until_convergence() {
-        assert!(emit_nonfinal_preview(false));
-        assert!(!emit_nonfinal_preview(true));
+        assert!(emit_nonfinal_preview(false, false));
+        assert!(!emit_nonfinal_preview(true, false));
+        assert!(emit_nonfinal_preview(true, true));
         assert_eq!(
             refinement_continuation_work(FrameConvergence::Preview),
             VolumeRenderWork::Refine

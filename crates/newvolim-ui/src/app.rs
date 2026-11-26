@@ -55,18 +55,27 @@ mod composition_regression_tests {
     fn interactive_previews_remain_visible_after_renderer_service_rate_is_exceeded() {
         assert!(should_present_server_volume_frame(
             FrameProgress::Preview,
+            false,
             false
         ));
         assert!(should_present_server_volume_frame(
             FrameProgress::Refining,
-            true
+            true,
+            false
         ));
         assert!(!should_present_server_volume_frame(
             FrameProgress::Refining,
+            false,
             false
         ));
         assert!(should_present_server_volume_frame(
+            FrameProgress::Refining,
+            false,
+            true
+        ));
+        assert!(should_present_server_volume_frame(
             FrameProgress::Final,
+            false,
             false
         ));
     }
