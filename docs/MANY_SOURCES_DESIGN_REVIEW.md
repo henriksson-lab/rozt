@@ -86,7 +86,15 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
 
 - A content-addressed, stateless `GET` chunk route keyed by (dataset, publication-independent
   content revision, level, channel, chunk), without layer instance or view session, so bytes are
-  shared across instances, tabs and HTTP caches.
+  shared across instances, tabs and HTTP caches. Implemented for 2D plain tiles (branch
+  `content-chunk-get-route`):
+  `GET /v1/datasets/{canonical id}/content/{metadata revision}/source-chunks/{level}/{channel}/{array timepoint}/{plane}/{cut}?chunks=x.y.z_…`
+  (or `regions=x.y.z.u.v.w.h_…`), at most 64 entries in canonical ascending order, the same RZC1
+  reply as `source-chunks`, `Cache-Control: private, max-age=31536000, immutable`, a strong ETag
+  and 304 on `If-None-Match`; a stale revision is 409. The source plan carries each layer's
+  `arrayTimepoint`; plans without it keep the POST. The revision is the Zarr metadata hash only,
+  so an in-place rewrite of chunk bytes that leaves every metadata file unchanged is not
+  detected by browser caches. `/chunks` (3D, warp) is unchanged.
 - Plane-thick sub-box fetches for the warp path: request the voxel box around the cut plus the
   displacement bound instead of whole chunks.
 - Coarse-first acquisition across instances: a coarse level for the whole viewport first, then

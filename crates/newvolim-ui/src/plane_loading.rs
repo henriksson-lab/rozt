@@ -387,7 +387,138 @@ pub(crate) struct RawChunkRequest {
     pub(crate) plane: OrthogonalPlane,
     pub(crate) source_cut: u32,
     pub(crate) crop_uv: Option<[u32; 4]>,
+    /// Index on the source array's own T axis, from the source plan. `None` (older servers)
+    /// keeps the request on the session-scoped transport.
+    pub(crate) array_timepoint: Option<u32>,
     pub(crate) priority: f64,
+}
+
+/// What a content-addressed `GET` names apart from its chunk list: requests that agree on it
+/// may share one URL whichever layer instance, view or tab asked.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct ContentGroupKey {
+    pub(crate) dataset_id: String,
+    pub(crate) content_revision: String,
+    pub(crate) level: u32,
+    pub(crate) source_index: u32,
+    pub(crate) array_timepoint: u32,
+    pub(crate) plane: OrthogonalPlane,
+    pub(crate) cut: u32,
+    pub(crate) cropped: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ContentGroupKey {
+    /// The content address of a request, or `None` when it must use the session route.
+    pub(crate) fn of(request: &RawChunkRequest) -> Option<Self> {
+        let source = &request.source.source;
+        let content_revision = newvolim_protocol::source_content_revision(&source.source_revision);
+        if !newvolim_protocol::is_content_revision_token(content_revision) {
+            return None;
+        }
+        Some(Self {
+            dataset_id: source.dataset_id.as_str().to_owned(),
+            content_revision: content_revision.to_owned(),
+            level: request.source.level,
+            source_index: request.source.source_index,
+            array_timepoint: request.array_timepoint?,
+            plane: request.plane,
+            cut: request.source_cut,
+            cropped: request.crop_uv.is_some(),
+        })
+    }
+
+    pub(crate) fn path(&self) -> newvolim_api_contracts::endpoints::DatasetSourceContentChunksPath {
+        newvolim_api_contracts::endpoints::DatasetSourceContentChunksPath {
+            dataset: self.dataset_id.clone(),
+            revision: self.content_revision.clone(),
+            level: self.level,
+            channel: self.source_index,
+            timepoint: self.array_timepoint,
+            plane: self.plane.route_token().to_owned(),
+            cut: self.cut,
+        }
+    }
+}
+
+/// One content-addressed `GET`: its canonical chunk list and, per list entry, the indices of the
+/// requests it answers (several layer instances of one dataset share an entry).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct ContentBatch {
+    pub(crate) list: newvolim_protocol::SourceContentChunkList,
+    pub(crate) members: Vec<Vec<usize>>,
+}
+
+/// Plan the `GET`s for one content group. Entries are deduplicated and sorted canonically before
+/// batching, so a chunk set always produces the same URLs; batches are then ordered by their most
+/// urgent member, keeping centre-first acquisition.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn plan_content_batches(
+    requests: &[RawChunkRequest],
+) -> Result<Vec<ContentBatch>, String> {
+    let mut entries = BTreeMap::<([u32; 3], Option<[u32; 4]>), (Vec<usize>, [u32; 3], f64)>::new();
+    for (index, request) in requests.iter().enumerate() {
+        let entry = entries
+            .entry((request.source.chunk_xyz.0, request.crop_uv))
+            .or_insert_with(|| (Vec::new(), request.chunk_extent_xyz, f64::INFINITY));
+        entry.0.push(index);
+        entry.2 = entry.2.min(request.priority);
+    }
+    let cropped = requests
+        .first()
+        .is_some_and(|request| request.crop_uv.is_some());
+    if requests
+        .iter()
+        .any(|request| request.crop_uv.is_some() != cropped)
+    {
+        return Err("content chunk group mixes full and cropped transport".into());
+    }
+    let entries = entries.into_iter().collect::<Vec<_>>();
+    let ranges =
+        crate::source_batching::content_batch_ranges(entries.iter().map(|(_, entry)| entry.1))?;
+    let mut batches = ranges
+        .into_iter()
+        .map(|range| {
+            let slice = &entries[range];
+            let urgency = slice
+                .iter()
+                .map(|(_, entry)| entry.2)
+                .fold(f64::INFINITY, f64::min);
+            let list = if cropped {
+                newvolim_protocol::SourceContentChunkList::Regions(
+                    slice
+                        .iter()
+                        .map(|((chunk, crop), _)| {
+                            let [u, v, width, height] = crop.expect("cropped group");
+                            newvolim_protocol::SourcePlaneChunkRegion {
+                                chunk: newvolim_protocol::Xyz(*chunk),
+                                offset_uv: [u, v],
+                                extent_uv: [width, height],
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                newvolim_protocol::SourceContentChunkList::Chunks(
+                    slice
+                        .iter()
+                        .map(|((chunk, _), _)| newvolim_protocol::Xyz(*chunk))
+                        .collect(),
+                )
+            };
+            (
+                urgency,
+                ContentBatch {
+                    list,
+                    members: slice.iter().map(|(_, entry)| entry.0.clone()).collect(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    batches.sort_by(|left, right| left.0.total_cmp(&right.0));
+    Ok(batches.into_iter().map(|(_, batch)| batch).collect())
 }
 
 #[derive(Clone)]
@@ -1056,6 +1187,7 @@ mod tests {
             plane,
             source_cut: cut,
             crop_uv,
+            array_timepoint: Some(0),
             priority: 0.0,
         }
     }
@@ -1269,5 +1401,128 @@ mod tests {
         assert_eq!(metrics.entries, 2);
         assert_eq!(metrics.bytes, 48);
         assert_eq!(metrics.in_flight, 0);
+    }
+
+    fn content_request(
+        instance: &str,
+        publication: u64,
+        chunk: [u32; 3],
+        crop_uv: Option<[u32; 4]>,
+        priority: f64,
+    ) -> RawChunkRequest {
+        let mut request = block_request(OrthogonalPlane::Xy, 1, crop_uv, 0);
+        request.source.source.source_revision =
+            format!("dataset-v{publication};zarr-metadata-sha256:abc123");
+        request.source.source.publication =
+            PinnedDatasetVersion::new(NonZeroU64::new(publication).unwrap());
+        request.source.source.layer_instance = instance.into();
+        request.source.chunk_xyz = newvolim_protocol::Xyz(chunk);
+        request.priority = priority;
+        request
+    }
+
+    #[test]
+    fn content_addresses_ignore_instance_publication_and_view() {
+        let one = ContentGroupKey::of(&content_request("base", 1, [0, 0, 0], None, 0.0)).unwrap();
+        let two = ContentGroupKey::of(&content_request("copy", 7, [0, 0, 0], None, 0.0)).unwrap();
+        assert_eq!(one, two);
+        assert_eq!(one.content_revision, "zarr-metadata-sha256:abc123");
+        let path = one.path();
+        assert_eq!(path.dataset, "image");
+        assert_eq!(path.revision, "zarr-metadata-sha256:abc123");
+        assert_eq!((path.level, path.channel, path.timepoint), (0, 0, 0));
+        assert_eq!((path.plane.as_str(), path.cut), ("xy", 1));
+        // Without the plan's array timepoint (an older server) the session route remains.
+        let mut legacy = content_request("base", 1, [0, 0, 0], None, 0.0);
+        legacy.array_timepoint = None;
+        assert!(ContentGroupKey::of(&legacy).is_none());
+        // A revision that cannot be a URL segment also stays on the session route.
+        let mut odd = content_request("base", 1, [0, 0, 0], None, 0.0);
+        odd.source.source.source_revision = "dataset-v1;a/b".into();
+        assert!(ContentGroupKey::of(&odd).is_none());
+        // Cropped and full transport never share a group.
+        assert_ne!(
+            ContentGroupKey::of(&content_request(
+                "base",
+                1,
+                [0, 0, 0],
+                Some([0, 0, 1, 1]),
+                0.0
+            )),
+            Some(one)
+        );
+    }
+
+    #[test]
+    fn content_batches_are_canonical_shared_and_urgent_first() {
+        let limit = newvolim_protocol::MAX_CONTENT_CHUNKS_PER_GET as u32;
+        // Two instances of one dataset ask for the same chunks in a different order; one far
+        // batch and one batch holding the focus.
+        let mut requests = Vec::new();
+        for x in (0..limit + 2).rev() {
+            requests.push(content_request("base", 1, [x, 0, 0], None, f64::from(x)));
+        }
+        requests.push(content_request("copy", 2, [limit + 1, 0, 0], None, -1.0));
+        requests.push(content_request("copy", 2, [3, 0, 0], None, 50.0));
+        let batches = plan_content_batches(&requests).unwrap();
+        assert_eq!(batches.len(), 2);
+        // The batch with the most urgent member (priority -1 at x = limit + 1) comes first.
+        let newvolim_protocol::SourceContentChunkList::Chunks(first) = &batches[0].list else {
+            panic!("full chunk group");
+        };
+        assert_eq!(
+            first,
+            &vec![
+                newvolim_protocol::Xyz([limit, 0, 0]),
+                newvolim_protocol::Xyz([limit + 1, 0, 0])
+            ]
+        );
+        assert_eq!(batches[1].list.len(), limit as usize);
+        // Every list is the canonical query form the server accepts.
+        for batch in &batches {
+            let parsed =
+                newvolim_protocol::SourceContentChunkList::from_query(&batch.list.to_query())
+                    .unwrap();
+            assert_eq!(parsed, batch.list);
+            assert_eq!(batch.members.len(), batch.list.len());
+        }
+        // Shared entries answer both instances; every request is answered exactly once.
+        let mut answered = batches
+            .iter()
+            .flat_map(|batch| batch.members.iter().flatten().copied())
+            .collect::<Vec<_>>();
+        answered.sort_unstable();
+        assert_eq!(answered, (0..requests.len()).collect::<Vec<_>>());
+        let shared = batches[0].members[1].clone();
+        assert_eq!(shared.len(), 2);
+        // The same set in another order plans the same URLs.
+        let mut reversed = requests.clone();
+        reversed.reverse();
+        let again = plan_content_batches(&reversed).unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .map(|batch| batch.list.clone())
+                .collect::<Vec<_>>(),
+            batches
+                .iter()
+                .map(|batch| batch.list.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let regions = plan_content_batches(&[
+            content_request("base", 1, [1, 0, 0], Some([2, 0, 2, 2]), 1.0),
+            content_request("base", 1, [1, 0, 0], Some([0, 0, 2, 2]), 0.0),
+        ])
+        .unwrap();
+        assert_eq!(
+            regions[0].list.to_query().regions.as_deref(),
+            Some("1.0.0.0.0.2.2_1.0.0.2.0.2.2")
+        );
+        assert!(plan_content_batches(&[
+            content_request("base", 1, [1, 0, 0], Some([0, 0, 2, 2]), 0.0),
+            content_request("base", 1, [0, 0, 0], None, 0.0),
+        ])
+        .is_err());
     }
 }
