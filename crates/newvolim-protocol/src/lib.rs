@@ -7,10 +7,10 @@
 mod annotations;
 
 /// Most image instances one view (comparison) restores and renders.
-pub const MAX_IMAGE_INSTANCES: usize = 32;
+pub const MAX_IMAGE_INSTANCES: usize = 64;
 /// Most image channels enabled at once across all instances; the native 3D raycaster composes
 /// every enabled channel in one pass (palace `MAX_RAYCAST_CHANNELS`).
-pub const MAX_ENABLED_IMAGE_CHANNELS: usize = 32;
+pub const MAX_ENABLED_IMAGE_CHANNELS: usize = 64;
 mod common;
 mod coordinates;
 mod jobs;
