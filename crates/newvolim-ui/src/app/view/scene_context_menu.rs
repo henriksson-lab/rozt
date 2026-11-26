@@ -78,7 +78,7 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                                     .map(|item|view!{<super::surface_controls::SurfaceDisplayEditor item=item/>})}
                             }.into_any(),
                             Some(SceneObjectTarget::ImageChannel{layer_id,channel})=>view!{
-                                <div class="hint">{if is_plane { "Selected by image bounds on this slice" } else if can_copy { "Picked on the displayed isosurface" } else { "Selected by volume bounds; set the channel to Isosurface to copy a surface position" }}</div>
+                                <div class="hint">{if is_plane { "Images with displayed signal at this point" } else if can_copy { "Picked on the displayed isosurface" } else { "Images with displayed signal along the ray; set the channel to Isosurface to copy a surface position" }}</div>
                                 <ImageChannelDisplayEditor layer_id=layer_id channel=channel/>
                             }.into_any(),
                             None=>().into_any(),
