@@ -7,6 +7,7 @@ pub(in crate::app) mod catalog_components;
 pub(in crate::app) mod channel_components;
 pub(in crate::app) mod image_group_controls;
 pub(in crate::app) mod input_policy;
+pub(in crate::app) mod linked_cursor;
 pub(in crate::app) mod metadata_components;
 pub(in crate::app) mod ortho_components;
 mod ortho_gesture;

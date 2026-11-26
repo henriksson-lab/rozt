@@ -122,6 +122,10 @@ pub(in crate::app) enum PresentationCommand {
     PaneSlotsRestored(Vec<newvolim_protocol::PaneSlotConfig>),
     PlaneBookmarksChanged(Vec<newvolim_protocol::PlaneBookmark>),
     ActivePaneChanged(u8),
+    LinkedCursorChanged(bool),
+    /// Pointer position for the linked cursor (reference voxel coordinates, continuous), with
+    /// the pane it came from; `None` when the pointer left the 2D panes.
+    LinkedCursorMoved(Option<LinkedCursorPosition>),
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +163,16 @@ pub(in crate::app) struct PresentationDomainStore {
     slot_contents: Memo<[Option<newvolim_protocol::PaneSlotContent>; 4]>,
     plane_bookmarks: RwSignal<Vec<newvolim_protocol::PlaneBookmark>>,
     active_pane: RwSignal<u8>,
+    linked_cursor: RwSignal<bool>,
+    linked_cursor_position: RwSignal<Option<LinkedCursorPosition>>,
+}
+
+/// Where the pointer is in the reference image: continuous voxel coordinates (voxel centres at
+/// n + 0.5), and the slot of the pane it hovers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) struct LinkedCursorPosition {
+    pub(in crate::app) pane: u8,
+    pub(in crate::app) voxel: [f64; 3],
 }
 
 macro_rules! read_signal { ($($name:ident : $ty:ty),+ $(,)?) => {$(pub(in crate::app) fn $name(self) -> ReadSignal<$ty> { self.$name.read_only() })+}; }
@@ -171,7 +185,7 @@ impl PresentationDomainStore {
         movie: Option<MovieProject>, movie_time: f64, movie_playing: bool, movie_frame_scene: Option<SceneSnapshot>,
         layer_card_expanded: HashMap<u64, bool>, sam_card_expanded: HashMap<String, bool>,
         pane_slots: Vec<newvolim_protocol::PaneSlotConfig>, plane_bookmarks: Vec<newvolim_protocol::PlaneBookmark>,
-        active_pane: u8);
+        active_pane: u8, linked_cursor: bool, linked_cursor_position: Option<LinkedCursorPosition>);
     pub(in crate::app) fn slot_contents(self) -> Memo<[Option<newvolim_protocol::PaneSlotContent>; 4]> {
         self.slot_contents
     }
@@ -264,6 +278,17 @@ impl PresentationDomainStore {
             }),
             PresentationCommand::PaneSlotsRestored(slots) => self.pane_slots.set(slots),
             PresentationCommand::PlaneBookmarksChanged(bookmarks) => self.plane_bookmarks.set(bookmarks),
+            PresentationCommand::LinkedCursorChanged(enabled) => {
+                self.linked_cursor.set(enabled);
+                if !enabled {
+                    self.linked_cursor_position.set(None);
+                }
+            }
+            PresentationCommand::LinkedCursorMoved(position) => {
+                if self.linked_cursor_position.get_untracked() != position {
+                    self.linked_cursor_position.set(position);
+                }
+            }
             PresentationCommand::ActivePaneChanged(slot) => {
                 if self.active_pane.get_untracked() != slot {
                     self.active_pane.set(slot)
@@ -312,6 +337,8 @@ impl PresentationDomainStore {
             }),
             plane_bookmarks: RwSignal::new(Vec::new()),
             active_pane: RwSignal::new(0),
+            linked_cursor: RwSignal::new(false),
+            linked_cursor_position: RwSignal::new(None),
             movie_time: RwSignal::new(0.0),
             movie_playing: RwSignal::new(false),
             movie_frame_scene: RwSignal::new(None),

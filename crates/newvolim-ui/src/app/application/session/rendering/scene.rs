@@ -733,6 +733,7 @@ impl Session {
                     .get_untracked(),
                 pane_slots: self.resources.presentation().pane_slots().get_untracked(),
                 plane_bookmarks: self.resources.presentation().plane_bookmarks().get_untracked(),
+                linked_cursor: self.resources.presentation().linked_cursor().get_untracked(),
             },
             slice_channel_windows: {
                 let windows = self.resources.workspace().slice_windows.get_untracked();
@@ -920,6 +921,11 @@ impl Session {
         self.resources.presentation().apply(
             crate::app::services::presentation_store::PresentationCommand::CenteredZoomChanged(
                 snapshot.workspace.centered_2d_zoom,
+            ),
+        );
+        self.resources.presentation().apply(
+            crate::app::services::presentation_store::PresentationCommand::LinkedCursorChanged(
+                snapshot.workspace.linked_cursor,
             ),
         );
         self.resources.presentation().apply(

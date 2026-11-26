@@ -269,6 +269,10 @@ pub struct WorkspaceView {
     /// Named plane positions stored with a view. Choosing one sets the active pane.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plane_bookmarks: Vec<PlaneBookmark>,
+    /// Linked cursor: the 3D position under the pointer in one 2D pane is marked in every other
+    /// pane (projected into its plane). Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linked_cursor: bool,
 }
 
 /// What one grid slot shows.
@@ -447,6 +451,9 @@ fn is_zero(value: &i32) -> bool {
 fn is_true(value: &bool) -> bool {
     *value
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 impl Default for WorkspaceView {
     fn default() -> Self {
@@ -460,6 +467,7 @@ impl Default for WorkspaceView {
             time_selection_policy: TimeSelectionPolicy::default(),
             pane_slots: Vec::new(),
             plane_bookmarks: Vec::new(),
+            linked_cursor: false,
         }
     }
 }

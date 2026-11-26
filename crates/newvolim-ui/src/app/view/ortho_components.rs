@@ -896,6 +896,22 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         }
     };
     let on_move = move |ev: web_sys::PointerEvent| {
+        if session.resources.presentation().linked_cursor().get_untracked() {
+            if let Some((at, _)) = world_at(&ev) {
+                let (h_axis, v_axis, cut_axis) = plane.axes();
+                let mut voxel = [0.0; 3];
+                voxel[h_axis] = at[0];
+                voxel[v_axis] = at[1];
+                voxel[cut_axis] = f64::from(render_cut.get_untracked()) + 0.5;
+                crate::app::view::linked_cursor::publish(
+                    session,
+                    Some(crate::app::services::presentation_store::LinkedCursorPosition {
+                        pane: pane_id.0,
+                        voxel,
+                    }),
+                );
+            }
+        }
         if let Some((at, input_viewport)) = world_at(&ev) {
             if crate::app::features::deformation::drag_to(
                 session,
@@ -1593,6 +1609,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             on:pointerleave=move |_| {
                 gestures.clear_cursors();
                 session.clear_hovered_labels();
+                crate::app::view::linked_cursor::publish(session, None);
             }
             on:dblclick=on_double
             on:wheel=on_wheel
@@ -1606,6 +1623,23 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     content_bounds: Signal::derive(move || placement().map(|(l,t,w,h)| [l,t,w,h])),
                 }
             />
+            {move || {
+                // Linked cursor from another pane: DOM lines only, the image is not redrawn.
+                let presentation = session.resources.presentation();
+                let position = presentation.linked_cursor_position().get()
+                    .filter(|position| presentation.linked_cursor().get() && position.pane != pane_id.0)?;
+                let viewport = projection()?.viewport;
+                let slab = presentation.pane_slot(pane_id.0).slab.extent_before_after();
+                let (at, on_plane) = crate::app::view::linked_cursor::in_pane(position, plane, render_cut.get(), slab);
+                let [x, y] = viewport.voxel_to_screen(at);
+                let [width, height] = viewport.pane_size;
+                (x >= 0.0 && y >= 0.0 && x <= width && y <= height).then(|| view! {
+                    <div class="linked-cursor-h" class:off-plane=!on_plane style=format!("top:{y:.1}px")></div>
+                    <div class="linked-cursor-v" class:off-plane=!on_plane style=format!("left:{x:.1}px")></div>
+                    <div class="linked-cursor-ring" class:off-plane=!on_plane style=format!("left:{x:.1}px;top:{y:.1}px")
+                        title=if on_plane { "Linked cursor (in this plane)" } else { "Linked cursor (off this plane)" }></div>
+                })
+            }}
             <canvas class="sam-preview-raster" node_ref=sam_preview_canvas style=move || {
                 if !sam_enabled {
                     return "display:none".to_owned();

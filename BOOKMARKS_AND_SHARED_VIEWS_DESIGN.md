@@ -412,3 +412,18 @@ chunks are the ones containing the cut; the server reads their neighbours along 
 reduces, and replies in the plane format. The parameter is part of the ETag and of the browser
 and in-memory cache keys. Occupancy culling covers every chunk the slab reaches. Deformed
 (B-spline) and oblique-mapped layers still draw the single plane.
+
+### `linkedCursor`: pointer position shared across panes
+
+`"linkedCursor": true` (workspace field, omitted when false; toggle "Linked cursor" in the View
+ribbon's Navigation group) marks the 3D point under the pointer in one 2D pane in every other 2D
+pane. The point is the hovered pane's in-plane position at its displayed slice centre, in
+reference voxels. Each other pane draws a full-width/height line pair and a ring at the point's
+projection into its plane: solid when the point lies in that pane's displayed slice (or slab),
+dashed when it lies off it. Two XY panes at different z (a locked offset pair) therefore show the
+same x, y. The marker is DOM over the image, updated at most once per animation frame; it never
+re-renders image data, and it disappears when the pointer leaves the panes.
+
+The 3D pane draws no marker: its frames are rendered on the server (or by WebGPU) with a camera
+the browser does not reproduce, so a point marker would need either a duplicated camera model
+(easy to get subtly wrong) or a volume re-render per pointer move.

@@ -389,6 +389,11 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                     on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::CenteredZoomChanged(event_target_checked(&ev)))/>
                 "Centre zoom"
             </label>
+            <label class="ribbon-check" title="Mark the 3D position under the pointer in every other pane (2D and 3D)">
+                <input type="checkbox" prop:checked=move || session.resources.presentation().linked_cursor().get()
+                    on:change=move |ev| session.resources.presentation().apply(crate::app::services::presentation_store::PresentationCommand::LinkedCursorChanged(event_target_checked(&ev)))/>
+                "Linked cursor"
+            </label>
         </RibbonGroup>
         <div class="ribbon-group active-pane-group"><div class="ribbon-group-body">
             <PaneSlotControls
