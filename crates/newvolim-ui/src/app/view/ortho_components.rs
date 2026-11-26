@@ -497,7 +497,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             return None;
         }
         let (anchor, full) = untrack(|| {
-            crate::app::features::layer_pose::gizmo_anchor(session, tool, plane, render_cut.get_untracked())
+            crate::app::features::layer_pose::gizmo_anchor(
+                session,
+                tool,
+                plane,
+                render_cut.get_untracked(),
+                session.resources.presentation().active_pane().get_untracked() == pane_id.0,
+            )
         })?;
         if !full {
             return None;
@@ -1758,7 +1764,13 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 // the pivot (or the layer centre projected here); a dashed pivot marker in panes
                 // whose slice does not hold the explicit pivot.
                 let tool = pose_tool?;
-                let (anchor, full) = crate::app::features::layer_pose::gizmo_anchor(session, tool, plane, render_cut.get())?;
+                let (anchor, full) = crate::app::features::layer_pose::gizmo_anchor(
+                    session,
+                    tool,
+                    plane,
+                    render_cut.get(),
+                    session.resources.presentation().active_pane().get() == pane_id.0,
+                )?;
                 let viewport = projection()?.viewport;
                 let [x, y] = viewport.voxel_to_screen(anchor);
                 let [width, height] = viewport.pane_size;

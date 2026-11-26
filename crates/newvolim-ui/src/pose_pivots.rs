@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-/// Explicit pivots per image instance (dataset physical coordinates). Only finite points are
-/// stored; a layer without one rotates about its own centre.
+/// Explicit pivots per image instance, in each layer's own frame (so they move with the
+/// layer). Only finite points are stored; a layer without one rotates about its own centre.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PivotBook(HashMap<String, [f64; 3]>);
 

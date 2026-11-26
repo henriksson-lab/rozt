@@ -227,7 +227,7 @@ pub fn App() -> impl IntoView {
     let session = Session::new();
     provide_context(session);
     crate::app::features::deformation::DeformationEditor::provide();
-    let pose_tool = crate::app::features::layer_pose::PoseTool::provide();
+    let pose_tool = crate::app::features::layer_pose::PoseTool::provide(session);
     crate::app::features::undo_history::provide(session);
     session.connect();
     window_event_listener(leptos::ev::popstate, move |_| {

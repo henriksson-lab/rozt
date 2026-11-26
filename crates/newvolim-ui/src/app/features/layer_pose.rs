@@ -50,9 +50,12 @@ struct PoseDrag {
 pub(in crate::app) struct PoseTool {
     /// Instance armed for interactive transform.
     target: RwSignal<Option<String>>,
-    /// Pivots per image instance, in dataset physical (scene world) coordinates. A layer
-    /// without one rotates about its own centre.
+    /// Pivots per image instance, in that layer's own frame (the frame its canonical placement
+    /// maps to dataset physical), so a pivot moves with its image on every translation and
+    /// rotation, and undo/redo of the pose restores it. A layer without one rotates about its
+    /// own centre.
     pivots: RwSignal<PivotBook>,
+    session: Session,
     drag: StoredValue<Option<PoseDrag>>,
     /// Pose to preview on the next animation frame (coalesced pointer moves).
     pending_preview: StoredValue<Option<(u64, RigidPlacement)>>,
@@ -69,8 +72,9 @@ pub(in crate::app) struct PoseTool {
 }
 
 impl PoseTool {
-    pub(in crate::app) fn provide() -> Self {
+    pub(in crate::app) fn provide(session: Session) -> Self {
         let tool = Self {
+            session,
             target: RwSignal::new(None),
             pivots: RwSignal::new(PivotBook::default()),
             drag: StoredValue::new(None),
@@ -112,13 +116,18 @@ impl PoseTool {
         self.target.get_untracked().is_some()
     }
 
-    /// The explicit pivot of `instance` (tracked).
+    /// The explicit pivot of `instance` in dataset physical coordinates, at the layer's current
+    /// pose (tracked).
     pub(in crate::app) fn pivot_of(self, instance: &str) -> Option<[f64; 3]> {
-        self.pivots.with(|book| book.get(instance))
+        let local = self.pivots.with(|book| book.get(instance))?;
+        let pose = self.session.resources.workspace().layers.with(|layers| {
+            layers.iter().find(|layer| layer.instance_id == instance).map(effective_placement)
+        })?;
+        Some(pose.transform_point(local))
     }
 
     pub(in crate::app) fn pivot_of_untracked(self, instance: &str) -> Option<[f64; 3]> {
-        self.pivots.with_untracked(|book| book.get(instance))
+        untrack(|| self.pivot_of(instance))
     }
 
     /// The explicit pivot of the armed layer (tracked).
@@ -127,9 +136,16 @@ impl PoseTool {
         self.pivot_of(&instance)
     }
 
-    /// Set (or clear) the pivot of `instance`.
+    /// Set (or clear) the pivot of `instance`, given in dataset physical coordinates: it is
+    /// stored in the layer's own frame at its current pose.
     pub(in crate::app) fn set_pivot_of(self, instance: &str, pivot: Option<[f64; 3]>) {
-        self.pivots.update(|book| book.set(instance, pivot));
+        let local = pivot.and_then(|world| {
+            let pose = self.session.resources.workspace().layers.with_untracked(|layers| {
+                layers.iter().find(|layer| layer.instance_id == instance).map(effective_placement)
+            })?;
+            Some(pose.inverse_point(world))
+        });
+        self.pivots.update(|book| book.set(instance, local));
     }
 
     /// Set (or clear) the pivot of the armed layer. Returns false when no layer is armed.
@@ -301,7 +317,9 @@ fn apply_local(session: Session, layer_id: u64, pose: RigidPlacement) {
 /// effective pivot, and whether the full gizmo applies there (an explicit pivot on this slice,
 /// or no explicit pivot: the layer centre projected into the pane). `None` when no layer is
 /// armed.
-pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plane, cut: u32) -> Option<([f64; 2], bool)> {
+/// The active pane (the last one pressed or right-clicked) always shows the full gizmo, so an
+/// armed layer is never left without one.
+pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plane, cut: u32, active: bool) -> Option<([f64; 2], bool)> {
     let instance = tool.target.get()?;
     let layer = session.resources.workspace().layers.with(|layers| {
         layers
@@ -313,7 +331,7 @@ pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plan
     match tool.pivot_of(&layer.instance_id) {
         Some(pivot) => {
             let voxel = world_to_voxel(session, pivot)?;
-            Some(([voxel[h], voxel[v]], voxel[c].floor() == f64::from(cut)))
+            Some(([voxel[h], voxel[v]], active || voxel[c].floor() == f64::from(cut)))
         }
         None => {
             let voxel = world_to_voxel(session, layer_centre(&layer))?;
@@ -736,3 +754,22 @@ pub(in crate::app) fn volume_translate(
     }
 }
 
+
+/// Arm `instance` from a pane's context menu at `point` (dataset physical, on that pane's slice
+/// `plane` at `cut`). The layer keeps its own pivot when that lies on this slice; otherwise the
+/// pivot becomes the clicked point, so the gizmo is under the pointer in the pane the user used.
+pub(in crate::app) fn arm_at(session: Session, tool: PoseTool, instance: String, plane: Plane, point: Option<[f64; 3]>) {
+    tool.arm(session, Some(instance.clone()));
+    if tool.target.get_untracked().as_deref() != Some(instance.as_str()) {
+        return;
+    }
+    let Some(point) = point else { return };
+    let c = plane.axes().2;
+    let slice = |world: [f64; 3]| world_to_voxel(session, world).map(|voxel| voxel[c].floor());
+    let keep = tool
+        .pivot_of_untracked(&instance)
+        .is_some_and(|pivot| slice(pivot).is_some() && slice(pivot) == slice(point));
+    if !keep {
+        tool.set_pivot_of(&instance, Some(point));
+    }
+}
