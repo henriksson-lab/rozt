@@ -138,3 +138,19 @@ See `docs/performance-many-instances.md` for measurements after each step.
   0.56 s after ready, release→final 1.8 s; both shared views load.
 - **Not done:** shared brick atlas (no per-source binding exists to consolidate after the
   Palace review; deferred), native u16 on `/chunks`, warp decode in the worker.
+
+### 2026-11-26, later: progressive refinement frames
+
+- **Progress images during settled refinement** (`1e4dbcc`, `ffee35e`). The server used to send
+  nothing between the first preview and the final frame. It now presents the partial refinement
+  (one bounded settled pass, lossless) when at least max(400 ms, 5 × last present cost) passed
+  since the last image, and the client shows refining frames of the newest request. Lavapipe
+  under host load 22–30, 23-source view, orbit release → final: old build none within 60 s
+  (2 runs), new build 48.5 / 55.2 s with images arriving throughout. On 9876: release → final
+  2.1 s, first final 0.54 s after ready.
+- **Native u16 on `/chunks`: not done.** Chunk responses go through the zstd/gzip compression
+  layer, which removes the widened high bytes; with uniform records and occupancy the payload is
+  already a few MB, so packing would save little wire and no client memory.
+- **Warp decode in a worker: not done.** Identity B-spline fields no longer take the warp path,
+  so only genuinely deformed instances pay for it; the worker plumbing is not cheap.
+- Deployed newvolim `ffee35e` + palace-dev `0ae50f4` on 9876.
