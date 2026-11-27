@@ -21,8 +21,10 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 512 * 1024 * 1024_u64)]
     pub(crate) palace_gpu_cache_bytes: u64,
 
-    /// Ceiling for the Palace GPU cache when a scene with many sources needs more than
-    /// `--palace-gpu-cache-bytes` (about 160 MiB per source). 0 = no growth.
+    /// Ceiling for the Palace GPU cache when a scene needs more than `--palace-gpu-cache-bytes`
+    /// (about 160 MiB per source, and more after a frame exhausts the cache). Growth is always
+    /// bounded by the device's free memory less a reserve (10%, at least 1 GiB) for other
+    /// processes. 0 = bounded only by the device; a value at or below the base disables growth.
     #[arg(long, default_value_t = 0_u64)]
     pub(crate) palace_gpu_cache_max_bytes: u64,
 

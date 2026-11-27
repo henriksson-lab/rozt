@@ -494,10 +494,17 @@ fn render_volume_frame_with_prepared_native(
                         root.display()
                     );
                 }
-                Err(error) => eprintln!(
+                Err(error) if native_summary.len() <= 4 => eprintln!(
                     "Palace native route declined {} after capability admission: {error} \
                      (channels: window, opacity, opacity reference scale, displaced: {native_summary:?})",
                     root.display()
+                ),
+                Err(error) => eprintln!(
+                    "Palace native route declined {} after capability admission: {error} \
+                     ({} channels, {} displaced)",
+                    root.display(),
+                    native_summary.len(),
+                    native_summary.iter().filter(|channel| channel.3).count()
                 ),
             }
         }
