@@ -190,12 +190,14 @@ pub(in crate::app) fn PlacementRibbon(
         tool.set_pivot_of(&instance, Some(pivot));
     };
     let armed = move || {
-        let armed = pose_tool.and_then(|tool| tool.target().get());
-        armed.is_some() && armed == layer.with(|layer| layer.as_ref().map(|layer| layer.instance_id.clone()))
+        pose_tool.is_some_and(|tool| {
+            layer.with(|layer| layer.as_ref().is_some_and(|layer| tool.is_member(&layer.instance_id)))
+        })
     };
+    let armed_count = move || pose_tool.map_or(0, |tool| tool.members().len());
     let copy_pose = move |_| {
         let Some(layer) = layer.get_untracked() else { return };
-        let text = crate::app::features::layer_pose::pose_json(session, &layer);
+        let text = crate::app::features::layer_pose::export_pose_json(session, &layer);
         leptos::task::spawn_local(async move {
             use crate::app::services::browser_clipboard::{write_browser_clipboard, write_legacy_browser_clipboard};
             let result = match write_browser_clipboard(&text).await {
@@ -210,7 +212,7 @@ pub(in crate::app) fn PlacementRibbon(
     };
     let download_pose = move |_| {
         let Some(layer) = layer.get_untracked() else { return };
-        let text = crate::app::features::layer_pose::pose_json(session, &layer);
+        let text = crate::app::features::layer_pose::export_pose_json(session, &layer);
         let name = format!("pose_{}.json", layer.instance_id);
         if let Err(message) = crate::app::features::layer_pose::download_text(&name, &text) {
             session.fail(message);
@@ -252,7 +254,7 @@ pub(in crate::app) fn PlacementRibbon(
             </div>
             <div class="placement-actions">
                 {move || pose_tool.map(|tool| if armed() {
-                    view! { <span class="pose-armed-chip" title="Gizmo in the 2D panes: drag the centre to move, the ring to rotate, the square to move the pivot (Shift = finer); arrows move 1 voxel (Shift 10), comma and period rotate 0.5° (Shift 2°); Esc ends">"armed"
+                    view! { <span class="pose-armed-chip" title="Gizmo in the 2D panes: drag the centre to move, the ring to rotate, the square to move the pivot (Shift = finer); arrows move 1 voxel (Shift 10), comma and period rotate 0.5° (Shift 2°); Esc ends">{move || if armed_count() > 1 { format!("armed: {} layers", armed_count()) } else { "armed".to_owned() }}
                         <button class="plain-button" aria-label="Stop transforming" on:click=move |_| tool.arm(session, None)>"✕"</button></span> }.into_any()
                 } else {
                     view! { <button class="plain-button" disabled=fixed

@@ -379,7 +379,7 @@ struct RendererTelemetry {
 
 thread_local! {
     static TELEMETRY: RefCell<RendererTelemetry> = RefCell::new(RendererTelemetry::default());
-    static LAYER_PREVIEW: Cell<Option<LayerPreview>> = const { Cell::new(None) };
+    static LAYER_PREVIEW: RefCell<Option<LayerPreview>> = const { RefCell::new(None) };
     static LAYER_PREVIEW_GENERATION: Cell<u64> = const { Cell::new(0) };
     static SCENE_INSTALL_SEQ: Cell<u64> = const { Cell::new(0) };
 }
@@ -398,9 +398,10 @@ pub(in crate::app) enum PlanePreview {
 /// Live pose preview of one image layer: its resident tiles are re-placed (or dimmed) on the
 /// GPU, with no refetch, reslice or scene rebuild. After release it keeps applying to a pane
 /// until that pane installs a scene built with the committed pose.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct LayerPreview {
-    pub(in crate::app) layer_id: u64,
+    /// The layers moved together by the same world transform.
+    pub(in crate::app) layer_ids: Vec<u64>,
     /// For XY, XZ and YZ panes.
     pub(in crate::app) planes: [PlanePreview; 3],
     pub(in crate::app) release_seq: Option<u64>,
@@ -408,13 +409,13 @@ pub(in crate::app) struct LayerPreview {
 }
 
 pub(in crate::app) fn set_layer_preview(preview: Option<LayerPreview>) {
-    LAYER_PREVIEW.with(|value| value.set(preview));
+    LAYER_PREVIEW.with(|value| *value.borrow_mut() = preview);
     LAYER_PREVIEW_GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
 }
 
 /// The drag ended: keep the preview on each pane only until it installs a newer scene.
 pub(in crate::app) fn release_layer_preview() {
-    if let Some(mut preview) = LAYER_PREVIEW.with(Cell::get) {
+    if let Some(mut preview) = LAYER_PREVIEW.with(|value| value.borrow().clone()) {
         preview.release_seq = Some(SCENE_INSTALL_SEQ.with(Cell::get));
         preview.released_at = Some(now());
         set_layer_preview(Some(preview));
@@ -431,10 +432,10 @@ fn next_install_seq() -> u64 {
 
 /// Opacity factor of a layer's tiles in a pane under the live preview (dimmed when stale).
 fn preview_opacity(pane: &PaneRenderState, layer_id: u64) -> f32 {
-    let Some(preview) = LAYER_PREVIEW.with(Cell::get) else {
+    let Some(preview) = LAYER_PREVIEW.with(|value| value.borrow().clone()) else {
         return 1.0;
     };
-    if preview.layer_id != layer_id || preview.release_seq.is_some_and(|seq| pane.install_seq > seq) {
+    if !preview.layer_ids.contains(&layer_id) || preview.release_seq.is_some_and(|seq| pane.install_seq > seq) {
         return 1.0;
     }
     let index = match pane.semantic.plane.as_str() {
@@ -448,7 +449,7 @@ fn preview_opacity(pane: &PaneRenderState, layer_id: u64) -> f32 {
 
 /// The pane's scene with the live preview applied, if one applies to it.
 fn previewed_scene<'a>(pane: &'a PaneRenderState) -> std::borrow::Cow<'a, [RetainedTile]> {
-    let Some(preview) = LAYER_PREVIEW.with(Cell::get) else {
+    let Some(preview) = LAYER_PREVIEW.with(|value| value.borrow().clone()) else {
         return std::borrow::Cow::Borrowed(&pane.scene);
     };
     if preview.release_seq.is_some_and(|seq| pane.install_seq > seq) {
@@ -460,11 +461,11 @@ fn previewed_scene<'a>(pane: &'a PaneRenderState) -> std::borrow::Cow<'a, [Retai
         "yz" => 2,
         _ => return std::borrow::Cow::Borrowed(&pane.scene),
     };
-    if !pane.scene.iter().any(|tile| tile.layer_id == preview.layer_id && tile.warp.is_none()) {
+    if !pane.scene.iter().any(|tile| preview.layer_ids.contains(&tile.layer_id) && tile.warp.is_none()) {
         return std::borrow::Cow::Borrowed(&pane.scene);
     }
     let mut scene = pane.scene.clone();
-    for tile in scene.iter_mut().filter(|tile| tile.layer_id == preview.layer_id && tile.warp.is_none()) {
+    for tile in scene.iter_mut().filter(|tile| preview.layer_ids.contains(&tile.layer_id) && tile.warp.is_none()) {
         match preview.planes[index] {
             PlanePreview::Exact([a, b, c, d, e, f]) => {
                 let [ox, oy, ux, uy, vx, vy] = tile.world_frame;
@@ -2830,7 +2831,7 @@ impl PlaneGlRenderer {
     ) -> Result<(), String> {
         let started = now();
         // A released preview that no pane picked up within 10 s (its scene never changed) ends.
-        if let Some(preview) = LAYER_PREVIEW.with(Cell::get) {
+        if let Some(preview) = LAYER_PREVIEW.with(|value| value.borrow().clone()) {
             if preview.released_at.is_some_and(|at| started - at > 10_000.0) {
                 set_layer_preview(None);
             }
@@ -2839,9 +2840,9 @@ impl PlaneGlRenderer {
         if preview_generation != self.preview_generation {
             self.preview_generation = preview_generation;
             // Only panes that show the previewed layer change.
-            let layer = LAYER_PREVIEW.with(Cell::get).map(|preview| preview.layer_id);
+            let layers = LAYER_PREVIEW.with(|value| value.borrow().clone()).map(|preview| preview.layer_ids);
             for (surface, pane) in self.panes.iter_mut() {
-                if layer.is_none_or(|layer| pane.scene.iter().any(|tile| tile.layer_id == layer)) {
+                if layers.as_ref().is_none_or(|layers| pane.scene.iter().any(|tile| layers.contains(&tile.layer_id))) {
                     pane.draw_plan_dirty = true;
                     self.dirty_panes.insert(*surface);
                 }

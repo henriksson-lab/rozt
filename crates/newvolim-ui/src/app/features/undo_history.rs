@@ -45,6 +45,38 @@ fn current_pose(session: Session, layer_id: u64) -> Option<newvolim_protocol::Ri
     })
 }
 
+/// Undo or redo one image instance's placement through its own placement stacks.
+fn step_placement(session: Session, key: &str, instance_id: &str, redo: bool) {
+    let Some(layer_id) = layer_of(session, instance_id) else {
+        return;
+    };
+    let Some(now) = current_pose(session, layer_id) else {
+        return;
+    };
+    let placement = session.resources.placement();
+    let target = if redo {
+        placement.pop_redo(key)
+    } else {
+        placement.pop_undo(key)
+    };
+    let Some(target) = target else {
+        return;
+    };
+    // The state being left goes onto the opposite stack, so the step can be reversed.
+    placement.apply(if redo {
+        PlacementCommand::RememberPlacement {
+            key: key.to_owned(),
+            placement: now,
+        }
+    } else {
+        PlacementCommand::RedoRemembered {
+            key: key.to_owned(),
+            placement: now,
+        }
+    });
+    session.set_image_placement(layer_id, target, false);
+}
+
 fn apply(session: Session, entry: &HistoryEntry, redo: bool) {
     match &entry.feature {
         HistoryFeature::Annotations => {
@@ -67,35 +99,11 @@ fn apply(session: Session, entry: &HistoryEntry, redo: bool) {
                 SegmentationCommand::CorrectionUndo
             });
         }
-        HistoryFeature::Placement { key, instance_id } => {
-            let Some(layer_id) = layer_of(session, instance_id) else {
-                return;
-            };
-            let Some(now) = current_pose(session, layer_id) else {
-                return;
-            };
-            let placement = session.resources.placement();
-            let target = if redo {
-                placement.pop_redo(key)
-            } else {
-                placement.pop_undo(key)
-            };
-            let Some(target) = target else {
-                return;
-            };
-            // The state being left goes onto the opposite stack, so the step can be reversed.
-            placement.apply(if redo {
-                PlacementCommand::RememberPlacement {
-                    key: key.clone(),
-                    placement: now,
-                }
-            } else {
-                PlacementCommand::RedoRemembered {
-                    key: key.clone(),
-                    placement: now,
-                }
-            });
-            session.set_image_placement(layer_id, target, false);
+        HistoryFeature::Placement { key, instance_id } => step_placement(session, key, instance_id, redo),
+        HistoryFeature::PlacementGroup { members } => {
+            for (key, instance_id) in members {
+                step_placement(session, key, instance_id, redo);
+            }
         }
         HistoryFeature::Deformation { instance_id } => {
             let (Some(editor), Some(layer_id)) =

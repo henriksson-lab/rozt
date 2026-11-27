@@ -73,27 +73,52 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                             let menu_plane = state.plane;
                             view! {
                                 <div class="pose-menu-actions">
-                                    {picked_layer.map(|(instance, name)| view! {
+                                    {picked_layer.clone().map(|(instance, name)| view! {
                                         <button type="button" class="plain-button"
-                                            title="Transform this image with the gizmo in the 2D panes: drag its centre to move, its ring to rotate, its square to move the pivot; arrows and , . nudge; Esc ends"
-                                            on:click=move |_| {
-                                                if let Some(plane) = menu_plane {
+                                            title="Transform this image with the gizmo in the 2D panes: drag its centre to move, its ring to rotate, its square to move the pivot; arrows and , . nudge; Esc ends. Shift-click adds it to the images already selected."
+                                            on:click=move |ev: web_sys::MouseEvent| {
+                                                if ev.shift_key() {
+                                                    tool.toggle_member(session, instance.clone());
+                                                } else if let Some(plane) = menu_plane {
                                                     crate::app::features::layer_pose::arm_at(session, tool, instance.clone(), plane, pivot);
                                                 } else {
                                                     tool.arm(session, Some(instance.clone()));
                                                 }
                                                 if let Some(editor) = deform_editor { editor.set_target(Some(instance.clone())); }
-                                                session.set_ui_status(format!("Transforming {name}: drag the gizmo centre to move, the ring to rotate; Esc when done"));
+                                                let count = tool.members_untracked().len();
+                                                session.set_ui_status(if count > 1 {
+                                                    format!("Transforming {count} images together: drag the gizmo centre to move, the ring to rotate; Esc when done")
+                                                } else {
+                                                    format!("Transforming {name}: drag the gizmo centre to move, the ring to rotate; Esc when done")
+                                                });
                                                 controller.close();
                                             }>"Select for transform"</button>
                                     })}
+                                    {picked_layer.filter(|_| tool.target().get_untracked().is_some()).map(|(instance, _)| {
+                                        let member = tool.is_member(&instance);
+                                        view! {
+                                            <button type="button" class="plain-button"
+                                                title=if member { "Leave the others selected and take this image out of the set moved together" } else { "Move and rotate this image together with the images already selected" }
+                                                on:click=move |_| {
+                                                    tool.toggle_member(session, instance.clone());
+                                                    let count = tool.members_untracked().len();
+                                                    session.set_ui_status(format!("{count} image{} selected for transform", if count == 1 { "" } else { "s" }));
+                                                    controller.close();
+                                                }>{if member { "Remove from transform selection" } else { "Add to transform selection" }}</button>
+                                        }
+                                    })}
                                     {pivot.map(|pivot| {
-                                        // The armed layer's pivot; without an armed layer, the picked image's.
-                                        let owner = tool.target().get_untracked()
-                                            .or_else(|| picked_instance.clone());
-                                        owner.map(|owner| view! {
-                                            <button type="button" class="plain-button" title="Rotate the transformed image about this point"
-                                                on:click=move |_| { tool.set_pivot_of(&owner, Some(pivot)); controller.close(); }>"Set pivot here"</button>
+                                        // The armed set's pivot; without an armed set, the picked image's.
+                                        let armed = tool.target().get_untracked().is_some();
+                                        let picked = picked_instance.clone();
+                                        (armed || picked.is_some()).then(|| view! {
+                                            <button type="button" class="plain-button" title="Rotate the transformed image(s) about this point"
+                                                on:click=move |_| {
+                                                    if !tool.set_armed_pivot(Some(pivot)) {
+                                                        if let Some(owner) = picked.as_deref() { tool.set_pivot_of(owner, Some(pivot)); }
+                                                    }
+                                                    controller.close();
+                                                }>"Set pivot here"</button>
                                         })
                                     })}
                                 </div>

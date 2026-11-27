@@ -195,6 +195,7 @@ pub(in crate::app) fn LayerCard(
     // The selected image layer is the Deform tab's target; clicking a card selects its layer.
     let editor = use_context::<crate::app::features::deformation::DeformationEditor>();
     let select_instance = StoredValue::new(instance_id.clone());
+    let pose_tool = use_context::<crate::app::features::layer_pose::PoseTool>();
     let selected = move || {
         editor.is_some_and(|editor| {
             crate::app::features::deform_ribbon::active_instance(session, editor).as_deref()
@@ -212,9 +213,19 @@ pub(in crate::app) fn LayerCard(
     let metadata_dataset = (!dataset.is_empty()).then_some(dataset.clone());
     view! {
         <div class="feature-card image-layer-card" class:selected-layer=selected
+            class:pose-armed=move || pose_tool.is_some_and(|tool| tool.is_member(&select_instance.get_value()))
             aria-current=move || selected().then_some("true")
-            on:click=move |_| if let Some(editor) = editor {
-                if !selected() { editor.set_target(Some(select_instance.get_value())); }
+            on:click=move |ev: web_sys::MouseEvent| {
+                // Shift-click adds the layer to (or removes it from) the set transformed together.
+                if ev.shift_key() {
+                    if let Some(tool) = pose_tool {
+                        tool.toggle_member(session, select_instance.get_value());
+                        return;
+                    }
+                }
+                if let Some(editor) = editor {
+                    if !selected() { editor.set_target(Some(select_instance.get_value())); }
+                }
             }>
             <div class="card-header">
                 <button class="card-disclosure" aria-label="Show or hide image layer settings"

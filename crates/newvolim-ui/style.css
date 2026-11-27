@@ -535,6 +535,7 @@ button { cursor: pointer; }
 .compact-button { padding: 3px 6px; font-size: 11px; }
 .image-layer-card { padding: 4px; }
 .image-layer-card.selected-layer { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.image-layer-card.pose-armed { box-shadow: inset 3px 0 0 #ff4fd8, 0 0 0 1px #ff4fd8; }
 .layer-channels > summary { cursor: pointer; color: var(--muted-light); font-size: 10px; }
 .placement-axes { display: flex; gap: 3px; }
 .placement-axes .ribbon-number input { width: 58px; }

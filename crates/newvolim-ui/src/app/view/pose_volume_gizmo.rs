@@ -6,7 +6,7 @@
 //! committed as one undo step on release.
 use super::source_axis_gizmo::SourceAxisGizmo;
 use crate::app::application::session::Session;
-use crate::app::features::layer_pose::{volume_gizmo_state, volume_translate, PoseTool};
+use crate::app::features::layer_pose::{armed_start_poses, volume_gizmo_state, volume_translate, PoseTool};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use newvolim_protocol::RigidPlacement;
@@ -16,8 +16,6 @@ const SEND_MS: f64 = 250.0;
 
 #[derive(Clone, Copy)]
 struct PoseAxisDrag {
-    layer_id: u64,
-    start_pose: RigidPlacement,
     start_point: [f64; 3],
     axis: AxisDrag,
     delta: [f64; 3],
@@ -34,6 +32,8 @@ pub(in crate::app) fn PoseVolumeGizmo() -> impl IntoView {
     // (world point, world step, projected [point, point + step * e_x, e_y, e_z])
     let projected = RwSignal::new(None::<([f64; 3], f64, [Option<[f64; 3]>; 4])>);
     let drag = StoredValue::new(None::<PoseAxisDrag>);
+    // Start poses of every armed layer for the drag in progress.
+    let starts = StoredValue::new(Vec::<(u64, RigidPlacement)>::new());
     let requests = crate::app::core::request_authority::RequestAuthority::<u64>::new();
     let generation = StoredValue::new(0u64);
     Effect::new(move || {
@@ -130,7 +130,7 @@ pub(in crate::app) fn PoseVolumeGizmo() -> impl IntoView {
         if ev.buttons() & 1 == 0 {
             // Release missed: finish this drag rather than continue it.
             drag.set_value(None);
-            volume_translate(session, d.layer_id, d.start_pose, d.delta, true);
+            starts.with_value(|starts| volume_translate(session, starts, d.delta, true));
             return;
         }
         ev.prevent_default();
@@ -146,14 +146,14 @@ pub(in crate::app) fn PoseVolumeGizmo() -> impl IntoView {
         }
         drag.set_value(Some(d));
         if send {
-            volume_translate(session, d.layer_id, d.start_pose, d.delta, false);
+            starts.with_value(|starts| volume_translate(session, starts, d.delta, false));
         }
     };
     let up = move |ev: web_sys::PointerEvent| {
         if let Some(d) = drag.get_value() {
             ev.stop_propagation();
             drag.set_value(None);
-            volume_translate(session, d.layer_id, d.start_pose, d.delta, true);
+            starts.with_value(|starts| volume_translate(session, starts, d.delta, true));
         }
     };
     view! {
@@ -163,7 +163,7 @@ pub(in crate::app) fn PoseVolumeGizmo() -> impl IntoView {
                 ev.stop_propagation();
                 if let Some(d) = drag.get_value() {
                     drag.set_value(None);
-                    volume_translate(session, d.layer_id, d.start_pose, d.delta, true);
+                    starts.with_value(|starts| volume_translate(session, starts, d.delta, true));
                 }
             }>
             <svg width="100%" height="100%" style="overflow:visible;pointer-events:none">
@@ -182,9 +182,8 @@ pub(in crate::app) fn PoseVolumeGizmo() -> impl IntoView {
                                 {
                                     let _ = element.set_pointer_capture(ev.pointer_id());
                                 }
+                                starts.set_value(armed_start_poses(session, tool));
                                 drag.set_value(Some(PoseAxisDrag {
-                                    layer_id: layer.layer_id,
-                                    start_pose: crate::app::features::annotations::placement::effective_placement(&layer),
                                     start_point: point,
                                     axis: controller,
                                     delta: [0.0; 3],

@@ -811,3 +811,23 @@ Every pointer gesture that needed Alt/Option or Ctrl was replaced:
 
 Keyboard shortcuts with Ctrl/Cmd (undo, redo) and Alt+A (select no knots; Esc does the same)
 are unchanged.
+
+### Several layers moved together (2026-11-27)
+
+The armed set may hold several layers, transformed as one rigid body:
+
+- "Select for transform" (pane menu) arms exactly the picked image; Shift-clicking it, or
+  "Add to transform selection" / "Remove from transform selection" in the same menu (works on
+  every platform), or Shift-clicking a layer card, adds or removes one image. Armed cards are
+  outlined in magenta; Deform > Transform shows "armed: N layers ✕". Esc clears the set. The
+  reference image cannot be armed.
+- The gizmo, key nudges and 3D arrows apply one world transform `G` to every armed layer
+  (`pose' = pose.then(G)`, i.e. `world' = G·world`), so relative poses stay exact.
+- Pivot of a set: the centroid of the armed layers' centres, or a group pivot set with the square
+  handle, "Set pivot here" or (for a single layer) the ribbon fields; it is stored in the first
+  layer's frame, so it moves with the set, and belongs to that set (it resets when the set
+  changes). Single layers keep their own per-layer pivots.
+- The GPU live preview covers every armed layer. One drag (or key burst) is one undo step for
+  the whole set (`HistoryFeature::PlacementGroup`).
+- "Copy pose" / "Save pose" on an armed layer of a set export a JSON array with every armed
+  layer, same schema each, `pivotXyz` the set's pivot.

@@ -23,6 +23,8 @@ pub(in crate::app) enum HistoryFeature {
     LabelCorrection,
     /// Rigid placement of one image instance; `key` is the placement store's undo key.
     Placement { key: String, instance_id: String },
+    /// Rigid placements of several image instances moved together: one step for all.
+    PlacementGroup { members: Vec<(String, String)> },
     /// Displacement field (and placement) of one image instance.
     Deformation { instance_id: String },
 }
