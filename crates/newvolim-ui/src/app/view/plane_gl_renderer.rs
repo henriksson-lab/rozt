@@ -2838,9 +2838,13 @@ impl PlaneGlRenderer {
         let preview_generation = LAYER_PREVIEW_GENERATION.with(Cell::get);
         if preview_generation != self.preview_generation {
             self.preview_generation = preview_generation;
+            // Only panes that show the previewed layer change.
+            let layer = LAYER_PREVIEW.with(Cell::get).map(|preview| preview.layer_id);
             for (surface, pane) in self.panes.iter_mut() {
-                pane.draw_plan_dirty = true;
-                self.dirty_panes.insert(*surface);
+                if layer.is_none_or(|layer| pane.scene.iter().any(|tile| tile.layer_id == layer)) {
+                    pane.draw_plan_dirty = true;
+                    self.dirty_panes.insert(*surface);
+                }
             }
         }
         let gpu_query = self
