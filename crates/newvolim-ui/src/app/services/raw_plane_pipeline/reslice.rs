@@ -180,8 +180,12 @@ pub(super) async fn build(
                 size: [EDGE; 2],
             };
             let chunks = grid.touched_chunks(layer.dimensions_xyz, layer.chunk_shape_xyz)?;
-            // Empty neighborhoods produce transparent NaN tiles. Retaining them records
-            // coverage of empty viewport regions without imposing primary-image bounds.
+            if chunks.is_empty() {
+                // The tile lies wholly outside this layer: every sample would be NaN. Emitting it
+                // anyway gave each plane step of a tilted layer hundreds of fully transparent
+                // textures to sample and upload (the thin-plane path emits none outside a layer).
+                continue;
+            }
             for channel in &layer.channels {
                 let Some(display) = display_layer
                     .channels

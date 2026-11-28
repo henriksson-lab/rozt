@@ -2223,9 +2223,12 @@ impl PlaneGlRenderer {
         Ok(())
     }
 
-    /// Least-recently used resident scalar resource (2D array layer or warp volume) that no
-    /// retained pane scene references.
-    fn lru_unprotected(&self, protected: &KeySet) -> Option<RawTextureKey> {
+    /// Resident scalar resources (2D array layers and warp volumes) that no retained pane scene
+    /// references, least recently used first. One scan and sort serves a whole eviction run:
+    /// array layers free GPU bytes only when their bank empties, so a run may evict many
+    /// resources, and rescanning every resident key per eviction made uploads at the budget
+    /// quadratic in the cache size.
+    fn lru_unprotected(&self, protected: &KeySet) -> Vec<RawTextureKey> {
         let layers = self
             .textures
             .iter()
@@ -2236,10 +2239,43 @@ impl PlaneGlRenderer {
             .iter()
             .filter(|(key, _)| !protected.contains(*key))
             .map(|(key, volume)| (volume.used, key));
-        layers
-            .chain(volumes)
-            .min_by_key(|(used, _)| *used)
-            .map(|(_, key)| key.clone())
+        let mut candidates = layers.chain(volumes).collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|(used, _)| *used);
+        candidates.into_iter().map(|(_, key)| key.clone()).collect()
+    }
+
+    /// At the GPU budget, free layers of `class` by evicting its least recently used unprotected
+    /// textures: the new tile reuses an existing bank slot, no bytes are admitted and no other
+    /// class's cache is touched. Evicts enough for every queued upload of the class at once, so
+    /// a burst of new tiles (a plane step of a resliced layer) costs one scan, not one per tile.
+    fn recycle_array_layers(&mut self, class: TextureArrayClass) -> bool {
+        let wanted = 1 + self
+            .pending_uploads
+            .iter()
+            .filter(|tile| tile.warp.is_none() && texture_array_class(tile) == class)
+            .count();
+        let protected = self.protected_keys();
+        let mut candidates = self
+            .textures
+            .iter()
+            .filter(|(key, texture)| {
+                !protected.contains(*key)
+                    && self
+                        .texture_banks
+                        .get(&texture.bank)
+                        .is_some_and(|bank| bank.class == class)
+            })
+            .map(|(key, texture)| (texture.used, key.clone()))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return false;
+        }
+        let count = wanted.min(candidates.len());
+        candidates.select_nth_unstable_by_key(count - 1, |(used, _)| *used);
+        for (_, key) in candidates.into_iter().take(count) {
+            self.evict(&key);
+        }
+        true
     }
 
     fn evict_unused_warp_fields(&mut self) {
@@ -2476,23 +2512,25 @@ impl PlaneGlRenderer {
                 self.gpu_budget_bytes
             ));
         }
+        if self.gpu_bytes().saturating_add(bytes) <= self.gpu_budget_bytes {
+            return Ok(());
+        }
         let protected = self.protected_keys();
-        while self.gpu_bytes().saturating_add(bytes) > self.gpu_budget_bytes {
-            let Some(key) = self.lru_unprotected(&protected) else {
-                // Only resources of the scenes on screen remain. The budget bounds what is
-                // *cached*; refusing the visible scene would blank every pane (e.g. many displaced
-                // instances, each with 3D warp volumes). Allow the visible scene up to a hard
-                // multiple of the budget; real GPU pressure still lowers the budget through
-                // context loss.
-                let ceiling = self.visible_scene_ceiling();
-                if self.gpu_bytes().saturating_add(bytes) > ceiling {
-                    return Err(format!(
-                        "visible plane scene exceeds the {ceiling}-byte GPU ceiling"
-                    ));
-                }
-                return Ok(());
-            };
+        for key in self.lru_unprotected(&protected) {
             self.evict(&key);
+            if self.gpu_bytes().saturating_add(bytes) <= self.gpu_budget_bytes {
+                return Ok(());
+            }
+        }
+        // Only resources of the scenes on screen remain. The budget bounds what is *cached*;
+        // refusing the visible scene would blank every pane (e.g. many displaced instances, each
+        // with 3D warp volumes). Allow the visible scene up to a hard multiple of the budget;
+        // real GPU pressure still lowers the budget through context loss.
+        let ceiling = self.visible_scene_ceiling();
+        if self.gpu_bytes().saturating_add(bytes) > ceiling {
+            return Err(format!(
+                "visible plane scene exceeds the {ceiling}-byte GPU ceiling"
+            ));
         }
         Ok(())
     }
@@ -2514,13 +2552,9 @@ impl PlaneGlRenderer {
         });
     }
 
-    fn allocate_array_layer(
-        &mut self,
-        class: TextureArrayClass,
-        internal: u32,
-        layer_bytes: usize,
-    ) -> Result<(u64, u32), String> {
-        if let Some(bank_id) = self
+    /// Take a free layer of a bank of `class`, if any.
+    fn free_array_layer(&mut self, class: TextureArrayClass) -> Option<(u64, u32)> {
+        let bank_id = self
             .banks_by_class
             .get(&class)
             .into_iter()
@@ -2530,18 +2564,36 @@ impl PlaneGlRenderer {
                 self.texture_banks
                     .get(bank_id)
                     .is_some_and(|bank| !bank.free_layers.is_empty())
-            })
+            })?;
+        let bank = self
+            .texture_banks
+            .get_mut(&bank_id)
+            .expect("indexed array bank exists");
+        let layer = bank
+            .free_layers
+            .pop()
+            .expect("bank advertised a free layer");
+        bank.live_layers += 1;
+        Some((bank_id, layer))
+    }
+
+    fn allocate_array_layer(
+        &mut self,
+        class: TextureArrayClass,
+        internal: u32,
+        layer_bytes: usize,
+    ) -> Result<(u64, u32), String> {
+        if let Some(slot) = self.free_array_layer(class) {
+            return Ok(slot);
+        }
+        // At the budget, reuse slots of this class held by unprotected cached tiles before
+        // admitting (and evicting for) a new bank.
+        if self.gpu_bytes().saturating_add(layer_bytes) > self.gpu_budget_bytes
+            && self.recycle_array_layers(class)
         {
-            let bank = self
-                .texture_banks
-                .get_mut(&bank_id)
-                .expect("indexed array bank exists");
-            let layer = bank
-                .free_layers
-                .pop()
-                .expect("bank advertised a free layer");
-            bank.live_layers += 1;
-            return Ok((bank_id, layer));
+            if let Some(slot) = self.free_array_layer(class) {
+                return Ok(slot);
+            }
         }
         // First reserve the one layer required for correctness. Bank capacity is then expanded
         // only into genuinely free budget, so a nearly-full protected scene cannot fail merely
@@ -2549,28 +2601,8 @@ impl PlaneGlRenderer {
         self.admit_auxiliary_bytes(layer_bytes)?;
         // Admission may have evicted an unprotected layer from a compatible bank. Reuse that
         // slot instead of allocating reserved array capacity that is no longer necessary.
-        if let Some(bank_id) = self
-            .banks_by_class
-            .get(&class)
-            .into_iter()
-            .flatten()
-            .copied()
-            .find(|bank_id| {
-                self.texture_banks
-                    .get(bank_id)
-                    .is_some_and(|bank| !bank.free_layers.is_empty())
-            })
-        {
-            let bank = self
-                .texture_banks
-                .get_mut(&bank_id)
-                .expect("indexed array bank exists");
-            let layer = bank
-                .free_layers
-                .pop()
-                .expect("bank advertised a free layer");
-            bank.live_layers += 1;
-            return Ok((bank_id, layer));
+        if let Some(slot) = self.free_array_layer(class) {
+            return Ok(slot);
         }
         // Count identities, not tile instances: the same immutable texture may
         // appear in multiple panes. Include this upload even though it has just
@@ -2704,10 +2736,10 @@ impl PlaneGlRenderer {
             return;
         }
         let protected = self.protected_keys();
-        while self.gpu_bytes() > self.gpu_budget_bytes {
-            let Some(key) = self.lru_unprotected(&protected) else {
+        for key in self.lru_unprotected(&protected) {
+            if self.gpu_bytes() <= self.gpu_budget_bytes {
                 break;
-            };
+            }
             self.evict(&key);
         }
     }
