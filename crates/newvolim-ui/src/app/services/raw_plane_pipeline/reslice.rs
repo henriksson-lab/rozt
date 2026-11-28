@@ -31,23 +31,58 @@ struct TileWork {
     inverted: bool,
 }
 
-fn cached_words(cache: &ChunkCache, work: &TileWork) -> Option<HashMap<[u32; 3], Arc<[u32]>>> {
-    work.requests
-        .iter()
-        .map(|request| cache.get(request).map(|words| (request.chunk_xyz.0, words)))
-        .collect()
+/// The resident source chunks one tile samples, in a dense table over the chunk-index box they
+/// span (a tile touches a handful of chunks; a hashed lookup per trilinear corner made sampling
+/// dominate every plane step of a tilted layer).
+struct TileChunks {
+    start: [u32; 3],
+    dims: [u32; 3],
+    words: Vec<Option<Arc<[u32]>>>,
 }
 
-fn sample(work: &TileWork, words: &HashMap<[u32; 3], Arc<[u32]>>) -> Vec<f32> {
+fn cached_words(cache: &ChunkCache, work: &TileWork) -> Option<TileChunks> {
+    let mut start = [u32::MAX; 3];
+    let mut end = [0u32; 3];
+    for request in &work.requests {
+        let xyz = request.chunk_xyz.0;
+        for d in 0..3 {
+            start[d] = start[d].min(xyz[d]);
+            end[d] = end[d].max(xyz[d]);
+        }
+    }
+    if work.requests.is_empty() {
+        return Some(TileChunks { start: [0; 3], dims: [0; 3], words: Vec::new() });
+    }
+    let dims = std::array::from_fn::<_, 3, _>(|d| end[d] - start[d] + 1);
+    let mut words = vec![None; dims.iter().map(|&n| n as usize).product()];
+    for request in &work.requests {
+        let xyz = request.chunk_xyz.0;
+        let index = (xyz[0] - start[0]) as usize
+            + dims[0] as usize
+                * ((xyz[1] - start[1]) as usize + dims[1] as usize * (xyz[2] - start[2]) as usize);
+        words[index] = Some(cache.get(request)?);
+    }
+    Some(TileChunks { start, dims, words })
+}
+
+fn sample(work: &TileWork, chunks: &TileChunks) -> Vec<f32> {
     work.grid.sample(work.shape, |p| {
         let block = std::array::from_fn::<_, 3, _>(|d| p[d] / work.chunk[d]);
-        let local = std::array::from_fn::<_, 3, _>(|d| p[d] % work.chunk[d]);
+        let offset = std::array::from_fn::<_, 3, _>(|d| block[d].wrapping_sub(chunks.start[d]));
+        if (0..3).any(|d| offset[d] >= chunks.dims[d]) {
+            return None;
+        }
+        let words = chunks.words[offset[0] as usize
+            + chunks.dims[0] as usize
+                * (offset[1] as usize + chunks.dims[1] as usize * offset[2] as usize)]
+            .as_deref()?;
+        let local = std::array::from_fn::<_, 3, _>(|d| p[d] - block[d] * work.chunk[d]);
         let extent = std::array::from_fn::<_, 3, _>(|d| {
             work.chunk[d].min(work.shape[d] - block[d] * work.chunk[d])
         });
         let index = local[0] as usize
             + extent[0] as usize * (local[1] as usize + extent[1] as usize * local[2] as usize);
-        let word = *words.get(&block)?.get(index)?;
+        let word = *words.get(index)?;
         Some(if work.encoding == 1 {
             f32::from_bits(word) as f64
         } else {
