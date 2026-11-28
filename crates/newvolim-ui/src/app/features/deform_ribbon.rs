@@ -78,6 +78,15 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
     };
     let instance = move || active_instance(session, editor);
     let layer_id = move || instance().and_then(|instance| current_layer_id(session, &instance));
+    let pose = use_context::<crate::app::features::layer_pose::PoseTool>();
+    let nothing_selected = move || pose.is_none_or(|pose| pose.selection().with(Vec::is_empty));
+    let instance_name = move || {
+        instance()
+            .and_then(|instance| session.resources.workspace().layers.with(|layers| {
+                layers.iter().find(|layer| layer.instance_id == instance).map(crate::app::features::selection::display_name)
+            }))
+            .unwrap_or_else(|| "the image".to_owned())
+    };
     let has_field = move || {
         let Some(instance) = instance() else {
             return false;
@@ -100,35 +109,21 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
         // `display: contents` keeps the ribbon groups laid out as direct children of the ribbon
         // body while giving tests and styles one container for the Deform controls.
         <div class="deformation-controls deform-ribbon" style="display: contents">
-            <RibbonGroup label="Selected layer">
-                <select class="deform-layer-select" aria-label="Layer to deform" title="Image layer the Deform tools act on (click a layer card to select it)" style="max-width:15em" on:change=move |ev| {
-                    let value = event_target_value(&ev);
-                    editor.set_target((!value.is_empty()).then_some(value));
-                }>
-                    {move || {
-                        let selected = instance();
-                        session.resources.workspace().layers.get().into_iter().map(|layer| {
-                            let label = if layer.deformation.is_some() {
-                                layer.name.clone()
-                            } else {
-                                format!("{} (no field)", layer.name)
-                            };
-                            let is_selected = selected.as_deref() == Some(layer.instance_id.as_str());
-                            view! { <option value=layer.instance_id.clone() prop:selected=is_selected>{label}</option> }
-                        }).collect_view()
-                    }}
-                </select>
-                {move || (!(has_field() || layer_id().is_none())).then(|| view! {
-                    <button class="plain-button" title="Give this layer a zero displacement field over its extent"
-                        disabled=move || session.readonly() on:click=move |_| act(add_field)>"Add field"</button>
+            <crate::app::features::annotations::placement::PlacementRibbon/>
+            <RibbonGroup label="Deform">
+                {move || (!(has_field() || layer_id().is_none() || nothing_selected())).then(|| view! {
+                    <button class="plain-button" title=move || format!("Give {} a displacement field (zero to start), so parts of it can be bent with knots", instance_name())
+                        disabled=move || session.readonly() on:click=move |_| act(add_field)>"Add deformation"</button>
                 })}
-            </RibbonGroup>
-            <crate::app::features::annotations::placement::PlacementRibbon instance=Signal::derive(instance)/>
-            <RibbonGroup label="Edit">
-                <label class="ribbon-check" title="Show knot handles and edit them. Click selects (Shift-click adds or removes), drag a knot moves the selection, drag on empty space draws a selection rectangle (Shift adds); gizmo: centre moves, ring rotates, square moves the pivot; A = all, Alt+A or Esc = none, G / R = move / rotate, Ctrl+Z = undo">
+                <Show when=has_field>
+                <label class="ribbon-check" title=move || format!("Bend {} locally: show its knot handles and edit them. ", instance_name()) + " Click selects (Shift-click adds or removes), drag a knot moves the selection, drag on empty space draws a selection rectangle (Shift adds); gizmo: centre moves, ring rotates, square moves the pivot; A = all, Alt+A or Esc = none, G / R = move / rotate, Ctrl+Z = undo">
                     <input type="checkbox" aria-label="Edit knots"
                         prop:checked=move || editor.editing() disabled=move || !has_field()
                         on:change=move |ev| editor.set_editing(event_target_checked(&ev))/>"Edit knots"</label>
+                </Show>
+            </RibbonGroup>
+            <Show when=move || editor.editing() && has_field()>
+            <RibbonGroup label="Knots">
                 <RibbonMenu label="Select" title="Select knots (A = all, Alt+A or Esc = none)" disabled=no_field
                     options=move || {
                         let any = count() > 0;
@@ -169,7 +164,7 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                         }
                     }}</span>
             </RibbonGroup>
-            <RibbonGroup label="Transform">
+            <RibbonGroup label="Move knots">
                 <RibbonMenu label="Rotate" title="Rotate the selection about the rotation centre, counter-clockwise in the last pane the pointer was over (XY by default)"
                     disabled=Signal::derive(move || count() == 0)
                     options=move || ["+90", "-90", "180", "+45", "-45", "+15", "-15", "+5", "-5"]
@@ -266,6 +261,8 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                     <button class="plain-button" on:click=move |_| if let Some(id) = layer_id() { resolve_pending_grid(session, id, false) }>"Cancel"</button>
                 })}
             </RibbonGroup>
+            </Show>
+            <Show when=has_field>
             <RibbonGroup label="Field file">
                 <RibbonMenu label="More" title="Reset, refit and download" disabled=no_field
                     options=move || vec![
@@ -329,6 +326,7 @@ pub(in crate::app) fn DeformTab() -> impl IntoView {
                     None => view! { <span>"No image layer"</span> }.into_any(),
                 }}</span>
             </RibbonGroup>
+            </Show>
         </div>
     }
     .into_any()

@@ -94,21 +94,35 @@ void main() { vec2 p=points[gl_VertexID]; uv=mix(instanceUvRect.xy,instanceUvRec
   gl_Position=vec4(pixel.x/viewport.x*2.-1.,1.-pixel.y/viewport.y*2.,0.,1.); }
 "#;
 
+// Selected layers (`highlight`) get a two-pixel outline just outside their displayed tissue:
+// four extra taps one screen-space step away, only for highlighted batches.
 const FLOAT_SHADER: &str = r#"#version 300 es
 precision highp float; precision highp sampler2DArray; uniform sampler2DArray source; uniform vec2 windowRange;
-uniform vec3 channelColor; uniform float opacity; uniform bool inverted;
+uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform bool highlight;
 in vec2 uv; flat in int textureLayer; out vec4 outputColor;
-void main(){ float raw=texture(source,vec3(uv,float(textureLayer))).r; if(isnan(raw)||isinf(raw))discard; float span=max(abs(windowRange.y-windowRange.x),1e-20);
- float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
+float tissue(vec2 at){ float raw=texture(source,vec3(at,float(textureLayer))).r; if(isnan(raw)||isinf(raw))return 0.;
+ return (raw-windowRange.x)/max(abs(windowRange.y-windowRange.x),1e-20); }
+void main(){ vec2 dx=dFdx(uv)*2.; vec2 dy=dFdy(uv)*2.;
+ float raw=texture(source,vec3(uv,float(textureLayer))).r; if(isnan(raw)||isinf(raw))discard; float span=max(abs(windowRange.y-windowRange.x),1e-20);
+ float value=clamp((raw-windowRange.x)/span,0.,1.);
+ if(highlight&&(raw-windowRange.x)/span<=.1){ float near=max(max(tissue(uv+dx),tissue(uv-dx)),max(tissue(uv+dy),tissue(uv-dy)));
+  if(near>.1){outputColor=vec4(1.,.31,.85,1.);return;} }
+ if(inverted)value=1.-value;
  float alpha=value*opacity; outputColor=vec4(channelColor*alpha,alpha); }
 "#;
 
 const UINT_SHADER: &str = r#"#version 300 es
 precision highp float; precision highp usampler2DArray; uniform usampler2DArray source;
-uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted;
+uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform bool highlight;
 in vec2 uv; flat in int textureLayer; out vec4 outputColor;
-void main(){ float raw=float(texture(source,vec3(uv,float(textureLayer))).r); float span=max(abs(windowRange.y-windowRange.x),1e-20);
- float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
+float tissue(vec2 at){ float raw=float(texture(source,vec3(at,float(textureLayer))).r);
+ return (raw-windowRange.x)/max(abs(windowRange.y-windowRange.x),1e-20); }
+void main(){ vec2 dx=dFdx(uv)*2.; vec2 dy=dFdy(uv)*2.;
+ float raw=float(texture(source,vec3(uv,float(textureLayer))).r); float span=max(abs(windowRange.y-windowRange.x),1e-20);
+ float value=clamp((raw-windowRange.x)/span,0.,1.);
+ if(highlight&&(raw-windowRange.x)/span<=.1){ float near=max(max(tissue(uv+dx),tissue(uv-dx)),max(tissue(uv+dy),tissue(uv-dy)));
+  if(near>.1){outputColor=vec4(1.,.31,.85,1.);return;} }
+ if(inverted)value=1.-value;
  float alpha=value*opacity; outputColor=vec4(channelColor*alpha,alpha); }
 "#;
 
@@ -224,6 +238,7 @@ struct Program {
     channel_color: Option<WebGlUniformLocation>,
     opacity: Option<WebGlUniformLocation>,
     inverted: Option<WebGlUniformLocation>,
+    highlight: Option<WebGlUniformLocation>,
     outline: Option<WebGlUniformLocation>,
     label_presentation: Option<WebGlUniformLocation>,
     presentation_size: Option<WebGlUniformLocation>,
@@ -382,6 +397,25 @@ thread_local! {
     static LAYER_PREVIEW: RefCell<Option<LayerPreview>> = const { RefCell::new(None) };
     static LAYER_PREVIEW_GENERATION: Cell<u64> = const { Cell::new(0) };
     static SCENE_INSTALL_SEQ: Cell<u64> = const { Cell::new(0) };
+    static SELECTED_LAYERS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static SELECTED_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Image layers drawn with the selection outline. Only a change redraws the panes (no scene
+/// or draw-plan rebuild); drawing looks the layer up once per style batch.
+pub(in crate::app) fn set_selected_layers(layer_ids: Vec<u64>) {
+    let changed = SELECTED_LAYERS.with(|selected| {
+        let mut selected = selected.borrow_mut();
+        if *selected == layer_ids {
+            false
+        } else {
+            *selected = layer_ids;
+            true
+        }
+    });
+    if changed {
+        SELECTED_GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
+    }
 }
 
 /// How one pane orientation shows a layer whose pose is being dragged.
@@ -1555,6 +1589,7 @@ struct PlaneGlRenderer {
     full_redraw: bool,
     /// Live layer preview generation the draw plans were built with.
     preview_generation: u64,
+    selected_generation: u64,
 }
 
 impl PlaneGlRenderer {
@@ -1695,6 +1730,7 @@ impl PlaneGlRenderer {
             dirty_panes: HashSet::new(),
             full_redraw: true,
             preview_generation: 0,
+            selected_generation: 0,
         })
     }
 
@@ -2880,6 +2916,12 @@ impl PlaneGlRenderer {
                 }
             }
         }
+        let selected_generation = SELECTED_GENERATION.with(Cell::get);
+        if selected_generation != self.selected_generation {
+            self.selected_generation = selected_generation;
+            let surfaces = self.panes.keys().copied().collect::<Vec<_>>();
+            self.dirty_panes.extend(surfaces);
+        }
         let gpu_query = self
             .gpu_timer_supported
             .then(|| self.gl.create_query())
@@ -3136,6 +3178,9 @@ impl PlaneGlRenderer {
                     self.gl.uniform1f(program.opacity.as_ref(), tile.opacity * preview_opacity(pane, tile.layer_id));
                     self.gl
                         .uniform1i(program.inverted.as_ref(), i32::from(tile.inverted));
+                    let highlighted = SELECTED_LAYERS.with(|selected| selected.borrow().contains(&tile.layer_id));
+                    self.gl
+                        .uniform1i(program.highlight.as_ref(), i32::from(highlighted));
                 }
                 active_style_group = Some(batch.style_group);
                 self.gl
@@ -3609,6 +3654,7 @@ impl Program {
             channel_color: (!label).then(|| uniform("channelColor")).flatten(),
             opacity: uniform("opacity"),
             inverted: (!label).then(|| uniform("inverted")).flatten(),
+            highlight: (!label).then(|| uniform("highlight")).flatten(),
             outline: label.then(|| uniform("outline")).flatten(),
             label_presentation: label.then(|| uniform("labelPresentation")).flatten(),
             presentation_size: label.then(|| uniform("presentationSize")).flatten(),

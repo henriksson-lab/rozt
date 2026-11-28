@@ -1,15 +1,16 @@
-//! Interactive rigid pose editing of one image layer in the 2D panes.
+//! Rigid pose editing of the selected image layers, and the layer part of the unified selection.
 //!
-//! "Select for transform" (pane right-click menu, or Arm in the Deform tab) arms one
-//! non-reference layer. While armed, every 2D pane whose slice holds the pivot (or, without a
-//! pivot, at the layer centre projected into the pane) shows a gizmo of fixed screen size:
-//! - drag the centre disc: translate in the pane's plane;
-//! - drag an axis arrow: translate along that axis only;
+//! Image layers are selected by clicking their tissue in a 2D pane or the 3D view (Shift or
+//! Ctrl/Cmd adds or removes), from the right-click menu, or from the layer list; Esc clears
+//! (see `features::selection`). Whenever the selection holds a layer other than the fixed
+//! reference image, every 2D pane whose slice holds the pivot (or, without a pivot, at the
+//! layers' centre projected into the pane) shows a move/rotate gizmo of fixed screen size:
+//! - drag the centre: translate in the pane's plane;
 //! - drag the ring: rotate about the pivot, around the pane normal (angle shown);
 //! - drag the small square: move the pivot without moving the image.
 //! No modifier is needed (Shift makes a drag ten times finer). Keys: arrows translate one
 //! reference voxel of the active pane's plane (Shift: 10), `,` / `.` rotate -/+0.5 degrees
-//! (Shift: 2), Esc disarms. Plain drag elsewhere still pans.
+//! (Shift: 2). Plain drag elsewhere still pans.
 //!
 //! Gizmo drags preview on the GPU only (`plane_gl_renderer::LayerPreview`): the layer's resident
 //! tiles are re-placed exactly where the pose change keeps a pane's plane, and dimmed where it
@@ -19,7 +20,6 @@ use crate::app::application::session::Session;
 use crate::app::features::annotations::placement::effective_placement;
 use leptos::prelude::*;
 use newvolim_protocol::{LayerChannelSummary, OrthogonalPlane as Plane, RigidPlacement};
-use wasm_bindgen::prelude::*;
 
 /// Quiet time after the last key nudge before the burst is committed as one undo step.
 const NUDGE_COMMIT_MS: u32 = 400;
@@ -42,20 +42,19 @@ struct PoseDrag {
     mode: PoseDragMode,
     start_world: [f64; 3],
     pivot: [f64; 3],
-    /// The world transform `G` applied so far: every armed layer's pose becomes `start.then(G)`.
+    /// The world transform `G` applied so far: every selected layer's pose becomes `start.then(G)`.
     delta: RigidPlacement,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::app) struct PoseTool {
-    /// Instance armed for interactive transform (the first of the armed set).
-    target: RwSignal<Option<String>>,
-    /// Further armed instances, transformed together with `target` as one rigid body.
-    extra: RwSignal<Vec<String>>,
+    /// Selected image instances in selection order (the layer part of the unified selection).
+    /// The reference image may be selected; it is never transformed.
+    selected: RwSignal<Vec<String>>,
     /// Pivot of a multi-layer set, in the first layer's frame (it moves with the set);
-    /// `None`: the centroid of the armed layers.
+    /// `None`: the centroid of the selected layers.
     group_pivot: RwSignal<Option<[f64; 3]>>,
-    /// Start poses of the armed layers for the drag in progress.
+    /// Start poses of the selected layers for the drag in progress.
     drag_starts: StoredValue<Vec<(u64, RigidPlacement)>>,
     /// Pivots per image instance, in that layer's own frame (the frame its canonical placement
     /// maps to dataset physical), so a pivot moves with its image on every translation and
@@ -82,8 +81,7 @@ impl PoseTool {
     pub(in crate::app) fn provide(session: Session) -> Self {
         let tool = Self {
             session,
-            target: RwSignal::new(None),
-            extra: RwSignal::new(Vec::new()),
+            selected: RwSignal::new(Vec::new()),
             group_pivot: RwSignal::new(None),
             drag_starts: StoredValue::new(Vec::new()),
             pivots: RwSignal::new(PivotBook::default()),
@@ -99,12 +97,27 @@ impl PoseTool {
         // main thread was busy) must still end the drag, or a later pan would continue it.
         let blur = window_event_listener(leptos::ev::blur, move |_| tool.end_any(session));
         std::mem::forget(blur);
+        // Layers that leave the view leave the selection.
+        Effect::new(move |_| {
+            let present = session.resources.workspace().layers.with(|layers| {
+                layers.iter().map(|layer| layer.instance_id.clone()).collect::<std::collections::HashSet<_>>()
+            });
+            if tool.selected.with_untracked(|selected| selected.iter().any(|instance| !present.contains(instance))) {
+                tool.selected.update(|selected| selected.retain(|instance| present.contains(instance)));
+            }
+        });
         provide_context(tool);
         tool
     }
 
-    pub(in crate::app) fn target(self) -> ReadSignal<Option<String>> {
-        self.target.read_only()
+    /// Every selected image instance, reference included, in selection order (tracked).
+    pub(in crate::app) fn selection(self) -> ReadSignal<Vec<String>> {
+        self.selected.read_only()
+    }
+
+    /// The first selected layer that can be transformed (tracked).
+    pub(in crate::app) fn first(self) -> Option<String> {
+        self.members().into_iter().next()
     }
 
     pub(in crate::app) fn readout(self) -> ReadSignal<Option<(u8, String)>> {
@@ -132,8 +145,9 @@ impl PoseTool {
         }
     }
 
+    /// Whether the selection holds a layer that can be transformed (untracked).
     pub(in crate::app) fn is_armed(self) -> bool {
-        self.target.get_untracked().is_some()
+        !self.members_untracked().is_empty()
     }
 
     /// The explicit pivot of `instance` in dataset physical coordinates, at the layer's current
@@ -162,20 +176,30 @@ impl PoseTool {
         self.pivots.update(|book| book.set(instance, local));
     }
 
-    /// The armed instances, first one first (tracked).
+    /// The selected layers that can be transformed (every selected layer but the reference),
+    /// first one first (tracked).
     pub(in crate::app) fn members(self) -> Vec<String> {
-        self.target
-            .get()
-            .into_iter()
-            .chain(self.extra.get())
-            .collect()
+        let selected = self.selected.get();
+        if selected.is_empty() {
+            return selected;
+        }
+        self.session.resources.workspace().layers.with(|layers| {
+            selected
+                .into_iter()
+                .filter(|instance| {
+                    layers
+                        .iter()
+                        .any(|layer| layer.instance_id == *instance && layer.layer_id != 0)
+                })
+                .collect()
+        })
     }
 
     pub(in crate::app) fn members_untracked(self) -> Vec<String> {
         untrack(|| self.members())
     }
 
-    /// The armed layers (never the reference image).
+    /// The transformable selected layers (never the reference image).
     fn member_layers(self, session: Session) -> Vec<LayerChannelSummary> {
         self.members_untracked()
             .iter()
@@ -184,11 +208,12 @@ impl PoseTool {
             .collect()
     }
 
-    /// The explicit pivot of the armed set in dataset physical coordinates (tracked): the
+    /// The explicit pivot of the transformed set in dataset physical coordinates (tracked): the
     /// group pivot of a multi-layer set, else the single layer's own pivot.
     pub(in crate::app) fn armed_pivot(self) -> Option<[f64; 3]> {
-        let target = self.target.get()?;
-        if self.extra.with(Vec::is_empty) {
+        let members = self.members();
+        let target = members.first()?.clone();
+        if members.len() == 1 {
             return self.pivot_of(&target);
         }
         let local = self.group_pivot.get()?;
@@ -198,7 +223,12 @@ impl PoseTool {
         Some(pose.transform_point(local))
     }
 
-    /// The armed set's rotation centre without a pivot: the centroid of the layer centres.
+    /// Whether the transformed set has an explicit pivot (tracked).
+    pub(in crate::app) fn has_custom_pivot(self) -> bool {
+        self.armed_pivot().is_some()
+    }
+
+    /// The transformed set's rotation centre without a pivot: the centroid of the layer centres.
     fn default_pivot(self, session: Session) -> Option<[f64; 3]> {
         let members = self.members();
         let centres = session.resources.workspace().layers.with(|layers| {
@@ -213,12 +243,14 @@ impl PoseTool {
         })
     }
 
-    /// Set (or clear) the pivot of the armed set. Returns false when nothing is armed.
+    /// Set (or clear) the pivot of the transformed set. Returns false when no transformable
+    /// layer is selected.
     pub(in crate::app) fn set_armed_pivot(self, pivot: Option<[f64; 3]>) -> bool {
-        let Some(instance) = self.target.get_untracked() else {
+        let members = self.members_untracked();
+        let Some(instance) = members.first().cloned() else {
             return false;
         };
-        if self.extra.with_untracked(Vec::is_empty) {
+        if members.len() == 1 {
             self.set_pivot_of(&instance, pivot);
         } else {
             let local = pivot.and_then(|world| {
@@ -232,7 +264,7 @@ impl PoseTool {
         true
     }
 
-    /// Drop transient state before the armed set changes.
+    /// Drop transient state before the selected set changes.
     fn reset_transient(self, session: Session) {
         // A key burst is committed onto its own layers; drag, preview, readout and hover state
         // are dropped. Per-layer pivots stay; a group pivot belongs to its set.
@@ -245,52 +277,35 @@ impl PoseTool {
         self.group_pivot.set(None);
     }
 
-    /// Arm exactly `instance` (or disarm with `None`). The reference image cannot be armed.
-    pub(in crate::app) fn arm(self, session: Session, instance: Option<String>) {
-        if let Some(instance) = instance.as_deref() {
-            if layer_by_instance(session, instance).is_none_or(|layer| layer.layer_id == 0) {
-                session.fail("The reference image is fixed; choose another image to transform");
-                return;
-            }
+    /// Select exactly `instance` (or no layer with `None`).
+    pub(in crate::app) fn select_only(self, session: Session, instance: Option<String>) {
+        let next = instance.into_iter().collect::<Vec<_>>();
+        if self.selected.with_untracked(|selected| *selected == next) {
+            return;
         }
         self.reset_transient(session);
-        self.extra.set(Vec::new());
-        self.target.set(instance);
+        self.selected.set(next);
     }
 
-    /// Add `instance` to the armed set, or remove it when it is already armed.
-    pub(in crate::app) fn toggle_member(self, session: Session, instance: String) {
-        if layer_by_instance(session, &instance).is_none_or(|layer| layer.layer_id == 0) {
-            session.fail("The reference image is fixed; choose another image to transform");
-            return;
-        }
-        let Some(target) = self.target.get_untracked() else {
-            self.arm(session, Some(instance));
-            return;
-        };
+    /// Add `instance` to the selection, or remove it when it is already selected.
+    pub(in crate::app) fn toggle(self, session: Session, instance: String) {
         self.reset_transient(session);
-        if target == instance {
-            let mut extra = self.extra.get_untracked();
-            if extra.is_empty() {
-                self.target.set(None);
+        self.selected.update(|selected| {
+            if selected.contains(&instance) {
+                selected.retain(|value| *value != instance);
             } else {
-                self.target.set(Some(extra.remove(0)));
-                self.extra.set(extra);
+                selected.push(instance);
             }
-        } else if self.extra.with_untracked(|extra| extra.contains(&instance)) {
-            self.extra.update(|extra| extra.retain(|value| *value != instance));
-        } else {
-            self.extra.update(|extra| extra.push(instance));
-        }
+        });
     }
 
-    pub(in crate::app) fn is_member(self, instance: &str) -> bool {
-        self.target.with(|target| target.as_deref() == Some(instance))
-            || self.extra.with(|extra| extra.iter().any(|value| value == instance))
+    /// Whether `instance` is selected (tracked).
+    pub(in crate::app) fn is_selected(self, instance: &str) -> bool {
+        self.selected.with(|selected| selected.iter().any(|value| value == instance))
     }
 
     fn armed_layer(self, session: Session) -> Option<LayerChannelSummary> {
-        let instance = self.target.get_untracked()?;
+        let instance = self.members_untracked().into_iter().next()?;
         layer_by_instance(session, &instance).filter(|layer| layer.layer_id != 0)
     }
 }
@@ -444,7 +459,7 @@ fn commit_poses(session: Session, poses: &[(u64, RigidPlacement, RigidPlacement)
     );
 }
 
-/// Current poses of the armed layers.
+/// Current poses of the selected layers.
 fn member_poses(tool: PoseTool, session: Session) -> Vec<(u64, RigidPlacement)> {
     tool.member_layers(session)
         .iter()
@@ -457,14 +472,9 @@ fn member_poses(tool: PoseTool, session: Session) -> Vec<(u64, RigidPlacement)> 
 /// or no explicit pivot: the layer centre projected into the pane). `None` when no layer is
 /// armed.
 /// The active pane (the last one pressed or right-clicked) always shows the full gizmo, so an
-/// armed layer is never left without one.
+/// selected layer is never left without one.
 pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plane, cut: u32, active: bool) -> Option<([f64; 2], bool)> {
-    let instance = tool.target.get()?;
-    session.resources.workspace().layers.with(|layers| {
-        layers
-            .iter()
-            .any(|layer| layer.instance_id == instance && layer.layer_id != 0)
-    }).then_some(())?;
+    tool.first()?;
     let (h, v, c) = plane.axes();
     if let Some(live) = tool.live_pivot.get() {
         let voxel = world_to_voxel(session, live)?;
@@ -482,7 +492,7 @@ pub(in crate::app) fn gizmo_anchor(session: Session, tool: PoseTool, plane: Plan
     }
 }
 
-/// The pivot a drag in `plane` at `cut` uses: the explicit pivot of the armed set, or its
+/// The pivot a drag in `plane` at `cut` uses: the explicit pivot of the selected set, or its
 /// default centre projected onto the pane's slice.
 fn effective_pivot(session: Session, tool: PoseTool, plane: Plane, cut: u32) -> Option<[f64; 3]> {
     if let Some(pivot) = untrack(|| tool.armed_pivot()) {
@@ -493,12 +503,12 @@ fn effective_pivot(session: Session, tool: PoseTool, plane: Plane, cut: u32) -> 
     voxel_to_world(session, voxel)
 }
 
-/// The armed set's rotation centre for key nudges (explicit pivot, else the default centre).
+/// The selected set's rotation centre for key nudges (explicit pivot, else the default centre).
 fn armed_pivot_world(session: Session, tool: PoseTool) -> Option<[f64; 3]> {
     untrack(|| tool.armed_pivot().or_else(|| tool.default_pivot(session)))
 }
 
-/// Start a gizmo drag on the armed layer. Returns true when a drag started.
+/// Start a gizmo drag on the selected layer. Returns true when a drag started.
 pub(in crate::app) fn begin_drag(
     session: Session,
     tool: PoseTool,
@@ -592,7 +602,7 @@ pub(in crate::app) fn drag_to(session: Session, tool: PoseTool, at_voxel: [f64; 
         drag.delta = next;
         tool.drag.set_value(Some(drag));
         tool.readout.set(Some((drag.pane, readout)));
-        // Live preview on the GPU only: the armed layers' resident tiles are re-placed (or
+        // Live preview on the GPU only: the selected layers' resident tiles are re-placed (or
         // dimmed where the slice changes). No layer, scene or network change until release.
         if let Some(planes) = plane_previews(session, next) {
             crate::app::view::plane_gl_renderer::set_layer_preview(Some(
@@ -687,7 +697,7 @@ pub(in crate::app) fn dragging(tool: PoseTool) -> bool {
 }
 
 impl PoseTool {
-    /// Apply the world transform `delta` to every armed layer locally; commit the burst after
+    /// Apply the world transform `delta` to every selected layer locally; commit the burst after
     /// a quiet period as one undo step.
     fn nudge(self, session: Session, delta: Result<RigidPlacement, String>) {
         let delta = match delta {
@@ -743,18 +753,73 @@ impl PoseTool {
     }
 }
 
-/// Keyboard nudges for the armed layer in the active pane's plane. Returns true when handled.
+/// The plane shown in the active 2D pane (XY when the active pane is not a 2D plane).
+pub(in crate::app) fn active_plane(session: Session) -> Plane {
+    let slot = session.resources.presentation().active_pane().get_untracked();
+    session
+        .resources
+        .presentation()
+        .pane_slot_untracked(slot)
+        .content
+        .unwrap_or_else(|| crate::app::view::pane_slot_controls::default_slot_content(slot))
+        .plane()
+        .unwrap_or(Plane::Xy)
+}
+
+/// Rotate the transformable selection on screen in the active 2D pane: `degrees` about the
+/// pane normal (positive: clockwise), or with `turn_over` 180 degrees about the pane's
+/// horizontal (`Some(true)`) or vertical (`Some(false)`) axis. About the set's pivot (or its
+/// centre); one undo step.
+pub(in crate::app) fn rotate_selection(session: Session, tool: PoseTool, degrees: f64, turn_over: Option<bool>) {
+    tool.flush_nudges(session);
+    let Some(pivot) = armed_pivot_world(session, tool) else {
+        return;
+    };
+    let plane = active_plane(session);
+    let (h, v, _) = plane.axes();
+    let delta = match turn_over {
+        Some(horizontal) => RigidPlacement::IDENTITY
+            .rotate_about(axis_rotation(if horizontal { h } else { v }, std::f64::consts::PI), pivot),
+        None => rotated(RigidPlacement::IDENTITY, plane, degrees, pivot),
+    };
+    let delta = match delta {
+        Ok(delta) => delta,
+        Err(message) => return session.fail(message),
+    };
+    let poses = member_poses(tool, session)
+        .into_iter()
+        .filter_map(|(id, start)| start.then(delta).ok().map(|next| (id, start, next)))
+        .collect::<Vec<_>>();
+    commit_poses(session, &poses);
+}
+
+/// Put every transformable selected layer back at its authored position (identity placement):
+/// one undo step.
+pub(in crate::app) fn reset_selection(session: Session, tool: PoseTool) {
+    tool.flush_nudges(session);
+    let poses = member_poses(tool, session)
+        .into_iter()
+        .map(|(id, start)| (id, start, RigidPlacement::IDENTITY))
+        .collect::<Vec<_>>();
+    commit_poses(session, &poses);
+}
+
+/// Whether any transformable selected layer is moved from its authored position (tracked).
+pub(in crate::app) fn selection_is_moved(session: Session, tool: PoseTool) -> bool {
+    let members = tool.members();
+    session.resources.workspace().layers.with(|layers| {
+        layers
+            .iter()
+            .filter(|layer| members.contains(&layer.instance_id))
+            .any(|layer| effective_placement(layer) != RigidPlacement::IDENTITY)
+    })
+}
+
+/// Keyboard nudges for the selected layers in the active pane's plane. Returns true when handled.
 /// `tool` is passed in: window listeners run outside the component tree's context.
 pub(in crate::app) fn handle_key(session: Session, tool: PoseTool, ev: &web_sys::KeyboardEvent) -> bool {
-    if tool.target.get_untracked().is_none() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+    if !tool.is_armed() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() || session.readonly() {
         return false;
-    }
-    if ev.key() == "Escape" {
-        if session.scene_context().menu().get_untracked().is_some() {
-            return false;
-        }
-        tool.arm(session, None);
-        return true;
     }
     let slot = session.resources.presentation().active_pane().get_untracked();
     let Some(plane) = session
@@ -795,10 +860,7 @@ pub(in crate::app) fn handle_key(session: Session, tool: PoseTool, ev: &web_sys:
 }
 
 /// Set an absolute rotation (Z·Y·X Euler degrees) keeping the pivot (or the layer centre) fixed.
-pub(in crate::app) fn set_euler(session: Session, layer: &LayerChannelSummary, degrees_xyz: [f64; 3]) {
-    let Some(tool) = use_context::<PoseTool>() else {
-        return;
-    };
+pub(in crate::app) fn set_euler(session: Session, tool: PoseTool, layer: &LayerChannelSummary, degrees_xyz: [f64; 3]) {
     let pose = effective_placement(layer);
     let pivot = pivot_for(tool, layer);
     let local = pose.inverse_point(pivot);
@@ -845,132 +907,10 @@ pub(in crate::app) fn quaternion_to_euler_zyx(pose: RigidPlacement) -> [f64; 3] 
     [x, y, z].map(f64::to_degrees)
 }
 
-/// Parse a copied position (ROZT "Copy position" JSON, `datasetPhysical`) into scene world.
-/// Accepts `physicalXyz`, or `voxelXyz` (reference voxels) when no physical position is given.
-pub(in crate::app) fn parse_point(session: Session, text: &str) -> Result<[f64; 3], String> {
-    let value: serde_json::Value =
-        serde_json::from_str(text.trim()).map_err(|error| format!("not a copied position: {error}"))?;
-    let triple = |key: &str| -> Option<[f64; 3]> {
-        let array = value.get(key)?.as_array()?;
-        (array.len() == 3)
-            .then(|| std::array::from_fn(|i| array[i].as_f64().unwrap_or(f64::NAN)))
-            .filter(|v: &[f64; 3]| v.iter().all(|x| x.is_finite()))
-    };
-    if let Some(space) = value.get("coordinateSpace").and_then(|v| v.as_str()) {
-        if space != "datasetPhysical" {
-            return Err(format!("unsupported coordinate space {space}"));
-        }
-    }
-    if let Some(physical) = triple("physicalXyz") {
-        return Ok(physical);
-    }
-    if let Some(voxel) = triple("voxelXyz") {
-        return voxel_to_world(session, voxel).ok_or_else(|| "no reference image".into());
-    }
-    Err("the position has neither physicalXyz nor voxelXyz".into())
-}
-
-/// Pose JSON for export: when `layer` belongs to an armed set of several layers, a JSON array
-/// with every armed layer (same schema each, `pivotXyz` the set's pivot); else one object.
-pub(in crate::app) fn export_pose_json(session: Session, layer: &LayerChannelSummary) -> String {
-    let tool = use_context::<PoseTool>();
-    let group = tool
-        .filter(|tool| tool.members_untracked().len() > 1 && untrack(|| tool.is_member(&layer.instance_id)))
-        .map(|tool| tool.member_layers(session));
-    match group {
-        Some(layers) => {
-            let pivot = tool.and_then(|tool| armed_pivot_world(session, tool));
-            let values = layers
-                .iter()
-                .filter_map(|layer| {
-                    let mut value: serde_json::Value = serde_json::from_str(&pose_json(session, layer)).ok()?;
-                    value["pivotXyz"] = serde_json::json!(pivot);
-                    Some(value)
-                })
-                .collect::<Vec<_>>();
-            serde_json::to_string_pretty(&values).unwrap_or_default()
-        }
-        None => pose_json(session, layer),
-    }
-}
-
-/// The armed or selected layer's pose as portable JSON (dataset physical units).
-pub(in crate::app) fn pose_json(session: Session, layer: &LayerChannelSummary) -> String {
-    let tool = use_context::<PoseTool>();
-    let pose = effective_placement(layer);
-    let m = pose.rotation_matrix();
-    let t = pose.translation_xyz;
-    let placement_matrix: Vec<[f64; 4]> = (0..3)
-        .map(|r| [m[r][0], m[r][1], m[r][2], t[r]])
-        .chain(std::iter::once([0., 0., 0., 1.]))
-        .collect();
-    // Voxel (level 0, continuous, voxel centres at n + 0.5 in the pane convention; here the
-    // OME-Zarr convention: index n at its centre) to dataset physical.
-    let s = layer.transform.scale;
-    let o = layer.source_transform.translation;
-    let voxel_matrix: Vec<[f64; 4]> = (0..3)
-        .map(|r| {
-            [
-                m[r][0] * s[0],
-                m[r][1] * s[1],
-                m[r][2] * s[2],
-                m[r][0] * o[0] + m[r][1] * o[1] + m[r][2] * o[2] + t[r],
-            ]
-        })
-        .chain(std::iter::once([0., 0., 0., 1.]))
-        .collect();
-    let units = session.resources.workspace().spatial_units.get_untracked();
-    serde_json::to_string_pretty(&serde_json::json!({
-        "formatVersion": 1,
-        "kind": "layerPlacement",
-        "coordinateSpace": "datasetPhysical",
-        "units": units,
-        "dataset": session.identity.dataset().get_untracked(),
-        "layerId": layer.layer_id,
-        "instanceId": layer.instance_id,
-        "name": layer.name,
-        "sourcePath": layer.source_path,
-        "rotationXyzw": pose.rotation_xyzw,
-        "translationXyz": pose.translation_xyz,
-        "eulerZyxDegrees": {"x": quaternion_to_euler_zyx(pose)[0], "y": quaternion_to_euler_zyx(pose)[1], "z": quaternion_to_euler_zyx(pose)[2], "convention": "R = Rz(z) * Ry(y) * Rx(x)"},
-        "placementMatrix": placement_matrix,
-        "placementMatrixNote": "maps the layer's authored physical coordinates (OME-Zarr scale and translation applied) to dataset physical: world = R * p + t",
-        "voxelToPhysicalMatrix": voxel_matrix,
-        "voxelToPhysicalNote": "maps level-0 voxel indices (x, y, z) of this layer to dataset physical",
-        "pivotXyz": tool.and_then(|tool| tool.pivot_of_untracked(&layer.instance_id)),
-    }))
-    .unwrap_or_default()
-}
-
-/// Offer `text` as a file download.
-pub(in crate::app) fn download_text(name: &str, text: &str) -> Result<(), String> {
-    use wasm_bindgen::JsCast;
-    let document = web_sys::window()
-        .and_then(|window| window.document())
-        .ok_or("browser document is unavailable")?;
-    let parts = js_sys::Array::of1(&JsValue::from_str(text));
-    let options = web_sys::BlobPropertyBag::new();
-    options.set_type("application/json");
-    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options)
-        .map_err(|_| "could not create the pose file".to_owned())?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob)
-        .map_err(|_| "could not create a download link".to_owned())?;
-    let anchor = document
-        .create_element("a")
-        .map_err(|_| "could not create a download link".to_owned())?
-        .dyn_into::<web_sys::HtmlAnchorElement>()
-        .map_err(|_| "could not create a download link".to_owned())?;
-    anchor.set_href(&url);
-    anchor.set_download(name);
-    anchor.click();
-    let _ = web_sys::Url::revoke_object_url(&url);
-    Ok(())
-}
-
-/// The first armed layer and the gizmo point (the armed set's pivot or default centre) in
+/// The first transformable selected layer and the gizmo point (the selected set's pivot or default centre) in
 /// world, for the 3D axis gizmo.
 pub(in crate::app) fn volume_gizmo_state(session: Session, tool: PoseTool) -> Option<(LayerChannelSummary, [f64; 3])> {
-    let instance = tool.target.get()?;
+    let instance = tool.first()?;
     let layer = session.resources.workspace().layers.with(|layers| {
         layers
             .iter()
@@ -981,12 +921,12 @@ pub(in crate::app) fn volume_gizmo_state(session: Session, tool: PoseTool) -> Op
     Some((layer, point))
 }
 
-/// Start poses of the armed layers (for a 3D axis drag).
+/// Start poses of the selected layers (for a 3D axis drag).
 pub(in crate::app) fn armed_start_poses(session: Session, tool: PoseTool) -> Vec<(u64, RigidPlacement)> {
     member_poses(tool, session)
 }
 
-/// One 3D axis drag of the armed set: translate by `delta` (world) from `starts`. `commit`
+/// One 3D axis drag of the selected set: translate by `delta` (world) from `starts`. `commit`
 /// records the drag as one undo step; otherwise the poses are only sent so the server frame
 /// follows (no undo entry).
 pub(in crate::app) fn volume_translate(
@@ -1012,12 +952,12 @@ pub(in crate::app) fn volume_translate(
     }
 }
 
-/// Arm `instance` from a pane's context menu at `point` (dataset physical, on that pane's slice
-/// `plane` at `cut`). The layer keeps its own pivot when that lies on this slice; otherwise the
-/// pivot becomes the clicked point, so the gizmo is under the pointer in the pane the user used.
-pub(in crate::app) fn arm_at(session: Session, tool: PoseTool, instance: String, plane: Plane, point: Option<[f64; 3]>) {
-    tool.arm(session, Some(instance.clone()));
-    if tool.target.get_untracked().as_deref() != Some(instance.as_str()) {
+/// Select exactly `instance` from a pane at `point` (dataset physical, on that pane's slice
+/// `plane`). The layer keeps its own pivot when that lies on this slice; otherwise the pivot
+/// becomes the clicked point, so the gizmo is under the pointer in the pane the user used.
+pub(in crate::app) fn select_at(session: Session, tool: PoseTool, instance: String, plane: Plane, point: Option<[f64; 3]>) {
+    tool.select_only(session, Some(instance.clone()));
+    if tool.first().as_deref() != Some(instance.as_str()) {
         return;
     }
     let Some(point) = point else { return };

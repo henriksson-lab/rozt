@@ -10,8 +10,7 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
     let controller = session.scene_context();
     let surfaces = session.surface_controller();
     let menu = controller.menu();
-    let deform_editor = use_context::<crate::app::features::deformation::DeformationEditor>();
-    let pose_tool = use_context::<crate::app::features::layer_pose::PoseTool>();
+    let selection = use_context::<crate::app::features::selection::Selection>();
     Effect::new(move || {
         let _ = session.identity.dataset().get();
         let _ = session.identity.origin().get();
@@ -60,66 +59,69 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                                 on:click=move |_|controller.copy_position()>"Copy position"</button>
                         })}
                         {copy_feedback.map(|message|view!{<p role="status">{message}</p>})}
-                        {pose_tool.filter(|_| is_plane).map(|tool| {
+                        {selection.map(|selection| {
+                            // Selection actions: the picked image (the menu's "Object at pointer")
+                            // and the current selection. The same model as clicking in the panes.
+                            let tool = selection.pose();
                             let pivot = state.plane_position.as_ref().map(|position| position.physical_xyz);
                             let picked_layer = match state.hits.get(selected).map(|hit| hit.target.clone()) {
                                 Some(SceneObjectTarget::ImageChannel { layer_id, .. }) => session.resources.workspace().layers.with_untracked(|layers| {
-                                    layers.iter().find(|layer| layer.layer_id == layer_id && layer.layer_id != 0)
-                                        .map(|layer| (layer.instance_id.clone(), layer.name.clone()))
+                                    layers.iter().find(|layer| layer.layer_id == layer_id)
+                                        .map(|layer| (layer.instance_id.clone(), crate::app::features::selection::display_name(layer)))
                                 }),
                                 _ => None,
                             };
-                            let picked_instance = picked_layer.as_ref().map(|(instance, _)| instance.clone());
                             let menu_plane = state.plane;
+                            let has_selection = !selection.is_empty_untracked();
+                            let transformable = tool.is_armed();
                             view! {
                                 <div class="pose-menu-actions">
-                                    {picked_layer.clone().map(|(instance, name)| view! {
-                                        <button type="button" class="plain-button"
-                                            title="Transform this image with the gizmo in the 2D panes: drag its centre to move, its ring to rotate, its square to move the pivot; arrows and , . nudge; Esc ends. Shift-click adds it to the images already selected."
-                                            on:click=move |ev: web_sys::MouseEvent| {
-                                                if ev.shift_key() {
-                                                    tool.toggle_member(session, instance.clone());
-                                                } else if let Some(plane) = menu_plane {
-                                                    crate::app::features::layer_pose::arm_at(session, tool, instance.clone(), plane, pivot);
-                                                } else {
-                                                    tool.arm(session, Some(instance.clone()));
-                                                }
-                                                if let Some(editor) = deform_editor { editor.set_target(Some(instance.clone())); }
-                                                let count = tool.members_untracked().len();
-                                                session.set_ui_status(if count > 1 {
-                                                    format!("Transforming {count} images together: drag the gizmo centre to move, the ring to rotate; Esc when done")
-                                                } else {
-                                                    format!("Transforming {name}: drag the gizmo centre to move, the ring to rotate; Esc when done")
-                                                });
-                                                controller.close();
-                                            }>"Select for transform"</button>
-                                    })}
-                                    {picked_layer.filter(|_| tool.target().get_untracked().is_some()).map(|(instance, _)| {
-                                        let member = tool.is_member(&instance);
+                                    {picked_layer.clone().map(|(instance, name)| {
+                                        let member = untrack(|| tool.is_selected(&instance));
+                                        let select_instance = instance.clone();
                                         view! {
-                                            <button type="button" class="plain-button"
-                                                title=if member { "Leave the others selected and take this image out of the set moved together" } else { "Move and rotate this image together with the images already selected" }
-                                                on:click=move |_| {
-                                                    tool.toggle_member(session, instance.clone());
-                                                    let count = tool.members_untracked().len();
-                                                    session.set_ui_status(format!("{count} image{} selected for transform", if count == 1 { "" } else { "s" }));
-                                                    controller.close();
-                                                }>{if member { "Remove from transform selection" } else { "Add to transform selection" }}</button>
+                                            {(!member).then(|| view! {
+                                                <button type="button" class="plain-button"
+                                                    title="Select this image (the gizmo appears: drag its centre to move, its ring to rotate)"
+                                                    on:click=move |_| {
+                                                        selection.clear();
+                                                        match (menu_plane, pivot) {
+                                                            (Some(plane), Some(point)) => crate::app::features::layer_pose::select_at(session, tool, select_instance.clone(), plane, Some(point)),
+                                                            _ => tool.select_only(session, Some(select_instance.clone())),
+                                                        }
+                                                        controller.close();
+                                                    }>{format!("Select {name}")}</button>
+                                            })}
+                                            {(member || has_selection).then(|| view! {
+                                                <button type="button" class="plain-button"
+                                                    title=if member { "Keep the rest of the selection and take this image out" } else { "Select this image too; selected images move and rotate together" }
+                                                    on:click=move |_| {
+                                                        tool.toggle(session, instance.clone());
+                                                        controller.close();
+                                                    }>{if member { "Remove from selection" } else { "Add to selection" }}</button>
+                                            })}
                                         }
                                     })}
-                                    {pivot.map(|pivot| {
-                                        // The armed set's pivot; without an armed set, the picked image's.
-                                        let armed = tool.target().get_untracked().is_some();
-                                        let picked = picked_instance.clone();
-                                        (armed || picked.is_some()).then(|| view! {
-                                            <button type="button" class="plain-button" title="Rotate the transformed image(s) about this point"
-                                                on:click=move |_| {
-                                                    if !tool.set_armed_pivot(Some(pivot)) {
-                                                        if let Some(owner) = picked.as_deref() { tool.set_pivot_of(owner, Some(pivot)); }
-                                                    }
-                                                    controller.close();
-                                                }>"Set pivot here"</button>
-                                        })
+                                    {(transformable && pivot.is_some()).then(|| view! {
+                                        <button type="button" class="plain-button" title="Rotate the selected image(s) about this point"
+                                            on:click=move |_| {
+                                                tool.set_armed_pivot(pivot);
+                                                controller.close();
+                                            }>"Rotate about this point"</button>
+                                    })}
+                                    {transformable.then(|| view! {
+                                        <button type="button" class="plain-button" title="Put the selected image(s) back where they were loaded (undo with Ctrl+Z)"
+                                            on:click=move |_| {
+                                                crate::app::features::layer_pose::reset_selection(session, tool);
+                                                controller.close();
+                                            }>"Reset position"</button>
+                                    })}
+                                    {has_selection.then(|| view! {
+                                        <button type="button" class="plain-button" title="Select nothing (Esc)"
+                                            on:click=move |_| {
+                                                selection.clear();
+                                                controller.close();
+                                            }>"Clear selection"</button>
                                     })}
                                 </div>
                             }
@@ -130,7 +132,7 @@ pub(in crate::app) fn SceneContextMenuView() -> impl IntoView {
                      else {view!{
                         <label>"Object at pointer"
                             <select aria-label=select_label prop:value=selected.to_string()
-                                on:change=move |ev|{if let Ok(index)=event_target_value(&ev).parse::<usize>() {controller.select(session,index);select_picked_layer(session,deform_editor,index);}}>
+                                on:change=move |ev|{if let Ok(index)=event_target_value(&ev).parse::<usize>() {controller.select(session,index);}}>
                                 {state.hits.into_iter().enumerate().map(|(index,hit)| {
                                     let kind=match hit.target {SceneObjectTarget::Mesh{..}=>"Mesh",SceneObjectTarget::ImageChannel{..}=>if is_plane { "Image channel" } else { "Image volume" }};
                                     view!{<option value=index.to_string() selected=(index==selected)>{format!("{kind} · {}",hit.label)}</option>}
@@ -189,33 +191,4 @@ fn current_channel(
         .find(|l| l.layer_id == layer_id)
         .and_then(|l| l.channels.into_iter().find(|c| c.source_index == channel))
         .map(|c| c.to_input())
-}
-
-/// Choosing an image channel in the pick menu also selects its image layer (the Deform tab's
-/// target and the highlighted layer card).
-fn select_picked_layer(
-    session: Session,
-    editor: Option<crate::app::features::deformation::DeformationEditor>,
-    index: usize,
-) {
-    let controller = session.scene_context();
-    let Some(editor) = editor else {
-        return;
-    };
-    let Some(SceneObjectTarget::ImageChannel { layer_id, .. }) = controller
-        .menu()
-        .get_untracked()
-        .and_then(|menu| menu.hits.get(index).map(|hit| hit.target.clone()))
-    else {
-        return;
-    };
-    let instance = session.resources.workspace().layers.with_untracked(|layers| {
-        layers
-            .iter()
-            .find(|layer| layer.layer_id == layer_id)
-            .map(|layer| layer.instance_id.clone())
-    });
-    if instance.is_some() {
-        editor.set_target(instance);
-    }
 }

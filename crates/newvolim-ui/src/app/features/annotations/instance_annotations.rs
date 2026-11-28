@@ -98,7 +98,7 @@ pub(in crate::app) fn PeerAnnotations(plane: Plane, scale: f64) -> impl IntoView
             }
         }
         points.into_iter().map(|(path, color, is_graph, name, instance, layer, id)| view! {
-            <g><title>{name}</title><path class="annotation-shape" style:pointer-events="stroke" d=path fill="none" stroke=format!("rgb({},{},{})", color[0],color[1],color[2]) stroke-width=(2.0/scale).to_string() stroke-linecap="round" stroke-linejoin="round"
+            <g><title>{name}</title><path class="annotation-shape" style:pointer-events=move || if session.resources.annotations().tool.get() == AnnotationTool::Pan { "none" } else { "stroke" } d=path fill="none" stroke=format!("rgb({},{},{})", color[0],color[1],color[2]) stroke-width=(2.0/scale).to_string() stroke-linecap="round" stroke-linejoin="round"
                 on:pointerdown=|e: web_sys::PointerEvent| e.stop_propagation()
                 on:click=move |e: web_sys::MouseEvent| {
                     e.stop_propagation();

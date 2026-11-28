@@ -462,6 +462,7 @@ pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
     // The boolean records whether this drag began with Shift held: modifiers are sampled at
     // pointer-down so changing keys halfway through a gesture cannot switch orbit into pan.
     let last = StoredValue::new(None::<(i32, i32, bool, i32, i32, bool)>);
+    let volume_selection = use_context::<crate::app::features::selection::Selection>();
     let on_down = move |ev: web_sys::PointerEvent| {
         if ev.button() != 0 {
             return;
@@ -516,6 +517,31 @@ pub(in crate::app) fn VolumePane(pane_id: PaneId) -> impl IntoView {
         let Some((_, _, _, _, _, moved)) = state else {
             return;
         };
+        // A click (no drag) with the Pan tool selects what is under the pointer.
+        if !moved && session.resources.annotations().tool.get_untracked() == AnnotationTool::Pan {
+            if let (Some(selection), Some(pane)) = (
+                volume_selection,
+                session.resources.render().nodes().volume_pane().get_untracked(),
+            ) {
+                let rect = pane.get_bounding_client_rect();
+                if rect.width() > 0.0 && rect.height() > 0.0 {
+                    let (width, height) = match session.resources.presentation().renderer().get_untracked() {
+                        Renderer::Server => css_display_size(&pane),
+                        Renderer::Browser => physical_size(&pane),
+                    };
+                    let pixel = [
+                        ((ev.client_x() as f64 - rect.left()) * f64::from(width) / rect.width())
+                            .floor()
+                            .clamp(0.0, f64::from(width.saturating_sub(1))) as u32,
+                        ((ev.client_y() as f64 - rect.top()) * f64::from(height) / rect.height())
+                            .floor()
+                            .clamp(0.0, f64::from(height.saturating_sub(1))) as u32,
+                    ];
+                    selection.click_volume(pixel, [width, height], ev.shift_key() || ev.ctrl_key() || ev.meta_key());
+                }
+            }
+            return;
+        }
         if moved
             || !matches!(
                 session.resources.annotations().tool.get_untracked(),

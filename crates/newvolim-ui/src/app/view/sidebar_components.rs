@@ -192,15 +192,13 @@ pub(in crate::app) fn LayerCard(
             .unwrap_or(layer.visible)
     };
     let metadata_open = RwSignal::new(false);
-    // The selected image layer is the Deform tab's target; clicking a card selects its layer.
+    // The layer list is one more view of the unified selection: clicking a card selects its
+    // layer (Shift or Ctrl/Cmd adds or removes), exactly like clicking its tissue in a pane.
     let editor = use_context::<crate::app::features::deformation::DeformationEditor>();
     let select_instance = StoredValue::new(instance_id.clone());
-    let pose_tool = use_context::<crate::app::features::layer_pose::PoseTool>();
+    let selection = use_context::<crate::app::features::selection::Selection>();
     let selected = move || {
-        editor.is_some_and(|editor| {
-            crate::app::features::deform_ribbon::active_instance(session, editor).as_deref()
-                == Some(select_instance.get_value().as_str())
-        })
+        selection.is_some_and(|selection| selection.pose().is_selected(&select_instance.get_value()))
     };
     let pick_instance = StoredValue::new(instance_id.clone());
     let pick_excluded = move || {
@@ -213,18 +211,26 @@ pub(in crate::app) fn LayerCard(
     let metadata_dataset = (!dataset.is_empty()).then_some(dataset.clone());
     view! {
         <div class="feature-card image-layer-card" class:selected-layer=selected
-            class:pose-armed=move || pose_tool.is_some_and(|tool| tool.is_member(&select_instance.get_value()))
             aria-current=move || selected().then_some("true")
             on:click=move |ev: web_sys::MouseEvent| {
-                // Shift-click adds the layer to (or removes it from) the set transformed together.
-                if ev.shift_key() {
-                    if let Some(tool) = pose_tool {
-                        tool.toggle_member(session, select_instance.get_value());
-                        return;
-                    }
+                // Clicks on the card's own controls (checkboxes, sliders, menus) do not select.
+                use wasm_bindgen::JsCast;
+                let on_control = ev
+                    .target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .and_then(|element| element.closest("input, select, button, details, a, textarea, label").ok().flatten())
+                    .is_some();
+                let Some(selection) = selection else { return };
+                if on_control {
+                    return;
                 }
-                if let Some(editor) = editor {
-                    if !selected() { editor.set_target(Some(select_instance.get_value())); }
+                let picked = crate::app::features::selection::Picked::Layer {
+                    instance: select_instance.get_value(),
+                    name: String::new(),
+                };
+                let toggle = ev.shift_key() || ev.ctrl_key() || ev.meta_key();
+                if toggle || !selected() {
+                    selection.apply(picked, toggle);
                 }
             }>
             <div class="card-header">
@@ -265,9 +271,12 @@ pub(in crate::app) fn LayerCard(
                             }>"Remove from view"</button>
                         </Show>
                         {editor.map(|editor| view! {
-                            <button class="plain-button" title="Select this image and edit its placement and deformation in the Deform ribbon tab"
+                            <button class="plain-button" title="Select this image and edit its position and deformation in the Deform ribbon tab"
                                 on:click=move |ev| {
                                     close_card_menu(&ev);
+                                    if let Some(selection) = selection {
+                                        selection.apply(crate::app::features::selection::Picked::Layer { instance: select_instance.get_value(), name: String::new() }, false);
+                                    }
                                     editor.set_target(Some(select_instance.get_value()));
                                     editor.request_open();
                                 }>"Open Deform tab"</button>
