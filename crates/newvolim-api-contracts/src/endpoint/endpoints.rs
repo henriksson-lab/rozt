@@ -1808,7 +1808,7 @@ declare_compat_transport_route!(SamWorkAreaPreview, Get,
         "/v1/datasets/{dataset}/sam/work-areas/{id}/preview", path_params = DatasetItemPath,
         handler_path = (String, String), query = NoParameters, body = (), response = Vec<u8>,
         access = AccessClass::Read, request_content = WireContentType::Json,
-        response_content = WireContentType::Binary("image/png"));
+        response_content = WireContentType::Binary(newvolim_protocol::SAM_PREVIEW_BINARY_CONTENT_TYPE));
 declare_compat_json_route!(
     SamMaskSessionCreate,
     Post,
@@ -1886,7 +1886,7 @@ declare_compat_transport_route!(SamPropagationSlice, Get,
         path_params = DatasetPropagationSlicePath, handler_path = (String, String, u32),
         query = NoParameters, body = (), response = Vec<u8>, access = AccessClass::Read,
         request_content = WireContentType::Json,
-        response_content = WireContentType::Binary("image/png"));
+        response_content = WireContentType::Binary(newvolim_protocol::SAM_PREVIEW_BINARY_CONTENT_TYPE));
 declare_compat_json_route!(
     SamPropagationCorrect,
     Post,
@@ -1913,7 +1913,7 @@ declare_compat_transport_route!(SamPreview, Post, "/v1/datasets/{dataset}/sam/pr
         path_params = DatasetPath, handler_path = String, query = NoParameters,
         body = newvolim_protocol::SamPreviewRequest, response = Vec<u8>, access = AccessClass::Write,
         request_content = WireContentType::Json,
-        response_content = WireContentType::Binary("application/octet-stream"));
+        response_content = WireContentType::Binary(newvolim_protocol::SAM_PREVIEW_BINARY_CONTENT_TYPE));
 
 declare_compat_json_route!(
     DatasetImageDescriptor,
