@@ -46,19 +46,25 @@ fi
 
 # Model repositories can be moved independently of ROZT. A missing optional checkpoint must not
 # take down the image server; the server supplies its inspectable development predictor whenever
-# no native checkpoint is configured.
+# no native checkpoint is configured. The server takes one SAM1 checkpoint: micro-SAM's light
+# microscopy ViT-B (vit_b_lm) segments light-sheet vessel lumens far better than the EM organelles
+# model (vit_b_em_organelles.pt, same directory).
+sam2_checkpoints=${ROZT_SAM2_CHECKPOINT_DIR:-/home/mahogny/github/claude/sam2-rs/checkpoints}
+sam1_checkpoint=${ROZT_SAM1_CHECKPOINT:-/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_lm.pt}
 optional_checkpoints=(
-  "--sam-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_tiny.safetensors"
-  "--sam2-small-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_small.safetensors"
-  "--sam2-base-plus-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_base_plus.safetensors"
-  "--sam2-large-checkpoint:/home/mahogny/github/em/found/sam2-rs/checkpoints/sam2.1_hiera_large.safetensors"
-  "--sam1-checkpoint:/home/mahogny/github/em/found/micro-sam-rs/checkpoints/vit_b_em_organelles.pt"
+  "--sam-checkpoint:$sam2_checkpoints/sam2.1_hiera_tiny.safetensors"
+  "--sam2-small-checkpoint:$sam2_checkpoints/sam2.1_hiera_small.safetensors"
+  "--sam2-base-plus-checkpoint:$sam2_checkpoints/sam2.1_hiera_base_plus.safetensors"
+  "--sam2-large-checkpoint:$sam2_checkpoints/sam2.1_hiera_large.safetensors"
+  "--sam1-checkpoint:$sam1_checkpoint"
 )
 for checkpoint in "${optional_checkpoints[@]}"; do
   option=${checkpoint%%:*}
   path=${checkpoint#*:}
   if [[ -f "$path" ]]; then
     server_args+=("$option" "$path")
+  else
+    echo "serve-teresa: WARNING $option checkpoint $path not found; model not offered." >&2
   fi
 done
 
