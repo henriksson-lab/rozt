@@ -7,8 +7,8 @@
 //!
 //! A sharded (`sharding_indexed`) array is addressed by its inner chunks. An inner chunk is
 //! stored when its shard file exists and the shard index does not mark it empty; indexes are
-//! read for up to [`MAX_SHARD_INDEX_READS`] shards per level, beyond that every inner chunk of a
-//! stored shard counts as stored.
+//! read for up to [`MAX_SHARD_INDEX_READS`] shards per level (a few seconds over NFS), beyond
+//! that every inner chunk of a stored shard counts as stored.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -202,7 +202,7 @@ fn to_read_chunks(
 
 /// Shard indexes read per level listing; a level with more stored shards counts every inner
 /// chunk of a stored shard as stored.
-const MAX_SHARD_INDEX_READS: usize = 16384;
+const MAX_SHARD_INDEX_READS: usize = 4096;
 const SHARD_INDEX_READ_THREADS: usize = 16;
 
 enum StorageLayout {
