@@ -378,6 +378,7 @@ fn cells3d_fixture_has_real_pixels_and_an_anisotropic_ngff_pyramid() {
             order: None,
             compressor: None,
             dimension_separator: None,
+            shard_shape: None,
         }
     );
     assert_eq!(
@@ -485,6 +486,7 @@ fn reads_v3_array_shape_and_rejects_path_escape() {
             order: None,
             compressor: None,
             dimension_separator: None,
+            shard_shape: None,
         }
     );
     assert!(matches!(
@@ -1011,4 +1013,82 @@ fn raw_pyramid_rejects_nonfinite_geometry_before_creating_output() {
         Err(PyramidWriteError::NonFiniteLevelGeometry)
     ));
     assert!(!output.exists());
+}
+
+/// A sharded array is described and read by its inner chunks: `chunks` is the inner chunk
+/// shape, the shard shape is kept beside it, and region reads (repeated, so shard indexes come
+/// from the reader's cache) return exactly the stored voxels, with absent shards and inner
+/// chunks the index marks empty reading as the fill value.
+#[test]
+fn sharded_arrays_are_described_and_read_by_inner_chunk() {
+    use zarrs::array::codec::array_to_bytes::sharding::ShardingCodecBuilder;
+    use zarrs::array::{ArrayBuilder, DataType, FillValue};
+    use zarrs::array_subset::ArraySubset;
+
+    let root = tempfile::tempdir().unwrap();
+    let shape = [2u64, 10, 12, 12];
+    let value = |c: u64, z: u64, y: u64, x: u64| -> u16 {
+        if c == 1 && z < 8 && y < 8 && (4..8).contains(&x) {
+            (1 + z * 144 + y * 12 + x) as u16
+        } else {
+            0
+        }
+    };
+    {
+        let store = std::sync::Arc::new(zarrs::filesystem::FilesystemStore::new(root.path()).unwrap());
+        let sharding = ShardingCodecBuilder::new(vec![1u64, 4, 4, 4].try_into().unwrap()).build();
+        let array = ArrayBuilder::new(
+            shape.to_vec(),
+            DataType::UInt16,
+            vec![2u64, 8, 8, 8].try_into().unwrap(),
+            FillValue::from(0u16),
+        )
+        .array_to_bytes_codec(std::sync::Arc::new(sharding))
+        .build(store, "/0")
+        .unwrap();
+        array.store_metadata().unwrap();
+        let mut data = Vec::new();
+        for c in 0..shape[0] {
+            for z in 0..shape[1] {
+                for y in 0..shape[2] {
+                    for x in 0..shape[3] {
+                        data.push(value(c, z, y, x));
+                    }
+                }
+            }
+        }
+        array
+            .store_array_subset_elements(&ArraySubset::new_with_shape(shape.to_vec()), &data)
+            .unwrap();
+    }
+
+    let info = read_array_info(root.path(), "0").unwrap();
+    assert_eq!(info.chunks, [1, 4, 4, 4]);
+    assert_eq!(info.shard_shape.as_deref(), Some(&[2u64, 8, 8, 8][..]));
+
+    let reader = LocalArrayReader::open(root.path(), "0").unwrap();
+    for _ in 0..2 {
+        for c in 0..2u64 {
+            for iz in 0..3u64 {
+                for iy in 0..3u64 {
+                    for ix in 0..3u64 {
+                        let start = [c, iz * 4, iy * 4, ix * 4];
+                        let extent = [1, 4.min(10 - iz * 4), 4, 4];
+                        let bytes = reader.read_region(&start, &extent).unwrap();
+                        let mut i = 0;
+                        for z in start[1]..start[1] + extent[1] {
+                            for y in start[2]..start[2] + 4 {
+                                for x in start[3]..start[3] + 4 {
+                                    let got = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+                                    assert_eq!(got, value(c, z, y, x), "c{c} z{z} y{y} x{x}");
+                                    i += 2;
+                                }
+                            }
+                        }
+                        assert_eq!(i, bytes.len());
+                    }
+                }
+            }
+        }
+    }
 }

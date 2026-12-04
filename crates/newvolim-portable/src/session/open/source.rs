@@ -173,6 +173,15 @@ impl LocalOmeZarrSource {
                 "array chunk shape must match array dimensions and be non-zero".into(),
             ));
         }
+        let channel_axis = optional_axis("c")?;
+        let time_axis = optional_axis("t")?;
+        // The read unit holds one channel and one timepoint: planners address a channel or
+        // timepoint by its index on that axis, while a stored chunk (or inner chunk) may hold
+        // several. Reads go through zarrs by region, so a narrower read unit stays exact.
+        let mut chunk_shape = array.chunks;
+        for axis in [channel_axis, time_axis].into_iter().flatten() {
+            chunk_shape[axis as usize] = 1;
+        }
         Ok(Self {
             root: root.display().to_string(),
             multiscale_index: 0,
@@ -184,7 +193,7 @@ impl LocalOmeZarrSource {
                 .map(|axis| axis.name.clone())
                 .collect(),
             shape: array.shape,
-            chunk_shape: array.chunks,
+            chunk_shape,
             dtype: array.dtype,
             chunk_key_encoding,
             spatial_axes_xyz: [
@@ -192,8 +201,8 @@ impl LocalOmeZarrSource {
                 axis_index("y")?,
                 optional_axis("z")?.unwrap_or(VIRTUAL_SPATIAL_AXIS),
             ],
-            channel_axis: optional_axis("c")?,
-            time_axis: optional_axis("t")?,
+            channel_axis,
+            time_axis,
             timepoint: 0,
         })
     }

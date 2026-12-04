@@ -149,4 +149,9 @@ pub struct ArrayInfo {
     /// key encoding is `default` with a `/` separator as far as this reader is concerned.
     #[serde(default)]
     pub dimension_separator: Option<String>,
+    /// Shard (storage object) shape of a Zarr v3 `sharding_indexed` array, whose `chunks` are
+    /// then its inner chunks: the smallest independently readable unit, and the unit every
+    /// reader of this crate addresses. `None` for an unsharded array.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_shape: Option<Vec<u64>>,
 }

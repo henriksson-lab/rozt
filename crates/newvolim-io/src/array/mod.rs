@@ -75,13 +75,47 @@ pub fn read_array_region(
 /// Opening an array parses its metadata and constructs its codec pipeline. Interactive tile
 /// batches commonly request 4–20 chunks from the same array, so keeping this object in the
 /// cache fetcher avoids repeating that setup once per chunk.
+///
+/// For a sharded array the reader also keeps the decoded indexes of the shards it has read, so
+/// a region read (normally one inner chunk) costs one ranged read of that inner chunk instead of
+/// an index read plus the chunk read.
 pub struct LocalArrayReader {
     array: zarrs::array::Array<zarrs::filesystem::FilesystemStore>,
     node: String,
+    shard_indexes: Option<ShardIndexCaches>,
+}
+
+/// Independently locked shard-index caches: zarrs reads a missing index while holding its cache
+/// lock, so one cache would serialise concurrent cold reads of different shards.
+struct ShardIndexCaches {
+    stripes: Vec<zarrs::array::ArrayShardedReadableExtCache>,
+    shard_shape: Vec<u64>,
+}
+
+const SHARD_INDEX_CACHE_STRIPES: usize = 16;
+/// Cached shard indexes per stripe before it is cleared. An entry is the decoded index (16 bytes
+/// per inner chunk) plus a small decoder, so one reader holds at most a few MiB of indexes.
+const SHARD_INDEX_CACHE_STRIPE_CAPACITY: usize = 256;
+
+impl ShardIndexCaches {
+    fn stripe(&self, start: &[u64]) -> &zarrs::array::ArrayShardedReadableExtCache {
+        let hash = start
+            .iter()
+            .zip(&self.shard_shape)
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, (start, shard)| {
+                (hash ^ (start / shard.max(&1))).wrapping_mul(0x0100_0000_01b3)
+            });
+        let stripe = &self.stripes[(hash % self.stripes.len() as u64) as usize];
+        if stripe.len() >= SHARD_INDEX_CACHE_STRIPE_CAPACITY {
+            stripe.clear();
+        }
+        stripe
+    }
 }
 
 impl LocalArrayReader {
     pub fn open(root: impl AsRef<Path>, array_path: &str) -> Result<Self, String> {
+        use zarrs::array::ArrayShardedExt;
         let store = std::sync::Arc::new(
             zarrs::filesystem::FilesystemStore::new(root.as_ref())
                 .map_err(|error| format!("opening the Zarr store: {error}"))?,
@@ -89,20 +123,46 @@ impl LocalArrayReader {
         let node = format!("/{}", array_path.trim_matches('/'));
         let array = zarrs::array::Array::open(store, &node)
             .map_err(|error| format!("opening array {node}: {error}"))?;
-        Ok(Self { array, node })
+        let shard_indexes = if array.is_sharded() {
+            let shard_shape = array
+                .chunk_shape(&vec![0; array.dimensionality()])
+                .map_err(|error| format!("array {node} shard shape: {error}"))?
+                .iter()
+                .map(|extent| extent.get())
+                .collect();
+            Some(ShardIndexCaches {
+                stripes: (0..SHARD_INDEX_CACHE_STRIPES)
+                    .map(|_| zarrs::array::ArrayShardedReadableExtCache::new(&array))
+                    .collect(),
+                shard_shape,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            array,
+            node,
+            shard_indexes,
+        })
     }
 
     pub fn read_region(&self, start: &[u64], shape: &[u64]) -> Result<Vec<u8>, String> {
+        use zarrs::array::ArrayShardedReadableExt;
         let node = &self.node;
         let subset =
             zarrs::array_subset::ArraySubset::new_with_start_shape(start.to_vec(), shape.to_vec())
                 .map_err(|error| format!("array region {start:?}+{shape:?}: {error}"))?;
-        let bytes = self
-            .array
-            .retrieve_array_subset(&subset)
-            .map_err(|error| format!("reading array {node} region {start:?}+{shape:?}: {error}"))?
-            .into_fixed()
-            .map_err(|error| format!("array {node} is not a fixed-size element array: {error}"))?;
+        let bytes = match &self.shard_indexes {
+            Some(caches) => self.array.retrieve_array_subset_sharded_opt(
+                caches.stripe(start),
+                &subset,
+                &zarrs::array::codec::CodecOptions::default(),
+            ),
+            None => self.array.retrieve_array_subset(&subset),
+        }
+        .map_err(|error| format!("reading array {node} region {start:?}+{shape:?}: {error}"))?
+        .into_fixed()
+        .map_err(|error| format!("array {node} is not a fixed-size element array: {error}"))?;
         Ok(bytes.into_owned())
     }
 }
@@ -225,14 +285,49 @@ pub(crate) fn normalize_dataset_metadata(mut metadata: DatasetMetadata) -> Datas
 
 pub(crate) fn parse_v3_array_info(bytes: &[u8]) -> Result<ArrayInfo, serde_json::Error> {
     let document: ZarrV3Array = serde_json::from_slice(bytes)?;
+    let grid_chunks = document.chunk_grid.configuration.chunk_shape;
+    let inner_chunks = sharding_inner_chunk_shape(&document.codecs, &grid_chunks);
+    let (chunks, shard_shape) = match inner_chunks {
+        Some(inner) => (inner, Some(grid_chunks)),
+        None => (grid_chunks, None),
+    };
     Ok(ArrayInfo {
         shape: document.shape,
-        chunks: document.chunk_grid.configuration.chunk_shape,
+        chunks,
         dtype: document.data_type,
         order: None,
         compressor: None,
         dimension_separator: None,
+        shard_shape,
     })
+}
+
+/// The inner chunk shape of an array whose array-to-bytes codec is `sharding_indexed`, when it
+/// addresses the array's own coordinates (no array-to-array codec precedes it) and evenly
+/// divides the shard shape, as the specification requires. Nested sharding is described by its
+/// outermost inner chunks, which zarrs reads like any other inner chunk.
+fn sharding_inner_chunk_shape(
+    codecs: &[schema::ZarrV3CodecDeclaration],
+    shard_shape: &[u64],
+) -> Option<Vec<u64>> {
+    let first = codecs.first()?;
+    if first.name != "sharding_indexed" {
+        return None;
+    }
+    let inner = first
+        .configuration
+        .as_ref()?
+        .get("chunk_shape")?
+        .as_array()?
+        .iter()
+        .map(serde_json::Value::as_u64)
+        .collect::<Option<Vec<u64>>>()?;
+    (inner.len() == shard_shape.len()
+        && inner
+            .iter()
+            .zip(shard_shape)
+            .all(|(inner, shard)| *inner > 0 && shard % inner == 0))
+    .then_some(inner)
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, MetadataError> {

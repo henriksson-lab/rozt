@@ -5399,6 +5399,7 @@ name = "newvolim-portable"
 version = "0.1.0"
 dependencies = [
  "blockflow",
+ "crc32c",
  "newvolim-io",
  "newvolim-protocol",
  "newvolim-render",
@@ -6489,6 +6490,7 @@ dependencies = [
 name = "palace-zarr"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "futures",
  "id",
  "itertools 0.13.0",
@@ -11672,6 +11674,7 @@ checksum = "b93e0ba1b5bd7ffeb95bb9a050312319483de95febf5d0c558f373eb3435f5c5"
 dependencies = [
  "bytemuck",
  "bytes",
+ "crc32c",
  "derive_more 1.0.0",
  "flate2",
  "half",

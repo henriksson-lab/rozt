@@ -2,9 +2,9 @@
 //! place, with Blockflow's out-of-core builder (`blockflow::intensity_pyramid`).
 //!
 //! The levels are written so that this viewer can render them, which is the point of the job:
-//! the renderers treat a Zarr v3 shard as one chunk and a 3D chunk must fit one GPU page
-//! (`newvolim_portable::render_budget`), so new levels are **unsharded**, with level 0's inner
-//! chunk when that fits a page and otherwise the render budget's suggested chunk. Compression is
+//! the renderers read a Zarr v3 sharded array by its inner chunks and a 3D chunk must fit one GPU
+//! page (`newvolim_portable::render_budget`), so new levels are **unsharded**, with level 0's
+//! inner chunk when that fits a page and otherwise the render budget's suggested chunk. Compression is
 //! level 0's. Levels are added until the coarsest one fits a whole-volume 3D overview.
 //!
 //! Safety of the in-place write, in the order it happens:
@@ -112,11 +112,11 @@ fn pick_xyz(values: &[usize], xyz: [Option<usize>; 3]) -> [u64; 3] {
     xyz.map(|axis| axis.map_or(1, |axis| values[axis] as u64))
 }
 
-/// A level as the renderers see it: the shard (when sharded) is the chunk.
+/// A level as the renderers see it: the inner chunk (when sharded) is the chunk.
 fn render_geometry(level: &PlannedLevel, xyz: [Option<usize>; 3]) -> LevelGeometry {
     LevelGeometry {
         shape_xyz: pick_xyz(&level.shape, xyz),
-        chunk_xyz: pick_xyz(level.layout.write_unit(), xyz),
+        chunk_xyz: pick_xyz(&level.layout.chunk, xyz),
     }
 }
 

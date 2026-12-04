@@ -35,6 +35,16 @@ pub(super) struct ZarrV3Array {
     pub(super) shape: Vec<u64>,
     pub(super) data_type: String,
     pub(super) chunk_grid: ZarrV3ChunkGrid,
+    #[serde(default)]
+    pub(super) codecs: Vec<ZarrV3CodecDeclaration>,
+}
+
+/// A codec entry of array metadata, with its configuration kept as JSON.
+#[derive(Deserialize)]
+pub(super) struct ZarrV3CodecDeclaration {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) configuration: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

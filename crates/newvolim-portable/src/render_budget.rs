@@ -1,7 +1,7 @@
 //! Up-front render feasibility, decided from array metadata alone.
 //!
-//! The renderers cannot split one storage chunk: a Zarr v3 shard is read as one chunk (inner
-//! chunks are deliberately not addressed), every 3D route places a chunk whole into one 4 MiB
+//! The renderers cannot split one chunk: a Zarr v3 sharded array is read by its inner chunks
+//! (the shard is only the storage object), every 3D route places a chunk whole into one 4 MiB
 //! GPU page, and the 2D slicer decodes every chunk a plane crosses. A store whose chunks are too
 //! large at every pyramid level therefore cannot be drawn by any route, and trying them in turn
 //! (browser WebGPU, demand, native, Vulkan) only spends minutes failing. This module says so
