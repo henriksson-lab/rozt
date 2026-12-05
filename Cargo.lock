@@ -5331,6 +5331,7 @@ name = "newvolim-api-contracts"
 version = "0.1.0"
 dependencies = [
  "inventory",
+ "newvolim-fitting",
  "newvolim-protocol",
  "newvolim-scene",
  "newvolim-search-status",
@@ -5386,6 +5387,15 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "wgpu",
+]
+
+[[package]]
+name = "newvolim-fitting"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5510,6 +5520,7 @@ dependencies = [
  "ndarray 0.17.2",
  "newvolim-api-contracts",
  "newvolim-cache",
+ "newvolim-fitting",
  "newvolim-io",
  "newvolim-portable",
  "newvolim-protocol",
@@ -5558,6 +5569,7 @@ dependencies = [
  "leptos",
  "newvolim-api-contracts",
  "newvolim-cache",
+ "newvolim-fitting",
  "newvolim-protocol",
  "newvolim-residency",
  "newvolim-scene",

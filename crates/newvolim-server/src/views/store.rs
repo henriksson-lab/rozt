@@ -397,6 +397,7 @@ mod tests {
             slice_channel_windows: Vec::new(),
             image_instances: Vec::new(),
             analysis: None,
+            fittings: Vec::new(),
         }
     }
 

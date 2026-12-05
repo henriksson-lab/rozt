@@ -46,7 +46,7 @@ pub use common::problem::{
     UNRENDERABLE_PROBLEM_CODE,
 };
 pub use common::view::{
-    AnalysisView, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate,
+    AnalysisView, Bookmark, FittingViewState, LinkEncoding, LinkSetViewState, LinkStyle, BookmarkCreate, BookmarkSummary, BookmarkUpdate,
     ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
     ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstancePlacementEdit,
     ImageInstanceTransformEdit, PersistedUiCapability, SavedChannelWindow, SavedGateClause,

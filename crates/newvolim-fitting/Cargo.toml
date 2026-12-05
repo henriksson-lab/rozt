@@ -1,0 +1,13 @@
+[package]
+name = "newvolim-fitting"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Generic fitting document (rozt.fitting/1): members, arrangements and link sets shared by ROZT and the producers that publish them"
+
+# Deliberately small, like newvolim-search-status: an external producer (e.g. the assembly manager) can depend on it
+# by path without pulling in ROZT.
+[dependencies]
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

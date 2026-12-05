@@ -1,0 +1,497 @@
+{
+  "$defs": {
+    "AlternativeLink": {
+      "properties": {
+        "alternative": {
+          "description": "Alternative ID of the question.",
+          "type": "string"
+        },
+        "arrangement": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "alternative",
+        "arrangement"
+      ],
+      "type": "object"
+    },
+    "Arrangement": {
+      "description": "A named set of placements, one per member.",
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/Author",
+          "default": "producer"
+        },
+        "createdAtMs": {
+          "default": 0,
+          "description": "Unix milliseconds, assigned by the server when the arrangement is written.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "default": "",
+          "description": "May be omitted when written by `PUT .../arrangements/{id}`.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Free kind, e.g. `best`, `alternative`, `overview`, `user`.",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "type": "string"
+        },
+        "metadata": true,
+        "placements": {
+          "default": [],
+          "description": "Members not listed keep their placement when the arrangement is applied.",
+          "items": {
+            "$ref": "#/$defs/MemberPlacement"
+          },
+          "type": "array"
+        },
+        "score": {
+          "description": "Optional score of the whole arrangement.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Author": {
+      "description": "Who wrote an arrangement.",
+      "oneOf": [
+        {
+          "const": "producer",
+          "description": "The external producer (search, registration, tracking).",
+          "type": "string"
+        },
+        {
+          "const": "user",
+          "description": "A user in the viewer (e.g. a hand pose saved from the Fitting ribbon).",
+          "type": "string"
+        }
+      ]
+    },
+    "Category": {
+      "description": "Display hints for one category of a link set.",
+      "properties": {
+        "color": {
+          "description": "sRGB colour; absent: a colour derived from the ID.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "dashed": {
+          "description": "Draw dashed (e.g. candidates only).",
+          "type": "boolean"
+        },
+        "hidden": {
+          "description": "Hidden until the user shows it.",
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "Endpoint": {
+      "properties": {
+        "member": {
+          "type": "string"
+        },
+        "point": {
+          "description": "x, y, z in the set's [`LinkFrame`].",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "member",
+        "point"
+      ],
+      "type": "object"
+    },
+    "Link": {
+      "description": "One link: two endpoints, each a point in one member's own coordinates.",
+      "properties": {
+        "a": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "b": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "category": {
+          "description": "Category or state, e.g. `confident`, `candidate`, `rejected`.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Short ID, unique within the set (e.g. `E17`); users quote it to the producer.",
+          "type": "string"
+        },
+        "label": {
+          "description": "Longer label shown on pick, e.g. `E17 6a-7a p=0.62`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": true,
+        "score": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "a",
+        "b"
+      ],
+      "type": "object"
+    },
+    "LinkFrame": {
+      "description": "Coordinate frame of link endpoints.",
+      "oneOf": [
+        {
+          "const": "physical",
+          "description": "The layer's own NGFF physical coordinates (x, y, z), before its placement: level-0 voxel index `i` has its\ncentre at `translation + i * scale`, in the layer's unit. The frame of `bspline_displacement_v1` fields.",
+          "type": "string"
+        },
+        {
+          "const": "voxel",
+          "description": "Level-0 voxel indices (x, y, z) of the layer, voxel centres at integers.",
+          "type": "string"
+        }
+      ]
+    },
+    "LinkSet": {
+      "description": "A set of links between points on members.",
+      "properties": {
+        "categories": {
+          "items": {
+            "$ref": "#/$defs/Category"
+          },
+          "type": "array"
+        },
+        "frame": {
+          "$ref": "#/$defs/LinkFrame",
+          "default": "physical"
+        },
+        "id": {
+          "default": "",
+          "description": "May be omitted when written by `PUT .../link-sets/{id}`.",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "type": "string"
+        },
+        "links": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Link"
+          },
+          "type": "array"
+        },
+        "metadata": true,
+        "scoreLabel": {
+          "description": "What the score means, e.g. `p` or `confidence`; higher is stronger.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scoreRange": {
+          "description": "Range for colour and width ramps; absent: the range of the scores present.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Member": {
+      "description": "One layer (image instance) taking part in a fitting.",
+      "properties": {
+        "datasetId": {
+          "description": "Catalogue dataset ID of the layer's image.",
+          "type": "string"
+        },
+        "group": {
+          "description": "Group key (e.g. a row of an overview layout).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "ID used by placements and link endpoints.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "Image instance ID in a view (`primary` for a view's reference image). When absent or not present in the\nopen view, the first layer showing `datasetId` is used.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "metadata": true,
+        "order": {
+          "description": "Order within the group.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "role": {
+          "description": "Free role, e.g. `fixed`, `moving`, `piece`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "datasetId"
+      ],
+      "type": "object"
+    },
+    "MemberPlacement": {
+      "properties": {
+        "member": {
+          "type": "string"
+        },
+        "placement": {
+          "$ref": "#/$defs/Placement"
+        },
+        "visible": {
+          "description": "Show or hide the layer; absent keeps its visibility.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "member",
+        "placement"
+      ],
+      "type": "object"
+    },
+    "Placement": {
+      "description": "Rigid placement with the same JSON shape and meaning as a ROZT image instance placement: the proper placement\napplied after the layer's own calibration (layer physical frame to the shared physical frame), in the shared\nframe's unit.",
+      "properties": {
+        "rotationXyzw": {
+          "default": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "translationXyz": {
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "QuestionLink": {
+      "description": "Pointers from one question of the search to arrangements.",
+      "properties": {
+        "alternatives": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AlternativeLink"
+          },
+          "type": "array"
+        },
+        "arrangement": {
+          "description": "Arrangement showing the question's situation as a whole, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "description": "Question ID in the search status document.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "type": "object"
+    },
+    "SearchRef": {
+      "description": "The `search-status/1` source (as registered with the viewer's Searches page) and optionally the run.",
+      "properties": {
+        "run": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A fitting / registration attempt and its current data. The container is published whole\n(`PUT /v1/fittings/{id}`) or in parts (one arrangement or one link set); every write produces a new revision.",
+  "properties": {
+    "arrangements": {
+      "default": [],
+      "description": "Named placement sets.",
+      "items": {
+        "$ref": "#/$defs/Arrangement"
+      },
+      "type": "array"
+    },
+    "id": {
+      "description": "Short ID: letters, digits, `-`, `_`, `.` (at most 128).",
+      "type": "string"
+    },
+    "linkSets": {
+      "default": [],
+      "description": "Point-to-point links between members.",
+      "items": {
+        "$ref": "#/$defs/LinkSet"
+      },
+      "type": "array"
+    },
+    "members": {
+      "default": [],
+      "description": "The layers that take part.",
+      "items": {
+        "$ref": "#/$defs/Member"
+      },
+      "type": "array"
+    },
+    "metadata": {
+      "description": "Free metadata (e.g. the producing run id and catalog key)."
+    },
+    "questions": {
+      "description": "Per-question pointers to arrangements.",
+      "items": {
+        "$ref": "#/$defs/QuestionLink"
+      },
+      "type": "array"
+    },
+    "revision": {
+      "default": 0,
+      "description": "Assigned by the server; ignored on write (use `expectedRevision` to guard against lost updates).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "schema": {
+      "default": "rozt.fitting/1",
+      "description": "`rozt.fitting/1`.",
+      "type": "string"
+    },
+    "search": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SearchRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The search job this fitting belongs to (a `search-status/1` source of the viewer's Searches page)."
+    },
+    "title": {
+      "default": "",
+      "type": "string"
+    },
+    "updatedAtMs": {
+      "default": 0,
+      "description": "Unix milliseconds, assigned by the server.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "view": {
+      "description": "A view to open the fitting in: a shared-view token (`sv_...`) or a viewer URL/query.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "id"
+  ],
+  "title": "Fitting",
+  "type": "object"
+}

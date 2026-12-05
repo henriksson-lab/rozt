@@ -27,6 +27,113 @@ pub struct ViewerSnapshot {
     pub instance_overlays: Vec<ImageInstanceOverlays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<AnalysisView>,
+    /// Attached fittings (`rozt.fitting/1` documents held by the server) with their display settings. The view
+    /// stores references, not copies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fittings: Vec<FittingViewState>,
+}
+
+/// A fitting attached to a view, and how its link sets are shown.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FittingViewState {
+    /// Fitting ID (`GET /v1/fittings/{id}`).
+    pub id: String,
+    /// Pin a revision; the newest when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// The arrangement last applied (shown as current in the ribbon; placements come from the view itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_arrangement: Option<String>,
+    /// Shown link sets. Empty: every set is shown; otherwise sets not listed are hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_sets: Vec<LinkSetViewState>,
+    #[serde(default)]
+    pub style: LinkStyle,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkSetViewState {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    /// Categories hidden in addition to those the document hides by default; `shownCategories` overrides
+    /// a document default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown_categories: Vec<String>,
+}
+
+/// What link colour or width encodes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkEncoding {
+    /// Colour: per category; width: constant.
+    #[default]
+    Category,
+    Score,
+    /// Current length between the endpoints (the live residual of the arrangement).
+    Length,
+    /// One colour per link set.
+    Set,
+    /// Constant.
+    None,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinkStyle {
+    #[serde(default)]
+    pub color_by: LinkEncoding,
+    #[serde(default = "default_width_by")]
+    pub width_by: LinkEncoding,
+    /// Base line width in CSS pixels.
+    #[serde(default = "default_link_width")]
+    pub width: f32,
+    /// Hide links whose score is below this (links without a score stay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f64>,
+    /// Draw links in the 3D view.
+    #[serde(default = "default_true")]
+    pub show_3d: bool,
+}
+
+fn default_width_by() -> LinkEncoding {
+    LinkEncoding::None
+}
+
+fn default_link_width() -> f32 {
+    2.0
+}
+
+impl Default for LinkStyle {
+    fn default() -> Self {
+        Self { color_by: LinkEncoding::Category, width_by: LinkEncoding::None, width: 2.0, min_score: None, show_3d: true }
+    }
+}
+
+impl FittingViewState {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into(), revision: None, active_arrangement: None, link_sets: Vec::new(), style: LinkStyle::default() }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let id_ok = |id: &str| {
+            !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        };
+        if !id_ok(&self.id) || self.link_sets.iter().any(|s| !id_ok(&s.id)) {
+            return Err("viewer snapshot has an invalid fitting or link set id".into());
+        }
+        if !self.style.width.is_finite()
+            || !(0.25..=32.0).contains(&self.style.width)
+            || self.style.min_score.is_some_and(|v| !v.is_finite())
+        {
+            return Err("viewer snapshot has an invalid link style".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -235,6 +342,13 @@ impl ViewerSnapshot {
                     .any(|value| !value.is_finite())
         }) {
             return Err("viewer snapshot has an invalid or duplicate image instance".into());
+        }
+        let mut fittings = std::collections::HashSet::new();
+        for fitting in &self.fittings {
+            fitting.validate()?;
+            if !fittings.insert(fitting.id.as_str()) {
+                return Err("viewer snapshot attaches a fitting twice".into());
+            }
         }
         Ok(())
     }
@@ -745,6 +859,7 @@ mod tests {
             slice_channel_windows: Vec::new(),
             image_instances: instances,
             analysis: None,
+            fittings: Vec::new(),
         }
     }
 
@@ -846,5 +961,30 @@ mod tests {
         assert_eq!(migrated.id, "pane.2d-review");
         assert_eq!(migrated.version, 1);
         assert_eq!(migrated.settings["viewMode"], "xz");
+    }
+
+    #[test]
+    fn fitting_view_state_round_trips_and_defaults() {
+        let mut view = snapshot(Vec::new());
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("fittings").is_none(), "an empty list is not written");
+        let state: FittingViewState = serde_json::from_value(serde_json::json!({
+            "id": "demo-fit",
+            "linkSets": [{"id": "evidence", "hiddenCategories": ["candidate"]}],
+            "style": {"colorBy": "score", "widthBy": "length", "minScore": 0.5}
+        }))
+        .unwrap();
+        assert!(state.link_sets[0].visible);
+        assert_eq!(state.style.width, 2.0);
+        assert!(state.style.show_3d);
+        view.fittings.push(state);
+        view.validate().unwrap();
+        let back: ViewerSnapshot = serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();
+        assert_eq!(back, view);
+        view.fittings.push(view.fittings[0].clone());
+        assert!(view.validate().is_err(), "the same fitting twice");
+        view.fittings.truncate(1);
+        view.fittings[0].style.width = f32::NAN;
+        assert!(view.validate().is_err());
     }
 }

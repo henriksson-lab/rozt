@@ -2505,3 +2505,4 @@ pub fn inventory() -> impl Iterator<Item = &'static RouteInventoryEntry> {
 
 // Search job status routes, kept in their own file (module size limit).
 include!("search_status_routes.rs");
+include!("fitting_routes.rs");

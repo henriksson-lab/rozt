@@ -14,6 +14,7 @@ members = [
     "crates/newvolim-residency",
     "crates/newvolim-protocol",
     "crates/newvolim-search-status",
+    "crates/newvolim-fitting",
     "crates/newvolim-assistant-protocol",
 ]
 resolver = "2"

@@ -160,6 +160,15 @@ pub mod search_status {
     };
 }
 
+/// Fittings: members, arrangements and link sets of a fitting / registration attempt.
+pub mod fittings {
+    pub use super::super::endpoints::{
+        ArrangementListQuery, FittingArrangementDelete, FittingArrangementPut, FittingArrangements,
+        FittingGet, FittingGetQuery, FittingLinkSetDelete, FittingLinkSetPut, FittingListQuery,
+        FittingPartPath, FittingPath, FittingPut, FittingWriteQuery, FittingsList,
+    };
+}
+
 /// Inventory spans all domains and is intended for router assembly and contract tooling only.
 pub mod registry {
     pub use super::super::endpoints::inventory;
