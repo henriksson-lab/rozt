@@ -30,6 +30,8 @@ use newvolim_scene::authoring::{Annotation, AnnotationContentKind};
 const HOVER_DELAY_MS: u32 = 300;
 /// Pick radius for annotations, in screen pixels.
 const ANNOTATION_PICK_PX: f64 = 8.0;
+/// Pick radius for fitting links, in screen pixels.
+const LINK_PICK_PX: f64 = 6.0;
 
 /// What was hit by a 2D or 3D pick.
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +132,9 @@ impl Selection {
     pub(in crate::app) fn count(self) -> usize {
         self.pose.selection().with(Vec::len)
             + usize::from(self.session.resources.annotations().selected.get().is_some())
+            + usize::from(
+                crate::app::features::fitting::FittingState::get().is_some_and(|fitting| fitting.selected().with(Option::is_some)),
+            )
     }
 
     /// Whether anything is selected (untracked).
@@ -139,6 +144,9 @@ impl Selection {
 
     /// Select nothing.
     pub(in crate::app) fn clear(self) {
+        if let Some(fitting) = crate::app::features::fitting::FittingState::get() {
+            fitting.select(None);
+        }
         self.pose.select_only(self.session, None);
         if self.session.resources.annotations().selected.get_untracked().is_some() {
             self.session.resources.annotations().dispatch(AnnotationCommand::SelectObject(None));
@@ -198,6 +206,15 @@ impl Selection {
     pub(in crate::app) fn click_plane(self, plane: Plane, cut: u32, at: [f64; 2], pixel: f64, toggle: bool) {
         self.hover_clear();
         let session = self.session;
+        if let Some(fitting) = crate::app::features::fitting::FittingState::get() {
+            if fitting.pick_plane(plane, cut, at, pixel * LINK_PICK_PX) {
+                if !toggle {
+                    self.pose.select_only(session, None);
+                    self.select_annotation_none();
+                }
+                return;
+            }
+        }
         if let Some(picked) = pick_annotation(session, plane, cut, at, pixel * ANNOTATION_PICK_PX) {
             self.apply(picked, toggle);
             return;
@@ -235,6 +252,15 @@ impl Selection {
     /// A click in the 3D view at `pixel` of a frame of `extent` pixels.
     pub(in crate::app) fn click_volume(self, pixel: [u32; 2], extent: [u32; 2], toggle: bool) {
         let session = self.session;
+        if let Some(fitting) = crate::app::features::fitting::FittingState::get() {
+            if fitting.pick_volume(pixel, extent, LINK_PICK_PX) {
+                if !toggle {
+                    self.pose.select_only(session, None);
+                    self.select_annotation_none();
+                }
+                return;
+            }
+        }
         let Some(identity) = session.workspace_requests.identity() else {
             return;
         };

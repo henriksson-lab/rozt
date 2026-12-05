@@ -26,6 +26,8 @@ pub(in crate::app) const OVERLAY_DASHED: u8 = 1 << 3;
 pub(in crate::app) enum OverlayChannel {
     /// Measured objects and tracks.
     Objects,
+    /// Links of attached fittings (anchored to layers).
+    Links,
     /// Deformation knot handles and displacement arrows.
     DeformKnots,
 }

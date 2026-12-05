@@ -68,6 +68,10 @@ fn mount_landmarks_tab(_: Signal<bool>) -> AnyView {
 fn mount_deform_tab(_: Signal<bool>) -> AnyView {
     view! { <crate::app::features::deform_ribbon::DeformTab/> }.into_any()
 }
+#[cfg(feature = "ui-ribbon-fitting")]
+fn mount_fitting_tab(_: Signal<bool>) -> AnyView {
+    view! { <crate::app::features::fitting::ribbon::FittingTab/> }.into_any()
+}
 #[cfg(feature = "ui-ribbon-vessel")]
 fn mount_vessel_tab(_: Signal<bool>) -> AnyView {
     view! { <VesselTraceTab/> }.into_any()
@@ -109,6 +113,11 @@ static RIBBON_ADAPTERS: &[RibbonAdapter] = &[
     RibbonAdapter {
         tab: RibbonTab::Deform,
         mount: mount_deform_tab,
+    },
+    #[cfg(feature = "ui-ribbon-fitting")]
+    RibbonAdapter {
+        tab: RibbonTab::Fitting,
+        mount: mount_fitting_tab,
     },
     #[cfg(feature = "ui-ribbon-vessel")]
     RibbonAdapter {

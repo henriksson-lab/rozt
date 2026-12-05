@@ -49,6 +49,8 @@ pub(in crate::app) struct SearchStatusCoordinator {
     pub(in crate::app) search_job_available: RwSignal<bool>,
     /// Search jobs of the selected source, newest first.
     pub(in crate::app) jobs: RwSignal<Vec<JobSummary>>,
+    /// Fittings that belong to the selected source (question -> arrangement links).
+    pub(in crate::app) fittings: RwSignal<Vec<newvolim_fitting::api::FittingSummary>>,
 }
 
 fn source_path(id: &str) -> SearchSourcePath {
@@ -79,6 +81,7 @@ impl SearchStatusCoordinator {
             busy: RwSignal::new(false),
             search_job_available: RwSignal::new(false),
             jobs: RwSignal::new(Vec::new()),
+            fittings: RwSignal::new(Vec::new()),
         }
     }
 
@@ -206,6 +209,7 @@ impl SearchStatusCoordinator {
         };
         self.load_snapshot().await;
         self.load_questions().await;
+        self.load_fittings().await;
         if full
             || self
                 .events
@@ -218,6 +222,29 @@ impl SearchStatusCoordinator {
         }
         self.load_jobs().await;
         self.load_sources().await;
+    }
+
+    async fn load_fittings(self) {
+        let (Some(origin), Some(Some(id))) = (self.origin(), self.selected.try_get_untracked()) else {
+            return;
+        };
+        let result = async {
+            let target = crate::transport::core::route_target::<newvolim_api_contracts::endpoints::FittingsList>(
+                &origin,
+                &NoParameters {},
+                &newvolim_api_contracts::endpoints::FittingListQuery { dataset: None, search: Some(id.clone()) },
+            )?;
+            get_route(&target).await.map_err(|e| e.to_string())
+        }
+        .await;
+        if self.selected.try_get_untracked().flatten().as_deref() != Some(id.as_str()) {
+            return;
+        }
+        // Fittings are optional: a failure leaves the question cards without view links.
+        let fittings = result.map(|l| l.fittings).unwrap_or_default();
+        if self.fittings.try_with_untracked(|current| *current != fittings) == Some(true) {
+            let _ = self.fittings.try_set(fittings);
+        }
     }
 
     async fn load_snapshot(self) {

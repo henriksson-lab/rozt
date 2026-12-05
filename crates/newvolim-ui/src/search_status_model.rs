@@ -289,6 +289,37 @@ pub fn poll_interval_ms(f: Freshness) -> u32 {
     }
 }
 
+/// Viewer links from one question to the arrangements of fittings that show it: `(alternative id or None for the
+/// whole question, arrangement label, href)`. A fitting needs a `view` (the view it opens in) to be linked.
+pub fn question_arrangement_links(
+    fittings: &[newvolim_fitting::api::FittingSummary],
+    question: &str,
+) -> Vec<(Option<String>, String, String)> {
+    let mut out = Vec::new();
+    for fitting in fittings {
+        let Some(base) = fitting.view.as_deref().and_then(view_href) else { continue };
+        for link in fitting.questions.iter().filter(|q| q.question == question) {
+            let label = |id: &str| {
+                fitting.arrangements.iter().find(|a| a.id == id).map_or_else(|| id.to_owned(), |a| {
+                    if a.label.is_empty() { a.id.clone() } else { a.label.clone() }
+                })
+            };
+            let href = |arrangement: &str| {
+                let extra = serde_urlencoded::to_string([("fitting", fitting.id.as_str()), ("arrangement", arrangement)])
+                    .unwrap_or_default();
+                format!("{base}{}{extra}", if base.contains('?') { "&" } else { "?" })
+            };
+            if let Some(arrangement) = &link.arrangement {
+                out.push((None, label(arrangement), href(arrangement)));
+            }
+            for alternative in &link.alternatives {
+                out.push((Some(alternative.alternative.clone()), label(&alternative.arrangement), href(&alternative.arrangement)));
+            }
+        }
+    }
+    out
+}
+
 /// Link for a question's prepared view: a shared-view token (`sv_...`), a query (`?sharedView=...`),
 /// a path, or a full http(s) URL. Anything else (e.g. `javascript:`) is refused.
 pub fn view_href(view: &str) -> Option<String> {
@@ -475,5 +506,26 @@ mod tests {
             vec!["--budget", "60", "--note", "two words", "{catalog}"]
         );
         assert!(split_args("   ").is_empty());
+    }
+
+    #[test]
+    fn question_links_point_at_fitting_arrangements() {
+        let fittings: Vec<newvolim_fitting::api::FittingSummary> = serde_json::from_value(serde_json::json!([{
+            "id": "fit-1", "title": "", "revision": 3, "updatedAtMs": 0, "datasets": [], "members": 2,
+            "arrangements": [{"id": "q7-a", "label": "Q7 A"}, {"id": "q7-b", "label": ""}],
+            "linkSets": [], "view": "sv_abc",
+            "questions": [{"question": "Q7", "arrangement": "q7-a", "alternatives": [{"alternative": "B", "arrangement": "q7-b"}]}]
+        }, {
+            "id": "no-view", "title": "", "revision": 1, "updatedAtMs": 0, "datasets": [], "members": 0,
+            "arrangements": [], "linkSets": [],
+            "questions": [{"question": "Q7", "alternatives": [{"alternative": "A", "arrangement": "x"}]}]
+        }]))
+        .unwrap();
+        let links = question_arrangement_links(&fittings, "Q7");
+        assert_eq!(links.len(), 2, "a fitting without a view is not linked");
+        assert_eq!(links[0], (None, "Q7 A".to_owned(), "/?sharedView=sv_abc&fitting=fit-1&arrangement=q7-a".to_owned()));
+        assert_eq!(links[1].0.as_deref(), Some("B"));
+        assert_eq!(links[1].1, "q7-b");
+        assert!(question_arrangement_links(&fittings, "Q8").is_empty());
     }
 }

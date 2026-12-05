@@ -14,7 +14,7 @@ ui-all-browser = ["ui-default"]
 ui-default = [
   "ui-page-plates", "ui-page-analysis", "ui-page-jobs", "ui-page-search",
   "ui-ribbon-annotations", "ui-ribbon-landmarks", "ui-ribbon-deform", "ui-ribbon-vessel",
-  "ui-ribbon-sam", "ui-ribbon-tracking", "ui-ribbon-labels",
+  "ui-ribbon-sam", "ui-ribbon-tracking", "ui-ribbon-labels", "ui-ribbon-fitting",
   "ui-pane-gating", "ui-pane-profile", "ui-pane-tracking", "ui-pane-movies",
   "ui-overlay-annotations", "ui-overlay-landmarks", "ui-overlay-sam",
   "ui-overlay-labels", "ui-overlay-measurements", "ui-overlay-tracking", "ui-overlay-movies",
@@ -28,6 +28,7 @@ ui-page-search = []
 ui-ribbon-annotations = []
 ui-ribbon-landmarks = []
 ui-ribbon-deform = []
+ui-ribbon-fitting = []
 ui-ribbon-vessel = []
 ui-ribbon-sam = []
 ui-ribbon-tracking = ["ui-label-identities", "ui-overlay-tracking"]
@@ -61,6 +62,7 @@ blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit"
 newvolim-protocol = { path = "../newvolim-protocol", default-features = false }
 newvolim-api-contracts = { path = "../newvolim-api-contracts", default-features = false }
 newvolim-search-status = { path = "../newvolim-search-status" }
+newvolim-fitting = { path = "../newvolim-fitting" }
 ngff-label-map-impl = { package = "ngff-label-map", path = "../../../blockflow/crates/ngff-label-map", default-features = false, optional = true }
 serde_urlencoded = "0.7"
 

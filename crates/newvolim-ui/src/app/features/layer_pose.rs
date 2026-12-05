@@ -423,7 +423,7 @@ fn apply_local_many(session: Session, poses: &[(u64, RigidPlacement)]) {
 
 /// Commit `(layer, start, next)` poses as one undo step: a single layer through its own
 /// placement history, several layers as one group entry of the app history.
-fn commit_poses(session: Session, poses: &[(u64, RigidPlacement, RigidPlacement)]) {
+pub(in crate::app) fn commit_poses(session: Session, poses: &[(u64, RigidPlacement, RigidPlacement)]) {
     let poses = poses.iter().filter(|(_, start, next)| start != next).copied().collect::<Vec<_>>();
     if poses.is_empty() {
         return;

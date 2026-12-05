@@ -112,6 +112,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     let plane_workspace =
         expect_context::<StoredValue<PlaneGlWorkspace, LocalStorage>>().get_value();
     let knot_workspace = plane_workspace.clone();
+    let link_workspace = plane_workspace.clone();
     let sam_preview_canvas = NodeRef::<leptos::html::Canvas>::new();
     let hidden = move || {
         !session
@@ -1892,6 +1893,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 else { return "display:none".to_owned(); };
                 projection.mask_style(origin, extent)
             }></canvas>
+            {crate::app::features::fitting::overlay::link_overlay(session, plane, pane_id, link_workspace.clone(), viewport)}
             {crate::app::features::deformation::knot_overlay(session, plane, pane_id, knot_workspace.clone(), viewport)}
             {move || {
                 // Only the overlay's content depends on scale and cut; its position follows the

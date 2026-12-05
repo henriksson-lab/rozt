@@ -17,6 +17,7 @@ pub mod channel_groups;
 pub(crate) mod client_cache_budget;
 pub mod cube;
 pub mod dataset_workspace;
+pub(crate) mod fitting_model;
 pub mod job_form_adapters;
 mod job_form_capability;
 pub mod job_projection;

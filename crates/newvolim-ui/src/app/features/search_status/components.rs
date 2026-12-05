@@ -563,6 +563,8 @@ fn QuestionsBlock(
                 None => view! { <p class="hint">"No questions loaded."</p> }.into_any(),
                 Some((_, shown)) if shown.is_empty() => view! { <p class="hint">"Nothing to answer."</p> }.into_any(),
                 Some((queue, shown)) => {
+                    // Cards link to fitting arrangements; they are rebuilt only when those change.
+                    coordinator.fittings.track();
                     let can_answer = queue.can_answer && !readonly && coordinator.run.get().is_none();
                     let submitted = queue.submitted.clone();
                     shown.into_iter().map(|q| {
@@ -604,6 +606,11 @@ fn QuestionCard(
         .filter_map(|a| a.score)
         .fold(f64::NEG_INFINITY, f64::max);
     let href = question.view.as_deref().and_then(view_href);
+    let arrangement_links = coordinator
+        .fittings
+        .with_untracked(|f| crate::search_status_model::question_arrangement_links(f, &question.id));
+    let whole_links: Vec<(String, String)> =
+        arrangement_links.iter().filter(|l| l.0.is_none()).map(|l| (l.1.clone(), l.2.clone())).collect();
     let status = question.status;
     view! {
         <article class="search-question" class:closed=!matches!(status, QuestionStatus::Open | QuestionStatus::Parked)>
@@ -612,6 +619,9 @@ fn QuestionCard(
                 <h3>{question.title.clone()}</h3>
                 <span class=format!("search-qstatus {:?}", status).to_lowercase()>{status.label()}</span>
                 {href.map(|h| view! { <a class="accent-button" href=h target="_blank" title="Open the prepared view in a new tab">"Open view"</a> })}
+                {whole_links.into_iter().map(|(label, h)| view! {
+                    <a class="plain-button" href=h target="_blank" title=format!("Open the fitting's view with arrangement \"{label}\"")>"Show in view"</a>
+                }).collect_view()}
             </header>
             <div class="search-question-subjects">
                 {(!question.kind.is_empty()).then(|| view! { <span class="hint">{question.kind.clone()}" · "</span> })}
@@ -631,13 +641,16 @@ fn QuestionCard(
                     <tbody>
                     {question.alternatives.iter().map(|a| {
                         let alt = a.id.clone();
+                        let show = arrangement_links.iter().find(|l| l.0.as_deref() == Some(a.id.as_str())).cloned();
                         let frac = a.score.map(|s| if best > 0.0 { (s / best).clamp(0.0, 1.0) } else { 0.0 });
                         view! {
                             <tr>
                                 <td>{a.label.clone()}</td>
                                 <td class="search-score">{a.score.map(|s| format!("{s:.3}")).unwrap_or_else(|| "–".into())}
                                     {frac.map(|f| view! { <div class="search-meter"><div style:width=format!("{:.1}%", 100.0 * f)></div></div> })}</td>
-                                <td><button class="plain-button" disabled=disabled on:click=move |_| send(AnswerAction::Pick { alternative: alt.clone() })>"Choose"</button></td>
+                                <td><button class="plain-button" disabled=disabled on:click=move |_| send(AnswerAction::Pick { alternative: alt.clone() })>"Choose"</button>
+                                    {show.map(|(_, label, h)| view! { <a class="plain-button" href=h target="_blank"
+                                        title=format!("Open the fitting's view with arrangement \"{label}\"")>"Show"</a> })}</td>
                             </tr>
                         }
                     }).collect_view()}

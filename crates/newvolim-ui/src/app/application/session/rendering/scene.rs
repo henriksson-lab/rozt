@@ -792,6 +792,9 @@ impl Session {
                 })
                 .collect(),
             analysis,
+            fittings: crate::app::features::fitting::FittingState::get()
+                .map(|state| state.capture())
+                .unwrap_or_default(),
         }
     }
 
@@ -972,6 +975,9 @@ impl Session {
             self.constrain_layout_to_shape(shape);
         }
         self.apply_scientific_scene(snapshot.scene, false);
+        if let Some(state) = crate::app::features::fitting::FittingState::get() {
+            state.restore(snapshot.fittings.clone());
+        }
         match snapshot.analysis {
             Some(AnalysisView::LineProfile {
                 plane,

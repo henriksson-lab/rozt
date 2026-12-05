@@ -243,6 +243,7 @@ pub fn App() -> impl IntoView {
     let pose_tool = crate::app::features::layer_pose::PoseTool::provide(session);
     let selection = crate::app::features::selection::Selection::provide(session, pose_tool);
     crate::app::features::undo_history::provide(session);
+    crate::app::features::fitting::FittingState::provide(session);
     session.connect();
     window_event_listener(leptos::ev::popstate, move |_| {
         let route = WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
