@@ -54,6 +54,8 @@ target/release/newvolim-server \
 
 Open <http://127.0.0.1:9876/> and pick a dataset.
 
+For a desktop app with the server built in (Linux, macOS, Windows), see [docs/desktop.md](docs/desktop.md).
+
 ## Common options
 
 | option | what it does |

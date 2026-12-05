@@ -9,7 +9,7 @@ would add path churn without changing their ownership, so their current paths ar
 | --- | --- | --- |
 | `newvolim-server` | ROZT HTTP/WebSocket server application and composition root | Active |
 | `newvolim-ui` | Browser/WASM application | Active |
-| `newvolim-desktop` | Optional native desktop application shell | Active, separate binary |
+| `newvolim-desktop` | Desktop app (Tauri): the UI over an in-process server ([desktop.md](desktop.md)) | Active, separate binary |
 | `newvolim-decode-bench` | Decode benchmark/tool package | Developer tool only |
 | `newvolim-api-contracts` | Typed route-contract library shared by server and UI | Active |
 | `newvolim-protocol` | Stable scientific and application wire contracts | Active |

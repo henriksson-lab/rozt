@@ -1,4 +1,4 @@
-# Compile check on Linux and macOS.
+# Compile check on Linux, macOS and Windows. Desktop bundles are built by desktop.yml.
 #
 # ROZT builds against sibling checkouts by relative path, so this workflow lays them out the same way:
 #   $GITHUB_WORKSPACE/rozt              this repository
@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -73,7 +73,8 @@ jobs:
           echo '//! CI stand-in; the real crate is not published.' > imaging_bjorn/crates/rozt-bead-job/src/lib.rs
 
       - name: Placeholder UI bundle for the desktop app
-        # tauri::generate_context! requires frontendDist (crates/newvolim-ui/dist, gitignored) to exist.
+        # The desktop crate bundles crates/newvolim-ui/dist (gitignored) as a resource; tauri-build
+        # requires it to exist. desktop.yml builds the real UI.
         shell: bash
         run: |
           mkdir -p rozt/crates/newvolim-ui/dist
@@ -90,6 +91,9 @@ jobs:
       - name: System packages (macOS)
         if: runner.os == 'macOS'
         run: brew install ninja || true
+      - name: System packages (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ninja -y --no-progress
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -101,10 +105,17 @@ jobs:
 
       - name: Check workspace (without the server)
         working-directory: rozt
+        shell: bash
         run: cargo check --release --workspace --exclude newvolim-server --all-targets
       - name: Check server
         working-directory: rozt
-        run: cargo check --release -p newvolim-server --all-targets --no-default-features --features "${SERVER_FEATURES// /}"
+        shell: bash
+        # The server's tests exercise unix process groups, permissions and symlinks; on Windows
+        # only the library and binaries are checked.
+        run: |
+          targets=--all-targets
+          if [ "$RUNNER_OS" = Windows ]; then targets="--lib --bins"; fi
+          cargo check --release -p newvolim-server $targets --no-default-features --features "${SERVER_FEATURES// /}"
       - name: Check browser UI (wasm32)
         if: runner.os == 'Linux'
         working-directory: rozt

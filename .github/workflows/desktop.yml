@@ -1,0 +1,138 @@
+# Desktop app bundles (Tauri) for Linux, macOS and Windows, uploaded as workflow artifacts.
+#
+# Sibling repositories are laid out exactly as in build.yml (see the comment there). The bundles
+# contain the browser UI (built with trunk) and the desktop binary, which runs the ROZT server
+# in-process and doubles as the local job runner. The unpublished bead-job adapter is excluded.
+# Each bundle's binary is also run headless (`--smoke-server`): it starts the embedded server on
+# a generated dataset, creates a catalog directory and runs an out-of-process inspection job.
+name: desktop
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # linuxdeploy (AppImage) is itself an AppImage; runners have no FUSE.
+  APPIMAGE_EXTRACT_AND_RUN: "1"
+
+jobs:
+  bundle:
+    name: bundle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bundles: appimage,deb
+            artifact: rozt-desktop-linux-x86_64
+          - os: macos-latest
+            bundles: app,dmg
+            artifact: rozt-desktop-macos-arm64
+          - os: windows-latest
+            bundles: nsis
+            artifact: rozt-desktop-windows-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rozt
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/palace-dev
+          path: rozt/palace-dev
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/blockflow
+          path: blockflow
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/img2omezarr
+          path: img2omezarr
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/bioformats-rs
+          path: bioformats-rs
+
+      - name: Stand-in for the unpublished bead-job adapter
+        shell: bash
+        run: |
+          mkdir -p imaging_bjorn/crates/rozt-bead-job/src
+          cat > imaging_bjorn/crates/rozt-bead-job/Cargo.toml <<'TOML'
+          [package]
+          name = "rozt-bead-job"
+          version = "0.1.0"
+          edition = "2021"
+          publish = false
+          TOML
+          echo '//! CI stand-in; the real crate is not published.' > imaging_bjorn/crates/rozt-bead-job/src/lib.rs
+
+      - name: System packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake ninja-build file libssl-dev libdbus-1-dev libxdo-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - name: System packages (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja || true
+      - name: System packages (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ninja -y --no-progress
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rozt
+          key: desktop
+          cache-on-failure: true
+      - uses: cargo-bins/cargo-binstall@main
+      - name: Install trunk and the Tauri CLI
+        shell: bash
+        run: cargo binstall -y --force trunk@0.21.14 tauri-cli@2.11.4
+
+      - name: Build the browser UI
+        working-directory: rozt/crates/newvolim-ui
+        shell: bash
+        run: trunk build --release
+
+      - name: Build the desktop bundles
+        working-directory: rozt/crates/newvolim-desktop
+        shell: bash
+        run: cargo tauri build --ci --bundles ${{ matrix.bundles }}
+
+      - name: Headless server smoke
+        working-directory: rozt
+        shell: bash
+        run: |
+          binary=target/release/rozt
+          if [ "$RUNNER_OS" = Windows ]; then binary=target/release/rozt.exe; fi
+          "$binary" --smoke-server "$RUNNER_TEMP/rozt-smoke"
+          # The Windows release binary has no console; its output is not visible, only its status.
+
+      - name: Desktop unit tests
+        working-directory: rozt
+        shell: bash
+        # The synthetic Palace render test needs a Vulkan device; hosted runners have none.
+        run: cargo test --release -p newvolim-desktop --bins -- --skip synthetic_orthogonal_payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: |
+            rozt/target/release/bundle/appimage/*.AppImage
+            rozt/target/release/bundle/deb/*.deb
+            rozt/target/release/bundle/dmg/*.dmg
+            rozt/target/release/bundle/nsis/*-setup.exe
