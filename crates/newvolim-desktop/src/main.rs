@@ -1,39 +1,62 @@
-//! Native desktop composition root.
+//! ROZT desktop app: the browser UI in a native window over an in-process ROZT server.
+//!
+//! The same executable is also the local job runner: the embedded server launches it with
+//! `ROZT_JOB_MANIFEST` set (see `--job-runner`), which dispatches to the server's runner.
+
+// No console window behind the app on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod host;
+mod server;
 mod smoke;
 
 use std::{path::Path, sync::Mutex};
 
 use commands::{render::*, session::*};
 use newvolim_portable::{render::picking::PickableDepthCache, session::LocalSession};
-use smoke::smoke_local_dataset;
+use smoke::{smoke_local_dataset, smoke_server};
+
+const USAGE: &str = "usage: rozt [--smoke-local PATH | --smoke-server WORK_DIR]";
 
 fn main() {
+    if std::env::var_os("ROZT_JOB_MANIFEST").is_some() {
+        newvolim_server::jobs::runner::main();
+        return;
+    }
     let mut args = std::env::args_os().skip(1);
     if let Some(flag) = args.next() {
-        if flag == "--smoke-local" {
-            let Some(root) = args.next() else {
-                eprintln!("usage: newvolim-desktop --smoke-local PATH");
-                std::process::exit(2);
-            };
-            if args.next().is_some() {
-                eprintln!("usage: newvolim-desktop --smoke-local PATH");
-                std::process::exit(2);
-            }
-            if let Err(error) = smoke_local_dataset(Path::new(&root)) {
-                eprintln!("local desktop smoke failed: {error}");
-                std::process::exit(1);
-            }
-            return;
+        let (Some(path), None) = (args.next(), args.next()) else {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        };
+        let result = if flag == "--smoke-local" {
+            smoke_local_dataset(Path::new(&path))
+                .map_err(|error| format!("local desktop smoke failed: {error}"))
+        } else if flag == "--smoke-server" {
+            smoke_server(Path::new(&path))
+                .map_err(|error| format!("desktop server smoke failed: {error}"))
+        } else {
+            Err(USAGE.to_owned())
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
         }
-        eprintln!("usage: newvolim-desktop [--smoke-local PATH]");
-        std::process::exit(2);
+        // The embedded server thread does not stop on its own.
+        std::process::exit(0);
     }
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            host::focus_main_window(app)
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(Mutex::new(LocalSession::default()))
         .manage(Mutex::new(PickableDepthCache::default()))
         .manage(DesktopRenderExtensions::default())
+        .setup(host::setup)
+        .on_menu_event(host::on_menu_event)
         .invoke_handler(tauri::generate_handler![
             open_local_omezarr,
             prepare_default_portable_image_layer,
@@ -78,20 +101,18 @@ fn main() {
             session_summary
         ])
         .run(tauri::generate_context!())
-        .expect("error while running newvolim desktop host");
+        .expect("error while running the ROZT desktop app");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The shipped page (`newvolim-ui`, rebuilt on 2026-09-20 in the style of
-    /// `omezarr_viewers-rs`) talks to `newvolim-server` only: the frame socket, the channel and
-    /// layer routes and the scene packet. It invokes no Tauri command, so this desktop host's
-    /// webview needs an HTTP server behind it; until the host runs the server in-process
-    /// (HANDOVER "Immediate next action"), the desktop's own scene commands are the Rust API the
-    /// page used to call, kept registered for that step. Pinned by reading the sources: a
-    /// wiring change is a contract change.
+    /// The shipped page (`newvolim-ui`) talks to `newvolim-server` only: the frame socket, the
+    /// channel and layer routes and the scene packet. It invokes no Tauri command; the desktop
+    /// host runs the server in-process (`server.rs`) and navigates the webview to it. The
+    /// desktop's own scene commands remain registered as a Rust API. Pinned by reading the
+    /// sources: a wiring change is a contract change.
     #[test]
     fn webview_talks_to_the_server_routes_and_invokes_no_desktop_command() {
         let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../newvolim-ui");

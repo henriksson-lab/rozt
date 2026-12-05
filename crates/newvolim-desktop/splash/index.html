@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ROZT</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f6f4; --fg: #222; --muted: #666; --error: #a32020; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1b1c1e; --fg: #e6e6e6; --muted: #9a9a9a; --error: #ff8a80; } }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; align-items: center; justify-content: center; background: var(--bg); color: var(--fg);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 36rem; padding: 2rem; text-align: center; }
+  h1 { font-size: 1.6rem; margin: 0 0 .5rem; letter-spacing: .04em; }
+  #status { color: var(--muted); }
+  #status.error { color: var(--error); white-space: pre-wrap; text-align: left; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ROZT</h1>
+  <p id="status">Starting the local ROZT server&hellip;</p>
+</main>
+</body>
+</html>

@@ -1,27 +1,49 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "newvolim",
+  "productName": "ROZT",
+  "mainBinaryName": "rozt",
   "version": "0.1.0",
-  "identifier": "org.henrikssonlab.newvolim",
+  "identifier": "org.henrikssonlab.rozt",
   "build": {
-    "frontendDist": "../newvolim-ui/dist"
+    "frontendDist": "splash"
   },
   "app": {
-    "withGlobalTauri": true,
-    "windows": [
-      {
-        "title": "newvolim",
-        "width": 1440,
-        "height": 1000,
-        "minWidth": 960,
-        "minHeight": 640
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
   },
   "bundle": {
-    "active": false
+    "active": true,
+    "targets": ["appimage", "deb", "app", "dmg", "nsis"],
+    "category": "Utility",
+    "shortDescription": "Viewer and workbench for large OME-Zarr images",
+    "longDescription": "ROZT (Rusty OmeZarr Tiles) views and annotates large OME-Zarr images, volumes and their analyses. The desktop app runs the ROZT server privately inside the app.",
+    "publisher": "Henriksson lab",
+    "copyright": "MPL-2.0",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "../newvolim-ui/dist/": "ui/"
+    },
+    "linux": {
+      "deb": {
+        "depends": []
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
   }
 }
