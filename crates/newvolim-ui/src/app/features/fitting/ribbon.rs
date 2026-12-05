@@ -43,7 +43,7 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
         let datasets = datasets.get();
         let attached: Vec<String> = state.attached().with(|a| a.iter().map(|a| a.view.id.clone()).collect());
         state
-            .available
+            .available()
             .get()
             .into_iter()
             .filter(|f| !attached.contains(&f.id) && f.datasets.iter().any(|d| datasets.contains(d)))

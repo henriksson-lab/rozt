@@ -2,6 +2,8 @@
 
 pub(in crate::app) mod analysis;
 pub(in crate::app) mod deformation;
+// Without the ribbon only the overlays and shared-view support of fittings are reachable.
+#[cfg_attr(not(feature = "ui-ribbon-fitting"), allow(dead_code))]
 pub(in crate::app) mod fitting;
 #[cfg(feature = "ui-ribbon-deform")]
 pub(in crate::app) mod deform_ribbon;

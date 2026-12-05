@@ -17,6 +17,8 @@ pub mod channel_groups;
 pub(crate) mod client_cache_budget;
 pub mod cube;
 pub mod dataset_workspace;
+// Used by the browser app (and most of it by the Fitting ribbon only).
+#[cfg_attr(any(not(target_arch = "wasm32"), not(feature = "ui-ribbon-fitting")), allow(dead_code))]
 pub(crate) mod fitting_model;
 pub mod job_form_adapters;
 mod job_form_capability;
