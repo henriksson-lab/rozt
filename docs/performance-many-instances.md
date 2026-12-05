@@ -656,7 +656,11 @@ directory. The UI is published as usual with `scripts/publish-teresa-ui.sh`. Cur
 
 2D, both views: 65 content GETs, last chunk at 4.5 s on the first open after the restart.
 
-### Plane-thick sub-box fetches for the warp path (branch `plane-thick-subbox`, not merged)
+### Plane-thick sub-box fetches for the warp path (rejected, not merged)
+
+The code was on branch `plane-thick-subbox`, deleted 2026-12-05; it is kept in the bundle
+`/husky/henriksson/for_imaging_ulf_stitch/repo_backups/2026-12-05/rozt-deleted-branches.bundle`.
+Verdict: fewer bytes on a first load, but slicing afterwards needs far more requests than whole chunks.
 
 `/chunks` (`SceneChunksRequest`) gained an optional `subBoxes` list: empty (whole chunks, what
 older clients send), or per chunk `null` or a chunk-local voxel box `[x0, y0, z0, x1, y1, z1)`.
