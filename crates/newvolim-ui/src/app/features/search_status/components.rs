@@ -29,6 +29,14 @@ fn run_state_class(s: RunState) -> &'static str {
     }
 }
 
+/// Selection state of the graph view, shared with the question cards (subjects select graph
+/// elements). Private fields: only this page reads and writes it.
+#[derive(Clone, Copy)]
+struct GraphFocus {
+    selection: RwSignal<Option<GraphSelection>>,
+    state: RwSignal<Option<ElementState>>,
+}
+
 /// Which graph element is selected in the graph view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GraphSelection {
@@ -66,8 +74,12 @@ pub(in crate::app) fn SearchStatusPage() -> impl IntoView {
     let initial = WorkspaceRoute::parse(&window().location().search().unwrap_or_default()).search;
     coordinator.start(initial);
     on_cleanup(move || coordinator.stop());
-    let graph_selection = RwSignal::new(None::<GraphSelection>);
-    let state_focus = RwSignal::new(None::<ElementState>);
+    let graph = GraphFocus {
+        selection: RwSignal::new(None),
+        state: RwSignal::new(None),
+    };
+    let graph_selection = graph.selection;
+    let state_focus = graph.state;
 
     view! {
         <div class="search-page">
@@ -110,10 +122,10 @@ pub(in crate::app) fn SearchStatusPage() -> impl IntoView {
                         <StatusHeader coordinator=coordinator snapshot=snapshot.clone()/>
                         <ResourcesBlock snapshot=snapshot.clone()/>
                         <MetricsBlock snapshot=snapshot.clone()/>
-                        <GraphBlock snapshot=snapshot.clone() selection=graph_selection focus=state_focus/>
+                        <GraphBlock snapshot=snapshot.clone() graph=graph/>
                     }.into_any(),
                 }}
-                <QuestionsBlock coordinator=coordinator readonly=session.readonly() selection=graph_selection/>
+                <QuestionsBlock coordinator=coordinator readonly=session.readonly() graph=graph/>
                 <EventsBlock coordinator=coordinator/>
             </main>
         </div>
@@ -281,11 +293,9 @@ fn MetricsBlock(snapshot: SnapshotResponse) -> impl IntoView {
 }
 
 #[component]
-fn GraphBlock(
-    snapshot: SnapshotResponse,
-    selection: RwSignal<Option<GraphSelection>>,
-    focus: RwSignal<Option<ElementState>>,
-) -> impl IntoView {
+fn GraphBlock(snapshot: SnapshotResponse, graph: GraphFocus) -> impl IntoView {
+    let selection = graph.selection;
+    let focus = graph.state;
     let doc = StoredValue::new(snapshot.doc.clone());
     let graph = snapshot.doc.graph.clone();
     if graph.nodes.is_empty() {
@@ -520,7 +530,7 @@ enum QuestionFilter {
 fn QuestionsBlock(
     coordinator: SearchStatusCoordinator,
     readonly: bool,
-    selection: RwSignal<Option<GraphSelection>>,
+    graph: GraphFocus,
 ) -> impl IntoView {
     let filter = RwSignal::new(QuestionFilter::Open);
     let questions = move || {
@@ -557,7 +567,7 @@ fn QuestionsBlock(
                     let submitted = queue.submitted.clone();
                     shown.into_iter().map(|q| {
                         let mine: Vec<SubmittedDecision> = submitted.iter().filter(|d| d.decision.answers.as_deref() == Some(q.id.as_str())).cloned().collect();
-                        view! { <QuestionCard coordinator=coordinator question=q submitted=mine can_answer=can_answer selection=selection/> }
+                        view! { <QuestionCard coordinator=coordinator question=q submitted=mine can_answer=can_answer graph=graph/> }
                     }).collect_view().into_any()
                 }
             }}
@@ -571,8 +581,9 @@ fn QuestionCard(
     question: Question,
     submitted: Vec<SubmittedDecision>,
     can_answer: bool,
-    selection: RwSignal<Option<GraphSelection>>,
+    graph: GraphFocus,
 ) -> impl IntoView {
+    let selection = graph.selection;
     let note = RwSignal::new(String::new());
     let q = StoredValue::new(question.clone());
     let send = move |action: AnswerAction| {
