@@ -427,3 +427,11 @@ re-renders image data, and it disappears when the pointer leaves the panes.
 The 3D pane draws no marker: its frames are rendered on the server (or by WebGPU) with a camera
 the browser does not reproduce, so a point marker would need either a duplicated camera model
 (easy to get subtly wrong) or a volume re-render per pointer move.
+
+
+## Fittings in a view (2026-12-05)
+
+`snapshot.fittings` (optional) attaches fittings (`rozt.fitting/1`, held by the server) with their link display
+settings: `id`, optional `revision`, `activeArrangement`, `linkSets` (shown sets and category overrides) and
+`style` (`colorBy`, `widthBy`, `width`, `minScore`, `show3d`). The view stores references, not copies. See
+[FITTINGS_AND_LINK_SETS.md](FITTINGS_AND_LINK_SETS.md).

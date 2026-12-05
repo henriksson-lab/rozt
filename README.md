@@ -20,7 +20,9 @@ annotations. A Rust server reads the data and runs analyses; you use it from a w
 - **Object analysis.** Measurement tables, histogram and scatter gating, include / exclude review, PCA / UMAP across
   datasets, atlas region counts, exports with provenance.
 - **Registration and assembly.** Several images placed in one physical frame, with rigid placements and B-spline
-  deformations you can edit in the viewer, for stitching and fitting pieces together.
+  deformations you can edit in the viewer, for stitching and fitting pieces together. Fittings published by a
+  producer add arrangements to switch between and link sets anchored to the layers
+  ([fittings](docs/design/FITTINGS_AND_LINK_SETS.md)).
 - **Shared views and bookmarks.** A link reopens the exact view (layers, camera, slices, layout) for review and
   collaboration.
 - **Jobs.** Run analyses on the server or on a Slurm cluster, with live progress, cancellation, and results published as
