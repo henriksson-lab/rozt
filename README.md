@@ -25,6 +25,8 @@ annotations. A Rust server reads the data and runs analyses; you use it from a w
   collaboration.
 - **Jobs.** Run analyses on the server or on a Slurm cluster, with live progress, cancellation, and results published as
   new datasets. Upload images in the browser and have them converted to OME-Zarr.
+  The Searches page follows long-running external search jobs (generic `search-status/1` documents): progress,
+  an evidence graph, a question queue you answer in the page (answers become catalog decisions), and an event log.
 - **Layouts.** Review, gating and profile pane layouts, line profiles, movie rendering.
 
 ## Quick start
