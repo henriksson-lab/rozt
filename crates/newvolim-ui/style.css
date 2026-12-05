@@ -180,8 +180,19 @@ button { cursor: pointer; }
 .pane .pose-pivot::before { width: 22px; height: 2px; margin: -1px 0 0 -11px; }
 .pane .pose-pivot::after { width: 2px; height: 22px; margin: -11px 0 0 -1px; }
 .pane .pose-pivot.off-plane { opacity: 0.5; border-style: dashed; }
-.pane .pose-hint { position: absolute; top: 6px; left: 50%; transform: translateX(-50%); padding: 2px 8px; border-radius: 10px; background: rgba(20, 10, 24, 0.75); color: #ffb3f0; font-size: 11px; white-space: nowrap; pointer-events: none; z-index: 5; }
-.pose-armed-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: 1px solid #ff4fd8; border-radius: 10px; color: #ff9fe8; font-size: 12px; white-space: nowrap; }
+.selection-hover-tip { position: fixed; z-index: 2500; padding: 2px 7px; border-radius: 4px; background: rgba(16, 16, 22, 0.88); border: 1px solid #ff4fd8; color: #f4f4f8; font-size: 12px; white-space: nowrap; pointer-events: none; }
+.selection-summary { max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; align-self: center; }
+.card-menu.position-panel > summary { width: auto; height: auto; display: block; list-style: none; cursor: pointer; padding: 5px 10px; border: 1px solid var(--border-soft); border-radius: 4px; background: var(--panel); color: var(--text); font-size: 12px; white-space: nowrap; }
+.card-menu.position-panel[open] > summary { border-color: #ff4fd8; }
+.position-panel > summary::-webkit-details-marker { display: none; }
+/* Fixed, so the ribbon's horizontal scroller does not clip it; it opens under its button. */
+.position-panel > .position-popover { position: fixed; top: auto; left: auto; right: auto; margin-top: 4px; min-width: 250px; padding: 8px; display: grid; gap: 6px; z-index: 2000; }
+.position-grid { display: grid; grid-template-columns: auto repeat(3, auto); gap: 4px 6px; align-items: center; }
+.position-grid .ribbon-number input { width: 6em; }
+.position-heading { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.position-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.position-actions .plain-button { width: auto; }
+.position-popover .hint { white-space: normal; margin: 0; }
 .pane.ortho { cursor: default; touch-action: none; overscroll-behavior: contain; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
 .pane .slice-image { position: absolute; display: block; image-rendering: auto; user-select: none; -webkit-user-drag: none; pointer-events: none; }
 .pane .slice-tile-layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
@@ -535,7 +546,7 @@ button { cursor: pointer; }
 .compact-button { padding: 3px 6px; font-size: 11px; }
 .image-layer-card { padding: 4px; }
 .image-layer-card.selected-layer { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
-.image-layer-card.pose-armed { box-shadow: inset 3px 0 0 #ff4fd8, 0 0 0 1px #ff4fd8; }
+.image-layer-card.selected-layer { border-color: #ff4fd8; box-shadow: inset 3px 0 0 #ff4fd8, 0 0 0 1px #ff4fd8; }
 .layer-channels > summary { cursor: pointer; color: var(--muted-light); font-size: 10px; }
 .placement-axes { display: flex; gap: 3px; }
 .placement-axes .ribbon-number input { width: 58px; }
@@ -1106,3 +1117,4 @@ button { cursor: pointer; }
 .marker-record { min-width:270px; max-height:200px; max-width:420px; overflow:auto; }
 .marker-record-row { display:grid; grid-template-columns:minmax(55px, 1fr) minmax(55px, 1fr) auto auto; align-items:center; gap:5px; padding:1px 6px; font-size:11px; }
 .marker-record-row strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vessel-selection { max-width: 18em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }

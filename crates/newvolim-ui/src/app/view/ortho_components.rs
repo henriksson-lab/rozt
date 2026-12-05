@@ -488,6 +488,10 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         voxel
     };
     let pose_tool = use_context::<crate::app::features::layer_pose::PoseTool>();
+    let selection = use_context::<crate::app::features::selection::Selection>();
+    // A press of the Pan tool that may turn out to be a click (select what is under it):
+    // (pointer id, client position, pane position, Shift or Ctrl/Cmd held).
+    let select_press = StoredValue::new(None::<(i32, [i32; 2], [f64; 2], bool)>);
     // Gizmo part of the armed layer's pose gizmo under a pane point (screen-pixel hit test).
     let pose_gizmo_part = move |tool: crate::app::features::layer_pose::PoseTool,
                                 at: [f64; 2],
@@ -518,6 +522,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         if ev.button() != 0 {
             return;
         }
+        select_press.set_value(None);
         ev.prevent_default();
         // preventDefault keeps focus where it was; a form field left focused (a ribbon select or
         // number box) would then swallow the pane's keyboard shortcuts.
@@ -636,12 +641,28 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             });
             return;
         }
-        let panning = tool == AnnotationTool::Pan
-            || session
-                .resources
-                .annotations()
-                .temporary_pan
-                .get_untracked();
+        let temporary_pan = session
+            .resources
+            .annotations()
+            .temporary_pan
+            .get_untracked();
+        let panning = tool == AnnotationTool::Pan || temporary_pan;
+        select_press.set_value(
+            (tool == AnnotationTool::Pan && !temporary_pan)
+                .then(|| world_at(&ev))
+                .flatten()
+                .map(|(at, _)| {
+                    (
+                        ev.pointer_id(),
+                        [ev.client_x(), ev.client_y()],
+                        at,
+                        ev.shift_key() || ev.ctrl_key() || ev.meta_key(),
+                    )
+                }),
+        );
+        if let Some(selection) = selection {
+            selection.hover_clear();
+        }
         gestures.set_panning(panning);
         if !panning {
             session.resources.annotations().select_draft_plane(plane);
@@ -982,6 +1003,25 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 tool.set_hover(part.map(|part| (pane_id.0, part)));
             }
         }
+        if let Some(selection) = selection {
+            let over_gizmo = pose_tool.is_some_and(|tool| tool.hover().get_untracked().is_some());
+            if ev.buttons() == 0
+                && !over_gizmo
+                && session.resources.annotations().tool.get_untracked() == AnnotationTool::Pan
+            {
+                if let Some((at, viewport)) = world_at(&ev) {
+                    selection.hover_plane(
+                        plane,
+                        render_cut.get_untracked(),
+                        at,
+                        viewport.isotropic_pixel_radius(1.0),
+                        [ev.client_x(), ev.client_y()],
+                    );
+                }
+            } else {
+                selection.hover_clear();
+            }
+        }
         if session.resources.presentation().linked_cursor().get_untracked() {
             if let Some((at, _)) = world_at(&ev) {
                 let (h_axis, v_axis, cut_axis) = plane.axes();
@@ -1150,6 +1190,14 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         let Some(finished) = gestures.finish(ev.pointer_id()) else {
             return;
         };
+        if let (Some(selection), Some((pointer, client, at, toggle))) = (selection, select_press.get_value()) {
+            select_press.set_value(None);
+            let moved = f64::from(ev.client_x() - client[0]).hypot(f64::from(ev.client_y() - client[1]));
+            if pointer == ev.pointer_id() && moved < 4.0 {
+                let pixel = viewport().map_or(1.0, |viewport| viewport.isotropic_pixel_radius(1.0));
+                selection.click_plane(plane, render_cut.get_untracked(), at, pixel, toggle);
+            }
+        }
         session
             .resources
             .workspace()
@@ -1747,6 +1795,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             }
             on:dragstart=move |ev: web_sys::DragEvent| ev.prevent_default()
             on:pointerleave=move |_| {
+                if let Some(selection) = selection {
+                    selection.hover_clear();
+                }
                 gestures.clear_cursors();
                 session.clear_hovered_labels();
                 crate::app::view::linked_cursor::publish(session, None);
@@ -1781,7 +1832,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 })
             }}
             {move || {
-                // Pose gizmo of the layer armed for transform: the shared move/rotate gizmo at
+                // Pose gizmo of the selected layers: the shared move/rotate gizmo at
                 // the pivot (or the layer centre projected here); a dashed pivot marker in panes
                 // whose slice does not hold the explicit pivot.
                 let tool = pose_tool?;
@@ -1795,12 +1846,8 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 let viewport = projection()?.viewport;
                 let [x, y] = viewport.voxel_to_screen(anchor);
                 let [width, height] = viewport.pane_size;
-                let hint = view! {
-                    <div class="pose-hint">"drag centre: move · drag ring: rotate · drag square: move pivot · arrows , . : nudge · Esc: done"</div>
-                };
                 if !full {
                     return Some(view! {
-                        {hint}
                         {(x >= 0.0 && y >= 0.0 && x <= width && y <= height).then(|| view! {
                             <div class="pose-pivot off-plane" style=format!("left:{x:.1}px;top:{y:.1}px")
                                 title="Transform pivot (off this plane): set a pivot on this slice to use the gizmo here"></div>
@@ -1823,7 +1870,6 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                     readout,
                 });
                 Some(view! {
-                    {hint}
                     <svg class="pose-gizmo-layer" width="100%" height="100%"
                         style="position:absolute;inset:0;overflow:visible;pointer-events:none;z-index:4">{gizmo}</svg>
                 }.into_any())

@@ -94,21 +94,35 @@ void main() { vec2 p=points[gl_VertexID]; uv=mix(instanceUvRect.xy,instanceUvRec
   gl_Position=vec4(pixel.x/viewport.x*2.-1.,1.-pixel.y/viewport.y*2.,0.,1.); }
 "#;
 
+// Selected layers (`highlight`) get a two-pixel outline just outside their displayed tissue:
+// four extra taps one screen-space step away, only for highlighted batches.
 const FLOAT_SHADER: &str = r#"#version 300 es
 precision highp float; precision highp sampler2DArray; uniform sampler2DArray source; uniform vec2 windowRange;
-uniform vec3 channelColor; uniform float opacity; uniform bool inverted;
+uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform bool highlight;
 in vec2 uv; flat in int textureLayer; out vec4 outputColor;
-void main(){ float raw=texture(source,vec3(uv,float(textureLayer))).r; if(isnan(raw)||isinf(raw))discard; float span=max(abs(windowRange.y-windowRange.x),1e-20);
- float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
+float tissue(vec2 at){ float raw=texture(source,vec3(at,float(textureLayer))).r; if(isnan(raw)||isinf(raw))return 0.;
+ return (raw-windowRange.x)/max(abs(windowRange.y-windowRange.x),1e-20); }
+void main(){ vec2 dx=dFdx(uv)*2.; vec2 dy=dFdy(uv)*2.;
+ float raw=texture(source,vec3(uv,float(textureLayer))).r; if(isnan(raw)||isinf(raw))discard; float span=max(abs(windowRange.y-windowRange.x),1e-20);
+ float value=clamp((raw-windowRange.x)/span,0.,1.);
+ if(highlight&&(raw-windowRange.x)/span<=.1){ float near=max(max(tissue(uv+dx),tissue(uv-dx)),max(tissue(uv+dy),tissue(uv-dy)));
+  if(near>.1){outputColor=vec4(1.,.31,.85,1.);return;} }
+ if(inverted)value=1.-value;
  float alpha=value*opacity; outputColor=vec4(channelColor*alpha,alpha); }
 "#;
 
 const UINT_SHADER: &str = r#"#version 300 es
 precision highp float; precision highp usampler2DArray; uniform usampler2DArray source;
-uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted;
+uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform bool highlight;
 in vec2 uv; flat in int textureLayer; out vec4 outputColor;
-void main(){ float raw=float(texture(source,vec3(uv,float(textureLayer))).r); float span=max(abs(windowRange.y-windowRange.x),1e-20);
- float value=clamp((raw-windowRange.x)/span,0.,1.); if(inverted)value=1.-value;
+float tissue(vec2 at){ float raw=float(texture(source,vec3(at,float(textureLayer))).r);
+ return (raw-windowRange.x)/max(abs(windowRange.y-windowRange.x),1e-20); }
+void main(){ vec2 dx=dFdx(uv)*2.; vec2 dy=dFdy(uv)*2.;
+ float raw=float(texture(source,vec3(uv,float(textureLayer))).r); float span=max(abs(windowRange.y-windowRange.x),1e-20);
+ float value=clamp((raw-windowRange.x)/span,0.,1.);
+ if(highlight&&(raw-windowRange.x)/span<=.1){ float near=max(max(tissue(uv+dx),tissue(uv-dx)),max(tissue(uv+dy),tissue(uv-dy)));
+  if(near>.1){outputColor=vec4(1.,.31,.85,1.);return;} }
+ if(inverted)value=1.-value;
  float alpha=value*opacity; outputColor=vec4(channelColor*alpha,alpha); }
 "#;
 
@@ -224,6 +238,7 @@ struct Program {
     channel_color: Option<WebGlUniformLocation>,
     opacity: Option<WebGlUniformLocation>,
     inverted: Option<WebGlUniformLocation>,
+    highlight: Option<WebGlUniformLocation>,
     outline: Option<WebGlUniformLocation>,
     label_presentation: Option<WebGlUniformLocation>,
     presentation_size: Option<WebGlUniformLocation>,
@@ -382,6 +397,25 @@ thread_local! {
     static LAYER_PREVIEW: RefCell<Option<LayerPreview>> = const { RefCell::new(None) };
     static LAYER_PREVIEW_GENERATION: Cell<u64> = const { Cell::new(0) };
     static SCENE_INSTALL_SEQ: Cell<u64> = const { Cell::new(0) };
+    static SELECTED_LAYERS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static SELECTED_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Image layers drawn with the selection outline. Only a change redraws the panes (no scene
+/// or draw-plan rebuild); drawing looks the layer up once per style batch.
+pub(in crate::app) fn set_selected_layers(layer_ids: Vec<u64>) {
+    let changed = SELECTED_LAYERS.with(|selected| {
+        let mut selected = selected.borrow_mut();
+        if *selected == layer_ids {
+            false
+        } else {
+            *selected = layer_ids;
+            true
+        }
+    });
+    if changed {
+        SELECTED_GENERATION.with(|value| value.set(value.get().wrapping_add(1)));
+    }
 }
 
 /// How one pane orientation shows a layer whose pose is being dragged.
@@ -1555,6 +1589,7 @@ struct PlaneGlRenderer {
     full_redraw: bool,
     /// Live layer preview generation the draw plans were built with.
     preview_generation: u64,
+    selected_generation: u64,
 }
 
 impl PlaneGlRenderer {
@@ -1695,6 +1730,7 @@ impl PlaneGlRenderer {
             dirty_panes: HashSet::new(),
             full_redraw: true,
             preview_generation: 0,
+            selected_generation: 0,
         })
     }
 
@@ -2223,9 +2259,12 @@ impl PlaneGlRenderer {
         Ok(())
     }
 
-    /// Least-recently used resident scalar resource (2D array layer or warp volume) that no
-    /// retained pane scene references.
-    fn lru_unprotected(&self, protected: &KeySet) -> Option<RawTextureKey> {
+    /// Resident scalar resources (2D array layers and warp volumes) that no retained pane scene
+    /// references, least recently used first. One scan and sort serves a whole eviction run:
+    /// array layers free GPU bytes only when their bank empties, so a run may evict many
+    /// resources, and rescanning every resident key per eviction made uploads at the budget
+    /// quadratic in the cache size.
+    fn lru_unprotected(&self, protected: &KeySet) -> Vec<RawTextureKey> {
         let layers = self
             .textures
             .iter()
@@ -2236,10 +2275,43 @@ impl PlaneGlRenderer {
             .iter()
             .filter(|(key, _)| !protected.contains(*key))
             .map(|(key, volume)| (volume.used, key));
-        layers
-            .chain(volumes)
-            .min_by_key(|(used, _)| *used)
-            .map(|(_, key)| key.clone())
+        let mut candidates = layers.chain(volumes).collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|(used, _)| *used);
+        candidates.into_iter().map(|(_, key)| key.clone()).collect()
+    }
+
+    /// At the GPU budget, free layers of `class` by evicting its least recently used unprotected
+    /// textures: the new tile reuses an existing bank slot, no bytes are admitted and no other
+    /// class's cache is touched. Evicts enough for every queued upload of the class at once, so
+    /// a burst of new tiles (a plane step of a resliced layer) costs one scan, not one per tile.
+    fn recycle_array_layers(&mut self, class: TextureArrayClass) -> bool {
+        let wanted = 1 + self
+            .pending_uploads
+            .iter()
+            .filter(|tile| tile.warp.is_none() && texture_array_class(tile) == class)
+            .count();
+        let protected = self.protected_keys();
+        let mut candidates = self
+            .textures
+            .iter()
+            .filter(|(key, texture)| {
+                !protected.contains(*key)
+                    && self
+                        .texture_banks
+                        .get(&texture.bank)
+                        .is_some_and(|bank| bank.class == class)
+            })
+            .map(|(key, texture)| (texture.used, key.clone()))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return false;
+        }
+        let count = wanted.min(candidates.len());
+        candidates.select_nth_unstable_by_key(count - 1, |(used, _)| *used);
+        for (_, key) in candidates.into_iter().take(count) {
+            self.evict(&key);
+        }
+        true
     }
 
     fn evict_unused_warp_fields(&mut self) {
@@ -2476,23 +2548,25 @@ impl PlaneGlRenderer {
                 self.gpu_budget_bytes
             ));
         }
+        if self.gpu_bytes().saturating_add(bytes) <= self.gpu_budget_bytes {
+            return Ok(());
+        }
         let protected = self.protected_keys();
-        while self.gpu_bytes().saturating_add(bytes) > self.gpu_budget_bytes {
-            let Some(key) = self.lru_unprotected(&protected) else {
-                // Only resources of the scenes on screen remain. The budget bounds what is
-                // *cached*; refusing the visible scene would blank every pane (e.g. many displaced
-                // instances, each with 3D warp volumes). Allow the visible scene up to a hard
-                // multiple of the budget; real GPU pressure still lowers the budget through
-                // context loss.
-                let ceiling = self.visible_scene_ceiling();
-                if self.gpu_bytes().saturating_add(bytes) > ceiling {
-                    return Err(format!(
-                        "visible plane scene exceeds the {ceiling}-byte GPU ceiling"
-                    ));
-                }
-                return Ok(());
-            };
+        for key in self.lru_unprotected(&protected) {
             self.evict(&key);
+            if self.gpu_bytes().saturating_add(bytes) <= self.gpu_budget_bytes {
+                return Ok(());
+            }
+        }
+        // Only resources of the scenes on screen remain. The budget bounds what is *cached*;
+        // refusing the visible scene would blank every pane (e.g. many displaced instances, each
+        // with 3D warp volumes). Allow the visible scene up to a hard multiple of the budget;
+        // real GPU pressure still lowers the budget through context loss.
+        let ceiling = self.visible_scene_ceiling();
+        if self.gpu_bytes().saturating_add(bytes) > ceiling {
+            return Err(format!(
+                "visible plane scene exceeds the {ceiling}-byte GPU ceiling"
+            ));
         }
         Ok(())
     }
@@ -2514,13 +2588,9 @@ impl PlaneGlRenderer {
         });
     }
 
-    fn allocate_array_layer(
-        &mut self,
-        class: TextureArrayClass,
-        internal: u32,
-        layer_bytes: usize,
-    ) -> Result<(u64, u32), String> {
-        if let Some(bank_id) = self
+    /// Take a free layer of a bank of `class`, if any.
+    fn free_array_layer(&mut self, class: TextureArrayClass) -> Option<(u64, u32)> {
+        let bank_id = self
             .banks_by_class
             .get(&class)
             .into_iter()
@@ -2530,18 +2600,36 @@ impl PlaneGlRenderer {
                 self.texture_banks
                     .get(bank_id)
                     .is_some_and(|bank| !bank.free_layers.is_empty())
-            })
+            })?;
+        let bank = self
+            .texture_banks
+            .get_mut(&bank_id)
+            .expect("indexed array bank exists");
+        let layer = bank
+            .free_layers
+            .pop()
+            .expect("bank advertised a free layer");
+        bank.live_layers += 1;
+        Some((bank_id, layer))
+    }
+
+    fn allocate_array_layer(
+        &mut self,
+        class: TextureArrayClass,
+        internal: u32,
+        layer_bytes: usize,
+    ) -> Result<(u64, u32), String> {
+        if let Some(slot) = self.free_array_layer(class) {
+            return Ok(slot);
+        }
+        // At the budget, reuse slots of this class held by unprotected cached tiles before
+        // admitting (and evicting for) a new bank.
+        if self.gpu_bytes().saturating_add(layer_bytes) > self.gpu_budget_bytes
+            && self.recycle_array_layers(class)
         {
-            let bank = self
-                .texture_banks
-                .get_mut(&bank_id)
-                .expect("indexed array bank exists");
-            let layer = bank
-                .free_layers
-                .pop()
-                .expect("bank advertised a free layer");
-            bank.live_layers += 1;
-            return Ok((bank_id, layer));
+            if let Some(slot) = self.free_array_layer(class) {
+                return Ok(slot);
+            }
         }
         // First reserve the one layer required for correctness. Bank capacity is then expanded
         // only into genuinely free budget, so a nearly-full protected scene cannot fail merely
@@ -2549,28 +2637,8 @@ impl PlaneGlRenderer {
         self.admit_auxiliary_bytes(layer_bytes)?;
         // Admission may have evicted an unprotected layer from a compatible bank. Reuse that
         // slot instead of allocating reserved array capacity that is no longer necessary.
-        if let Some(bank_id) = self
-            .banks_by_class
-            .get(&class)
-            .into_iter()
-            .flatten()
-            .copied()
-            .find(|bank_id| {
-                self.texture_banks
-                    .get(bank_id)
-                    .is_some_and(|bank| !bank.free_layers.is_empty())
-            })
-        {
-            let bank = self
-                .texture_banks
-                .get_mut(&bank_id)
-                .expect("indexed array bank exists");
-            let layer = bank
-                .free_layers
-                .pop()
-                .expect("bank advertised a free layer");
-            bank.live_layers += 1;
-            return Ok((bank_id, layer));
+        if let Some(slot) = self.free_array_layer(class) {
+            return Ok(slot);
         }
         // Count identities, not tile instances: the same immutable texture may
         // appear in multiple panes. Include this upload even though it has just
@@ -2704,10 +2772,10 @@ impl PlaneGlRenderer {
             return;
         }
         let protected = self.protected_keys();
-        while self.gpu_bytes() > self.gpu_budget_bytes {
-            let Some(key) = self.lru_unprotected(&protected) else {
+        for key in self.lru_unprotected(&protected) {
+            if self.gpu_bytes() <= self.gpu_budget_bytes {
                 break;
-            };
+            }
             self.evict(&key);
         }
     }
@@ -2847,6 +2915,12 @@ impl PlaneGlRenderer {
                     self.dirty_panes.insert(*surface);
                 }
             }
+        }
+        let selected_generation = SELECTED_GENERATION.with(Cell::get);
+        if selected_generation != self.selected_generation {
+            self.selected_generation = selected_generation;
+            let surfaces = self.panes.keys().copied().collect::<Vec<_>>();
+            self.dirty_panes.extend(surfaces);
         }
         let gpu_query = self
             .gpu_timer_supported
@@ -3104,6 +3178,9 @@ impl PlaneGlRenderer {
                     self.gl.uniform1f(program.opacity.as_ref(), tile.opacity * preview_opacity(pane, tile.layer_id));
                     self.gl
                         .uniform1i(program.inverted.as_ref(), i32::from(tile.inverted));
+                    let highlighted = SELECTED_LAYERS.with(|selected| selected.borrow().contains(&tile.layer_id));
+                    self.gl
+                        .uniform1i(program.highlight.as_ref(), i32::from(highlighted));
                 }
                 active_style_group = Some(batch.style_group);
                 self.gl
@@ -3577,6 +3654,7 @@ impl Program {
             channel_color: (!label).then(|| uniform("channelColor")).flatten(),
             opacity: uniform("opacity"),
             inverted: (!label).then(|| uniform("inverted")).flatten(),
+            highlight: (!label).then(|| uniform("highlight")).flatten(),
             outline: label.then(|| uniform("outline")).flatten(),
             label_presentation: label.then(|| uniform("labelPresentation")).flatten(),
             presentation_size: label.then(|| uniform("presentationSize")).flatten(),

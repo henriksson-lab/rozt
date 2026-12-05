@@ -308,7 +308,7 @@ impl Session {
 }
 
 /// Image instances of the current view the user excluded from context picking.
-fn pick_excluded_instances(session: Session) -> Vec<String> {
+pub(in crate::app) fn pick_excluded_instances(session: Session) -> Vec<String> {
     let excluded = session.resources.placement().pick_excluded().get_untracked();
     session
         .resources

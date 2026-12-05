@@ -831,3 +831,28 @@ The armed set may hold several layers, transformed as one rigid body:
   the whole set (`HistoryFeature::PlacementGroup`).
 - "Copy pose" / "Save pose" on an armed layer of a set export a JSON array with every armed
   layer, same schema each, `pivotXyz` the set's pivot.
+
+## Unified selection replaces arming (2026-11-28)
+
+User feedback: the Deform menu was not a normal GUI ("armed", "Save/Copy pose"), the
+top-left "what to transform" dropdown is never used, numbers are rarely wanted, and vessels
+must be selectable in the views. Now (`features/selection.rs`):
+
+- **One selection** for image layers (held by `PoseTool`) and annotations (the annotation
+  store's selected object; for a vessel graph also its nearest edge). Pan tool click in a 2D
+  pane: the annotation within 8 px (CPU, shown slice only; same visibility rules as the
+  overlay), else the topmost image whose displayed tissue is at the point (one
+  `SceneObjectsPick` request with `planeWorldXyz`). Click in 3D: nearest ray hit (mesh or first
+  tissue). Shift or Ctrl/Cmd toggles; a click on nothing or Esc clears. Hover (300 ms rest)
+  shows the name. The layer list, right-click menu and the vessel edge list are views of the
+  same model.
+- **Highlight:** selected images get a 2 px magenta outline at their tissue edge in the 2D
+  panes: a `highlight` uniform per style batch, four extra texture taps only for highlighted
+  batches; a selection change marks panes dirty without rebuilding draw plans.
+- **Transform is the selection:** the gizmo shows whenever the selection holds a non-reference
+  image (the reference can be selected, never moved). No arming.
+- **Deform tab:** Selection (summary, Clear) | Transform (Rotate ▾ in the active pane: ±90°,
+  180°, ±15°, turn over; Reset position; Position ▾ panel with rotation in degrees and offset in
+  µm or mm for images ≥ 5 mm, rotation centre, copy/paste position) | Deform (Add deformation,
+  Edit knots); the knot groups appear only while editing knots. Removed: layer dropdown, Arm,
+  Copy pose, Save pose, pivot px/py/pz and the paste-point box.

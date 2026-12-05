@@ -19,7 +19,15 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
     let high = RwSignal::new(4000.);
     let dark = RwSignal::new(true);
     let channel = RwSignal::new(0u32);
-    let edge = RwSignal::new(String::new());
+    // The selected edge is part of the unified selection: clicking a vessel in a pane selects
+    // the graph and its nearest edge; the dropdown below shows and changes the same edge.
+    let selection = use_context::<crate::app::features::selection::Selection>();
+    let edge_value = move || selection.and_then(|selection| selection.edge()).unwrap_or_default();
+    let set_edge = move |value: String| {
+        if let Some(selection) = selection {
+            selection.set_edge((!value.is_empty()).then_some(value));
+        }
+    };
     let floor = RwSignal::new(30.);
     let wall = RwSignal::new(true);
     let wall_search = RwSignal::new(32u32);
@@ -67,6 +75,10 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
             {move||{let v=s.resources.features().vessel_trace().get();if v.busy{"Tracing…".into()}else if v.preview.is_some(){"Preview ready".into()}else if v.edit.as_ref().is_some_and(|e|e.2.is_empty()){format!("Graph · {} through",v.required.len())}else{format!("{} source · {} target · {} through",v.sources.len(),v.targets.len(),v.required.len())}}}
           </span>
         </RibbonGroup>
+        <RibbonGroup label="Selected">
+          <span class="ribbon-note vessel-selection" title="Click a vessel in a 2D pane to select it and its nearest edge; Esc clears">
+            {move||selection.and_then(|selection|crate::app::features::selection::summary(s,selection)).unwrap_or_else(||"Click a vessel to select it".into())}</span>
+        </RibbonGroup>
         <RibbonGroup label="Options">
           <button class="tool-button" aria-expanded=move||parameters.get().to_string() on:click=move |_|parameters.update(|v| *v = !*v)>{move||if parameters.get(){"Hide parameters"}else{"Show parameters"}}</button>
           <button class="tool-button" aria-expanded=move||editing.get().to_string() title="Refit the selected graph or replace one selected edge" on:click=move |_|editing.update(|v| *v = !*v)>{move||if editing.get(){"Hide editing"}else{"Edit existing"}}</button>
@@ -96,8 +108,8 @@ pub(in crate::app) fn VesselTraceTab() -> impl IntoView {
       <Show when=move||editing.get()>
         <div class="vessel-trace-panel vessel-trace-editing">
           <button class="tool-button" title="Refit the selected graph through captured points; automatically choose branches and preserve all endpoints and junctions" on:click=move |_|s.trace_load_edge(String::new())>"Use graph"</button>
-          <label class="ribbon-number">"Selected edge"<select aria-label="Selected graph edge" on:change=move|e|edge.set(event_target_value(&e))><option value="">"Choose edge…"</option>{move||s.resources.annotations().layers.get().into_iter().find(|l|Some(l.id)==s.resources.annotations().layer.get()).and_then(|l|l.annotations.into_iter().find(|a|Some(a.id)==s.resources.annotations().selected.get())).and_then(|a|match a.semantic{Some(AnnotationSemantic::Graph(g))=>Some(g.edges),_=>None}).unwrap_or_default().into_iter().map(|e|{let id=e.id.clone();view!{<option value=e.id prop:selected=move||edge.get()==id>{format!("{} → {}",e.source,e.target)}</option>}}).collect_view()}</select></label>
-          <button class="tool-button" title="Use the selected edge's exact shared endpoints for a new preview" on:click=move |_|s.trace_load_edge(edge.get())>"Load endpoints"</button>
+          <label class="ribbon-number">"Selected edge"<select aria-label="Selected graph edge" on:change=move|e|set_edge(event_target_value(&e))><option value="">"Choose edge…"</option>{move||s.resources.annotations().layers.get().into_iter().find(|l|Some(l.id)==s.resources.annotations().layer.get()).and_then(|l|l.annotations.into_iter().find(|a|Some(a.id)==s.resources.annotations().selected.get())).and_then(|a|match a.semantic{Some(AnnotationSemantic::Graph(g))=>Some(g.edges),_=>None}).unwrap_or_default().into_iter().map(|e|{let id=e.id.clone();view!{<option value=e.id prop:selected=move||edge_value()==id>{format!("{} → {}",e.source,e.target)}</option>}}).collect_view()}</select></label>
+          <button class="tool-button" title="Use the selected edge's exact shared endpoints for a new preview" on:click=move |_|s.trace_load_edge(edge_value())>"Load endpoints"</button>
           <button class="tool-button" title="Replace only this edge with the preview; preserve all other edges" disabled=move||{let v=s.resources.features().vessel_trace().get();v.preview.is_none()||v.edit.is_none()||s.readonly()} on:click=move |_|s.trace_apply(true)>{move||if s.resources.features().vessel_trace().get().edit.as_ref().is_some_and(|e|e.2.is_empty()){"Apply refit"}else{"Replace edge"}}</button>
         </div>
       </Show>
@@ -108,8 +120,36 @@ pub(in crate::app) fn TracePreview(plane: Plane, scale: f64) -> impl IntoView {
     let s = expect_context::<Session>();
     move || {
         let v = s.resources.features().vessel_trace().get();
+        // The selected edge of the selected graph, drawn over the graph.
+        let selected_edge = use_context::<crate::app::features::selection::Selection>()
+            .and_then(|selection| selection.edge())
+            .and_then(|edge| {
+                let id = s.resources.annotations().selected.get()?;
+                let item = s.resources.annotations().layers.with(|layers| {
+                    layers.iter().flat_map(|layer| layer.annotations.iter()).find(|item| item.id == id).cloned()
+                })?;
+                let mut item = s.annotation_display_copy(item)?;
+                if let Some(AnnotationSemantic::Graph(graph)) = item.semantic.as_mut() {
+                    let chosen = graph.edges.iter().find(|e| e.id == edge)?.clone();
+                    graph.nodes.retain(|n| n.id == chosen.source || n.id == chosen.target);
+                    graph.edges = vec![chosen];
+                } else {
+                    return None;
+                }
+                let geometry = instance_annotations::landmark_plane_geometry(
+                    &item,
+                    plane,
+                    s.resources.workspace().crosshair.get()[plane.axes().2] as f64,
+                    s.resources.workspace().timepoint.get() as i32,
+                    s.resources.annotations().slab.get().max(0.5),
+                )?;
+                Some(annotation_svg_path(&geometry, 4. / scale))
+            })
+            .unwrap_or_default();
         if s.annotation_dataset_id().as_deref() != Some(&v.dataset) {
-            return view! {<g/>}.into_any();
+            return view! {<g style:pointer-events="none">
+                <path class="selected-graph-edge" d=selected_edge fill="none" stroke="#3fe0ff" stroke-opacity="0.9" stroke-linecap="round" stroke-linejoin="round" stroke-width=(6./scale).to_string()/>
+            </g>}.into_any();
         }
         let render = |g: TraceGraphData| {
             let item = Annotation {
@@ -158,6 +198,7 @@ pub(in crate::app) fn TracePreview(plane: Plane, scale: f64) -> impl IntoView {
                 }
             })
             .unwrap_or_default();
-        view!{<g style:pointer-events="none"><title>"Unapplied vessel trace preview and required Through points"</title><path d=path fill="none" stroke="#ffbe28" stroke-linecap="round" stroke-linejoin="round" stroke-width=(3./scale).to_string() stroke-dasharray=format!("{} {}",6./scale,3./scale)/><path d=markers fill="none" stroke="#ff5ad6" stroke-linecap="round" stroke-width=(3./scale).to_string()/></g>}.into_any()
+        view!{<g style:pointer-events="none"><title>"Unapplied vessel trace preview and required Through points"</title>
+            <path class="selected-graph-edge" d=selected_edge fill="none" stroke="#3fe0ff" stroke-opacity="0.9" stroke-linecap="round" stroke-linejoin="round" stroke-width=(6./scale).to_string()/><path d=path fill="none" stroke="#ffbe28" stroke-linecap="round" stroke-linejoin="round" stroke-width=(3./scale).to_string() stroke-dasharray=format!("{} {}",6./scale,3./scale)/><path d=markers fill="none" stroke="#ff5ad6" stroke-linecap="round" stroke-width=(3./scale).to_string()/></g>}.into_any()
     }
 }

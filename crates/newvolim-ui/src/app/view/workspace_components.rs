@@ -292,6 +292,8 @@ pub(in crate::app) fn ViewerShell() -> impl IntoView {
                         }
                     }}</div>
                     <super::scene_context_menu::SceneContextMenuView/>
+                    <crate::app::features::selection::SelectionHoverTip/>
+                    <crate::app::features::selection::SelectionHighlightSync/>
                     <ObjectContextMenuView/>
                     <SamAreaContextMenuView/>
                 </div>

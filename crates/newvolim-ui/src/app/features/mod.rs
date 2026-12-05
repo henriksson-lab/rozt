@@ -10,6 +10,7 @@ pub(in crate::app) mod layer_pose;
 pub(in crate::app) mod labels;
 pub(in crate::app) mod measurements;
 pub(in crate::app) mod plane_gizmo;
+pub(in crate::app) mod selection;
 pub(in crate::app) mod plates;
 #[cfg(feature = "ui-page-search")]
 pub(in crate::app) mod search_status;
