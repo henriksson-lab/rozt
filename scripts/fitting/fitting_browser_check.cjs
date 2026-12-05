@@ -81,13 +81,14 @@ const origin = new URL(url).origin;
     await sleep(1000);
     await page.screenshot({ path: path.join(out, 'links_side_by_side.png') });
     // Save the current placements as a user arrangement and read it back.
+    const userArrangements = () => page.evaluate(async (f) => (await fetch('/v1/fittings/' + f + '/arrangements?author=user')).json(), fitting);
+    const before = new Set((await userArrangements()).arrangements.map(a => a.id));
     await page.type('.fitting-save-name', 'browser check pose');
     await clickButton('Save');
     let saved = null;
     for (let i = 0; i < 40 && !saved; i++) {
       await sleep(250);
-      const reply = await page.evaluate(async (f) => (await fetch('/v1/fittings/' + f + '/arrangements?author=user')).json(), fitting);
-      saved = reply.arrangements.find(a => a.label === 'browser check pose') || null;
+      saved = (await userArrangements()).arrangements.find(a => !before.has(a.id) && a.label === 'browser check pose') || null;
     }
     step('saved', { id: saved && saved.id, placements: saved && saved.placements.length });
     if (!saved) throw Error('saved arrangement not readable');
