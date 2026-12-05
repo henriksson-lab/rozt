@@ -8,9 +8,9 @@ use rust_semantic::RustFacts;
 #[test]
 fn proofreading_keeps_route_failures_typed_and_never_parses_display_text() {
     let controller = RustFacts::parse(include_str!(
-        "../src/app/application/session/proofread_controller.rs"
+        "../src/app/application/session/segmentation/proofread_controller.rs"
     ));
-    let session = RustFacts::parse(include_str!("../src/app/application/session/proofread.rs"));
+    let session = RustFacts::parse(include_str!("../src/app/application/session/segmentation/proofread.rs"));
     let feature = RustFacts::parse(include_str!("../src/app/features/labels/proofread.rs"));
 
     assert!(controller.has_enum("ProofreadEditFailure"));

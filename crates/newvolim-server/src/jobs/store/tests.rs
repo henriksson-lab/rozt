@@ -77,6 +77,7 @@ fn descriptor_registry_is_exhaustive_unique_and_versioned() {
         assert!(descriptor.version > 0);
         assert!(!descriptor.name.is_empty());
     }
+    #[cfg(feature = "job-bead")]
     assert_eq!(
         JobDefinitionDescriptor::for_kind(BuiltinJobDefinition::BeadLayerDistance).version,
         rozt_bead_job::DEFINITION_VERSION
@@ -305,7 +306,7 @@ fn incomplete_batch_recovery_releases_its_durable_output_reservations() {
     assert!(!directory.join(format!("{batch_id}.json")).exists());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "job-bead"))]
 #[test]
 fn bead_definition_requires_configuration_and_captures_cpu_profile_and_executable() {
     let root = tempfile::tempdir().unwrap();

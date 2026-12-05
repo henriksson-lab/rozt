@@ -1,0 +1,111 @@
+# Compile check on Linux and macOS.
+#
+# ROZT builds against sibling checkouts by relative path, so this workflow lays them out the same way:
+#   $GITHUB_WORKSPACE/rozt              this repository
+#   $GITHUB_WORKSPACE/rozt/palace-dev   henriksson-lab/palace-dev (nested, versioned separately)
+#   $GITHUB_WORKSPACE/blockflow         henriksson-lab/blockflow
+#   $GITHUB_WORKSPACE/img2omezarr       henriksson-lab/img2omezarr
+#   $GITHUB_WORKSPACE/bioformats-rs     henriksson-lab/bioformats-rs ([patch] in Cargo.toml)
+#   $GITHUB_WORKSPACE/imaging_bjorn     not published: a stand-in manifest is generated and the
+#                                       server is checked without the `job-bead` feature.
+# Sibling repositories are taken at their default branch head.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Every default server feature except job-bead (its adapter crate is not published).
+  SERVER_FEATURES: >-
+    backend-local,backend-slurm,job-inspect,job-convert,job-measure,job-collection,job-movie,
+    job-registration,job-pyramid,job-sam,job-cellpose,job-stardist,renderer-native,renderer-portable,
+    overlay-scientific,source-local,source-http,source-s3
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rozt
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/palace-dev
+          path: rozt/palace-dev
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/blockflow
+          path: blockflow
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/img2omezarr
+          path: img2omezarr
+      - uses: actions/checkout@v4
+        with:
+          repository: henriksson-lab/bioformats-rs
+          path: bioformats-rs
+
+      - name: Stand-in for the unpublished bead-job adapter
+        shell: bash
+        run: |
+          mkdir -p imaging_bjorn/crates/rozt-bead-job/src
+          cat > imaging_bjorn/crates/rozt-bead-job/Cargo.toml <<'TOML'
+          [package]
+          name = "rozt-bead-job"
+          version = "0.1.0"
+          edition = "2021"
+          publish = false
+          TOML
+          echo '//! CI stand-in; the real crate is not published.' > imaging_bjorn/crates/rozt-bead-job/src/lib.rs
+
+      - name: Placeholder UI bundle for the desktop app
+        # tauri::generate_context! requires frontendDist (crates/newvolim-ui/dist, gitignored) to exist.
+        shell: bash
+        run: |
+          mkdir -p rozt/crates/newvolim-ui/dist
+          echo '<!doctype html><title>ROZT (CI placeholder)</title>' > rozt/crates/newvolim-ui/dist/index.html
+
+      - name: System packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake ninja-build libssl-dev libdbus-1-dev libxdo-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev
+      - name: System packages (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja || true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rozt
+          cache-on-failure: true
+
+      - name: Check workspace (without the server)
+        working-directory: rozt
+        run: cargo check --release --workspace --exclude newvolim-server --all-targets
+      - name: Check server
+        working-directory: rozt
+        run: cargo check --release -p newvolim-server --all-targets --no-default-features --features "${SERVER_FEATURES// /}"
+      - name: Check browser UI (wasm32)
+        if: runner.os == 'Linux'
+        working-directory: rozt
+        run: cargo check --release -p newvolim-ui --target wasm32-unknown-unknown
