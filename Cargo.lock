@@ -1024,7 +1024,7 @@ dependencies = [
 [[package]]
 name = "candle-core"
 version = "0.11.0"
-source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
+source = "git+https://github.com/mahogny/candle.git?rev=b176948c8df61615c17599578c2f3e0622684834#b176948c8df61615c17599578c2f3e0622684834"
 dependencies = [
  "byteorder",
  "candle-kernels",
@@ -1052,7 +1052,7 @@ dependencies = [
 [[package]]
 name = "candle-kernels"
 version = "0.11.0"
-source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
+source = "git+https://github.com/mahogny/candle.git?rev=b176948c8df61615c17599578c2f3e0622684834#b176948c8df61615c17599578c2f3e0622684834"
 dependencies = [
  "cudaforge",
 ]
@@ -1060,7 +1060,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.11.0"
-source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
+source = "git+https://github.com/mahogny/candle.git?rev=b176948c8df61615c17599578c2f3e0622684834#b176948c8df61615c17599578c2f3e0622684834"
 dependencies = [
  "candle-core",
  "gemm 0.19.0",
@@ -1076,7 +1076,7 @@ dependencies = [
 [[package]]
 name = "candle-transformers"
 version = "0.11.0"
-source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
+source = "git+https://github.com/mahogny/candle.git?rev=b176948c8df61615c17599578c2f3e0622684834#b176948c8df61615c17599578c2f3e0622684834"
 dependencies = [
  "byteorder",
  "candle-core",
@@ -1094,7 +1094,7 @@ dependencies = [
 [[package]]
 name = "candle-ug"
 version = "0.11.0"
-source = "git+https://github.com/mahogny/candle.git?rev=0998c8c655ae84330149ddbff509916254b887a1#0998c8c655ae84330149ddbff509916254b887a1"
+source = "git+https://github.com/mahogny/candle.git?rev=b176948c8df61615c17599578c2f3e0622684834#b176948c8df61615c17599578c2f3e0622684834"
 dependencies = [
  "ug",
  "ug-cuda",
@@ -8020,7 +8020,7 @@ dependencies = [
 [[package]]
 name = "sam2-rs"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/sam2-rs.git?rev=edb4cb76cfd85bdc69915893a9addea7ebe3bd62#edb4cb76cfd85bdc69915893a9addea7ebe3bd62"
+source = "git+https://github.com/henriksson-lab/sam2-rs.git?rev=9ec5f99fb3629d6221a1af34a9c1362433df6ac1#9ec5f99fb3629d6221a1af34a9c1362433df6ac1"
 dependencies = [
  "candle-core",
  "candle-nn",
