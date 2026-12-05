@@ -662,7 +662,7 @@ button { cursor: pointer; }
 .dataset-loading .build-pyramid { flex-basis: 100%; }
 .dataset-loading .refused-title { flex-basis: 100%; text-align: center; color: var(--text, #ddd); font-size: 14px; }
 
-/* Tracking and lineage (LINEAGE_PLAN.md) */
+/* Tracking and lineage (docs/plans/LINEAGE_PLAN.md) */
  .lineage-pane, .series-pane { position: relative; overflow: auto; cursor: default; background: var(--bg-deep); display: flex; flex-direction: column; }
 .pane-header { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 10px; border-bottom:1px solid var(--border-soft); }
 .pane-header h3 { margin:0; font-size:13px; color:var(--muted-light); }
@@ -1095,3 +1095,14 @@ button { cursor: pointer; }
 .compact-select { padding: 2px 4px; font-size: 11px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--text); }
 .pane.active-pane { box-shadow: inset 0 0 0 1px var(--accent); }
 .pane-slot-controls.compact .full-only { display: none; }
+
+/* Point-layer ribbon and marker record. */
+.marker-tools { display:flex; flex-direction:column; gap:4px; padding:2px 6px; }
+.marker-tool-row { display:flex; align-items:center; gap:8px; min-height:26px; white-space:nowrap; }
+.marker-tool-row strong { max-width:16rem; overflow:hidden; text-overflow:ellipsis; }
+.marker-tool-row input[type=search] { width:11rem; }
+.marker-tool-row select { max-width:14rem; }
+.marker-tool-row .marker-chip { max-width:12rem; overflow:hidden; text-overflow:ellipsis; }
+.marker-record { min-width:270px; max-height:200px; max-width:420px; overflow:auto; }
+.marker-record-row { display:grid; grid-template-columns:minmax(55px, 1fr) minmax(55px, 1fr) auto auto; align-items:center; gap:5px; padding:1px 6px; font-size:11px; }
+.marker-record-row strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
