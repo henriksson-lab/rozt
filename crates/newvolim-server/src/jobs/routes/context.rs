@@ -90,6 +90,7 @@ fn resolution(state: &AppState) -> JobResolutionContext {
         state.annotation_snapshots.clone(),
         state.model_catalog.clone(),
         state.movies.clone(),
+        state.search_status.clone(),
     )
 }
 

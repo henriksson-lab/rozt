@@ -33,6 +33,7 @@ default = [
     "job-sam",
     "job-cellpose",
     "job-stardist",
+    "job-search",
     "renderer-native",
     "renderer-portable",
     "overlay-scientific",
@@ -53,6 +54,7 @@ job-pyramid = []
 job-sam = []
 job-cellpose = []
 job-stardist = []
+job-search = []
 renderer-native = ["newvolim-render/renderer-palace"]
 renderer-portable = [
     "newvolim-render/renderer-empty",
@@ -103,6 +105,7 @@ blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit"
 newvolim-portable = { path = "../newvolim-portable", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-api-contracts = { path = "../newvolim-api-contracts" }
+newvolim-search-status = { path = "../newvolim-search-status" }
 newvolim-residency = { path = "../newvolim-residency" }
 newvolim-cache = { path = "../newvolim-cache" }
 newvolim-scene = { path = "../newvolim-scene" }

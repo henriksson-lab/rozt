@@ -8,6 +8,7 @@ description = "Acyclic shared HTTP route contracts for ROZT"
 [dependencies]
 newvolim-protocol = { path = "../newvolim-protocol", default-features = false }
 newvolim-scene = { path = "../newvolim-scene" }
+newvolim-search-status = { path = "../newvolim-search-status" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

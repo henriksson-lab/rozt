@@ -149,6 +149,17 @@ pub mod graphs {
     };
 }
 
+/// Status of external search jobs: snapshots, event log, question queue and decisions.
+pub mod search_status {
+    pub use super::super::endpoints::{
+        SearchEventsQuery, SearchSnapshotQuery, SearchSourcePath, SearchStatusAnswer,
+        SearchStatusEvents, SearchStatusQuestions, SearchStatusRegister, SearchStatusSnapshot,
+        SearchStatusSources, SearchStatusWithdraw, SEARCH_STATUS_ANSWER, SEARCH_STATUS_EVENTS,
+        SEARCH_STATUS_QUESTIONS, SEARCH_STATUS_REGISTER, SEARCH_STATUS_SNAPSHOT,
+        SEARCH_STATUS_SOURCES, SEARCH_STATUS_WITHDRAW,
+    };
+}
+
 /// Inventory spans all domains and is intended for router assembly and contract tooling only.
 pub mod registry {
     pub use super::super::endpoints::inventory;

@@ -1,0 +1,588 @@
+{
+  "$defs": {
+    "Alternative": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "score": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "type": "object"
+    },
+    "BestResult": {
+      "description": "The current best result (e.g. a manifest with per-piece placements a viewer can show).",
+      "properties": {
+        "key": {
+          "default": null,
+          "description": "Catalog key of the result entry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "score": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "view": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "ElementState": {
+      "description": "Generic states of a graph element.",
+      "enum": [
+        "settled_by_evidence",
+        "settled_by_user",
+        "alternatives_open",
+        "no_evidence",
+        "conflicting",
+        "pending"
+      ],
+      "type": "string"
+    },
+    "Event": {
+      "properties": {
+        "data": {
+          "default": null
+        },
+        "kind": {
+          "description": "e.g. task_done, cache_hit, settled, question_raised, question_withdrawn, decision, run_state",
+          "type": "string"
+        },
+        "level": {
+          "description": "info / warn / error",
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subject": {
+          "default": "",
+          "type": "string"
+        },
+        "t": {
+          "description": "Unix seconds.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "seq",
+        "t",
+        "run_id",
+        "level",
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "EvidenceGraph": {
+      "properties": {
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/GraphEdge"
+          },
+          "type": "array"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/GraphNode"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "nodes",
+        "edges"
+      ],
+      "type": "object"
+    },
+    "GraphEdge": {
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "attrs": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        },
+        "b": {
+          "type": "string"
+        },
+        "confidence": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "Free-form kind; the viewer styles kinds differently (e.g. \"contact\", \"junction\").",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ElementState"
+        }
+      },
+      "required": [
+        "id",
+        "a",
+        "b",
+        "kind",
+        "state"
+      ],
+      "type": "object"
+    },
+    "GraphNode": {
+      "properties": {
+        "attrs": {
+          "additionalProperties": true,
+          "default": {},
+          "type": "object"
+        },
+        "confidence": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "group": {
+          "default": null,
+          "description": "Layout hint: nodes of the same group are drawn together (e.g. a layer index).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ElementState"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "state"
+      ],
+      "type": "object"
+    },
+    "Header": {
+      "properties": {
+        "history": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RunRecord"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "started": {
+          "description": "Unix seconds.",
+          "format": "double",
+          "type": "number"
+        },
+        "state": {
+          "$ref": "#/$defs/RunState"
+        },
+        "stop_reason": {
+          "default": "",
+          "type": "string"
+        },
+        "subject": {
+          "description": "What the job works on (e.g. a specimen ID).",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated": {
+          "description": "Unix seconds of the last snapshot.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "title",
+        "subject",
+        "run_id",
+        "state",
+        "started",
+        "updated"
+      ],
+      "type": "object"
+    },
+    "Metric": {
+      "description": "A time series for a small chart.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "points": {
+          "description": "(unix seconds, value)",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "format": "double",
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "unit": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "points"
+      ],
+      "type": "object"
+    },
+    "Question": {
+      "properties": {
+        "alternatives": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Alternative"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "default": "",
+          "type": "string"
+        },
+        "priority": {
+          "format": "double",
+          "type": "number"
+        },
+        "status": {
+          "$ref": "#/$defs/QuestionStatus"
+        },
+        "subjects": {
+          "default": [],
+          "description": "Graph element(s) the question is about, in the decision `subject` form (`kind:id`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "tried": {
+          "default": [],
+          "description": "What was tried since it was raised.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "view": {
+          "default": null,
+          "description": "Link to a prepared viewer (e.g. a ROZT shared view URL or `?sharedView=sv_...`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "priority",
+        "status",
+        "title"
+      ],
+      "type": "object"
+    },
+    "QuestionStatus": {
+      "enum": [
+        "open",
+        "self_resolved",
+        "answered",
+        "parked"
+      ],
+      "type": "string"
+    },
+    "Resources": {
+      "properties": {
+        "budget_s": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cache_hit_rate": {
+          "description": "cached / (cached + done + failed)",
+          "format": "double",
+          "type": "number"
+        },
+        "compute_s": {
+          "description": "Compute used, seconds.",
+          "format": "double",
+          "type": "number"
+        },
+        "tasks": {
+          "$ref": "#/$defs/TaskCounts"
+        },
+        "workers_live": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workers_queued": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workers_requested": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "workers_live",
+        "workers_requested",
+        "workers_queued",
+        "tasks",
+        "compute_s",
+        "cache_hit_rate"
+      ],
+      "type": "object"
+    },
+    "RunRecord": {
+      "properties": {
+        "ended": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "started": {
+          "format": "double",
+          "type": "number"
+        },
+        "state": {
+          "$ref": "#/$defs/RunState"
+        },
+        "stop_reason": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "started",
+        "state"
+      ],
+      "type": "object"
+    },
+    "RunState": {
+      "oneOf": [
+        {
+          "enum": [
+            "starting",
+            "running",
+            "finished",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "idle_waiting_for_input",
+          "description": "Up, nothing to do, watching for decisions.",
+          "type": "string"
+        },
+        {
+          "const": "parked",
+          "description": "Stopped with open questions that evidence cannot move.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskCounts": {
+      "properties": {
+        "cached": {
+          "description": "Requests answered from the catalog without running anything.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "done": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "leased": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reissued": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pending",
+        "leased",
+        "done",
+        "failed",
+        "reissued",
+        "cached"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One status snapshot.",
+  "properties": {
+    "best": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BestResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "graph": {
+      "$ref": "#/$defs/EvidenceGraph",
+      "default": {
+        "edges": [],
+        "nodes": []
+      }
+    },
+    "header": {
+      "$ref": "#/$defs/Header"
+    },
+    "metrics": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Metric"
+      },
+      "type": "array"
+    },
+    "questions": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Question"
+      },
+      "type": "array"
+    },
+    "recent_events": {
+      "default": [],
+      "description": "The newest events (the full log is `events.jsonl`).",
+      "items": {
+        "$ref": "#/$defs/Event"
+      },
+      "type": "array"
+    },
+    "resources": {
+      "$ref": "#/$defs/Resources"
+    },
+    "schema": {
+      "description": "`search-status/1`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "header",
+    "resources"
+  ],
+  "title": "StatusDoc",
+  "type": "object"
+}

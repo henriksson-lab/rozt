@@ -41,6 +41,7 @@ mod sam_mask_store;
 mod sam_worker;
 mod scalar_predicates;
 mod scene_projection;
+mod search_status;
 mod server_services;
 mod session_store;
 mod upload_store;

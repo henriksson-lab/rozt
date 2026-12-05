@@ -84,6 +84,9 @@ mod collection_movie_pyramid;
 #[cfg(feature = "job-convert")]
 mod conversion;
 
+#[cfg(feature = "job-search")]
+mod search;
+
 fn no_definition_environment(
     _runtime: &DefinitionRuntime<'_>,
     _manifest: &JobManifest,

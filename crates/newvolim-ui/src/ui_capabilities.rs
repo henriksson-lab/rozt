@@ -13,6 +13,7 @@ pub enum WorkspacePageCapability {
     Plates,
     Analysis,
     Jobs,
+    Search,
     Dataset,
 }
 
@@ -243,6 +244,9 @@ pub const fn compiled(value: UiCapability) -> bool {
         UiCapability::WorkspacePage(WorkspacePageCapability::Jobs) => {
             cfg!(feature = "ui-page-jobs")
         }
+        UiCapability::WorkspacePage(WorkspacePageCapability::Search) => {
+            cfg!(feature = "ui-page-search")
+        }
         UiCapability::Ribbon(RibbonCapability::Annotate) => cfg!(feature = "ui-ribbon-annotations"),
         UiCapability::Ribbon(RibbonCapability::Landmarks) => cfg!(feature = "ui-ribbon-landmarks"),
         UiCapability::Ribbon(RibbonCapability::Deform) => cfg!(feature = "ui-ribbon-deform"),
@@ -365,6 +369,12 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         130,
         "Jobs",
         UiCapability::WorkspacePage(WorkspacePageCapability::Jobs)
+    ),
+    capability!(
+        "page.search",
+        135,
+        "Searches",
+        UiCapability::WorkspacePage(WorkspacePageCapability::Search)
     ),
     capability!(
         "page.dataset",
@@ -965,6 +975,7 @@ mod tests {
             UiCapability::WorkspacePage(WorkspacePageCapability::Plates),
             UiCapability::WorkspacePage(WorkspacePageCapability::Analysis),
             UiCapability::WorkspacePage(WorkspacePageCapability::Jobs),
+            UiCapability::WorkspacePage(WorkspacePageCapability::Search),
             UiCapability::WorkspacePage(WorkspacePageCapability::Dataset),
             UiCapability::Ribbon(RibbonCapability::View),
             UiCapability::Ribbon(RibbonCapability::Markers),

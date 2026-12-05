@@ -30,10 +30,11 @@ pub enum BuiltinJobDefinition {
     LegacyTrainSam2Decoder,
     Cellpose,
     Stardist,
+    ExternalSearch,
 }
 
 impl BuiltinJobDefinition {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::InspectDataset,
         Self::InspectDatasetProcess,
         Self::ConvertOmeZarr,
@@ -48,6 +49,7 @@ impl BuiltinJobDefinition {
         Self::LegacyTrainSam2Decoder,
         Self::Cellpose,
         Self::Stardist,
+        Self::ExternalSearch,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -66,6 +68,7 @@ impl BuiltinJobDefinition {
             Self::LegacyTrainSam2Decoder => "model.train-sam2-decoder",
             Self::Cellpose => "cellpose.segment",
             Self::Stardist => "stardist.segment",
+            Self::ExternalSearch => "search.external",
         }
     }
 
@@ -85,6 +88,7 @@ impl BuiltinJobDefinition {
             "model.train-sam2-decoder" => Self::LegacyTrainSam2Decoder,
             "cellpose.segment" => Self::Cellpose,
             "stardist.segment" => Self::Stardist,
+            "search.external" => Self::ExternalSearch,
             _ => return None,
         })
     }

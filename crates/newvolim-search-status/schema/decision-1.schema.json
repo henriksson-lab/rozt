@@ -1,0 +1,92 @@
+{
+  "$defs": {
+    "AuthorKind": {
+      "enum": [
+        "user",
+        "llm",
+        "auto"
+      ],
+      "type": "string"
+    },
+    "Strength": {
+      "oneOf": [
+        {
+          "const": "hard",
+          "description": "A constraint: the search must obey it.",
+          "type": "string"
+        },
+        {
+          "const": "soft",
+          "description": "A prior: weighted by `confidence`, may be overruled by strong evidence.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Field order and the absence of `skip_serializing_if` matter: the key is computed from `serde_json::to_value` of\nthis struct, exactly as the manager does.",
+  "properties": {
+    "answers": {
+      "default": null,
+      "description": "Question this answers, if any.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "author": {
+      "type": "string"
+    },
+    "author_kind": {
+      "$ref": "#/$defs/AuthorKind"
+    },
+    "confidence": {
+      "description": "0..1",
+      "format": "double",
+      "type": "number"
+    },
+    "kind": {
+      "description": "e.g. `accept`, `reject`, `pick`, `comment`, `retract`.",
+      "type": "string"
+    },
+    "note": {
+      "default": "",
+      "type": "string"
+    },
+    "strength": {
+      "$ref": "#/$defs/Strength"
+    },
+    "subject": {
+      "description": "What is decided, in a generic `kind:id` form.",
+      "type": "string"
+    },
+    "supersedes": {
+      "default": null,
+      "description": "Key of a decision this one replaces.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "time": {
+      "description": "Unix seconds.",
+      "format": "double",
+      "type": "number"
+    },
+    "value": {
+      "default": null,
+      "description": "Kind-specific value (an alternative ID, free text, ...)."
+    }
+  },
+  "required": [
+    "subject",
+    "kind",
+    "author",
+    "author_kind",
+    "time",
+    "confidence",
+    "strength"
+  ],
+  "title": "Decision",
+  "type": "object"
+}

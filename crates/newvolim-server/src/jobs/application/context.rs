@@ -206,6 +206,7 @@ pub(crate) struct JobResolutionContext {
     annotation_snapshots: AnnotationSnapshotStore,
     model_catalog: ModelCatalog,
     movies: MovieStore,
+    search_status: crate::search_status::SearchStatusStore,
 }
 
 impl JobResolutionContext {
@@ -215,6 +216,7 @@ impl JobResolutionContext {
         annotation_snapshots: AnnotationSnapshotStore,
         model_catalog: ModelCatalog,
         movies: MovieStore,
+        search_status: crate::search_status::SearchStatusStore,
     ) -> Self {
         Self {
             compatibility,
@@ -222,6 +224,7 @@ impl JobResolutionContext {
             annotation_snapshots,
             model_catalog,
             movies,
+            search_status,
         }
     }
 
@@ -233,6 +236,11 @@ impl JobResolutionContext {
     }
     pub(crate) fn completed_upload_root(&self, id: &str, owner: &str) -> Result<PathBuf, String> {
         self.uploads.completed_root(id, owner)
+    }
+    pub(crate) fn search_catalog_root(&self, id: &str) -> Result<PathBuf, String> {
+        self.search_status
+            .catalog_root(id)
+            .map_err(|error| error.to_string())
     }
     pub(crate) fn annotation_snapshot(
         &self,

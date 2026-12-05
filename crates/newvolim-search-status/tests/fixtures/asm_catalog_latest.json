@@ -1,0 +1,349 @@
+{
+  "schema": "search-status/1",
+  "header": {
+    "title": "Evidence replay",
+    "subject": "H2760",
+    "run_id": "h2760-run5",
+    "state": "parked",
+    "stop_reason": "26 open questions need a decision",
+    "started": 1796476681.978472,
+    "updated": 1796476682.4104936,
+    "history": [
+      {
+        "run_id": "h2760-run1",
+        "started": 1796476398.6652946,
+        "ended": 1796476538.134047,
+        "state": "parked",
+        "stop_reason": "26 open questions need a decision"
+      },
+      {
+        "run_id": "h2760-run2",
+        "started": 1796476583.390756,
+        "ended": 1796476583.8331995,
+        "state": "parked",
+        "stop_reason": "26 open questions need a decision"
+      },
+      {
+        "run_id": "h2760-run3",
+        "started": 1796476589.5658007,
+        "ended": 1796476593.22075,
+        "state": "parked",
+        "stop_reason": "26 open questions need a decision"
+      },
+      {
+        "run_id": "h2760-run4",
+        "started": 1796476593.5738654,
+        "ended": 1796476593.9864345,
+        "state": "parked",
+        "stop_reason": "25 open questions need a decision"
+      },
+      {
+        "run_id": "h2760-run5",
+        "started": 1796476681.978472,
+        "ended": 1796476682.4097507,
+        "state": "parked",
+        "stop_reason": "26 open questions need a decision"
+      }
+    ]
+  },
+  "resources": {
+    "workers_live": 0,
+    "workers_requested": 0,
+    "workers_queued": 0,
+    "tasks": {
+      "pending": 0,
+      "leased": 0,
+      "done": 0,
+      "failed": 0,
+      "reissued": 0,
+      "cached": 125
+    },
+    "compute_s": 0.0,
+    "budget_s": null,
+    "cache_hit_rate": 1.0
+  },
+  "metrics": [
+    {
+      "id": "tasks_done",
+      "label": "tasks computed",
+      "unit": "",
+      "points": [
+        [
+          1796476682.368843,
+          0.0
+        ]
+      ]
+    },
+    {
+      "id": "settled_edges",
+      "label": "edges settled by evidence",
+      "unit": "",
+      "points": [
+        [
+          1796476682.3688443,
+          15.0
+        ]
+      ]
+    },
+    {
+      "id": "open_questions",
+      "label": "open questions",
+      "unit": "",
+      "points": [
+        [
+          1796476682.3688447,
+          26.0
+        ]
+      ]
+    }
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": "1",
+        "label": "1",
+        "group": "disk 1",
+        "state": "no_evidence",
+        "confidence": null,
+        "attrs": {
+          "area_mm2": 370.483,
+          "hull_fill": 0.7757
+        }
+      },
+      {
+        "id": "2",
+        "label": "2",
+        "group": "disk 2",
+        "state": "settled_by_evidence",
+        "confidence": null,
+        "attrs": {
+          "area_mm2": 557.901,
+          "hull_fill": 0.8496
+        }
+      },
+      {
+        "id": "3",
+        "label": "3",
+        "group": "disk 3",
+        "state": "settled_by_evidence",
+        "confidence": null,
+        "attrs": {
+          "area_mm2": 591.898,
+          "hull_fill": 0.8012
+        }
+      },
+      {
+        "id": "4a",
+        "label": "4a",
+        "group": "disk 4",
+        "state": "settled_by_evidence",
+        "confidence": null,
+        "attrs": {
+          "area_mm2": 541.952,
+          "hull_fill": 0.8435
+        }
+      },
+      {
+        "id": "4b",
+        "label": "4b",
+        "group": "disk 4",
+        "state": "no_evidence",
+        "confidence": null,
+        "attrs": {
+          "area_mm2": 272.307,
+          "hull_fill": 0.7984
+        }
+      },
+      {
+        "id": "5a",
+        "label": "5a",
+        "group": "disk 5",
+        "state": "settled_by_evidence",
+        "confidence": null,
+        "attrs": {
+          "area_mm2": 511.334,
+          "hull_fill": 0.8506
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "1|2",
+        "a": "1",
+        "b": "2",
+        "kind": "junction",
+        "state": "alternatives_open",
+        "confidence": 0.10175,
+        "label": "",
+        "attrs": {}
+      },
+      {
+        "id": "2|3",
+        "a": "2",
+        "b": "3",
+        "kind": "junction",
+        "state": "settled_by_evidence",
+        "confidence": 0.53917,
+        "label": "",
+        "attrs": {}
+      },
+      {
+        "id": "3|4a",
+        "a": "3",
+        "b": "4a",
+        "kind": "junction",
+        "state": "alternatives_open",
+        "confidence": 0.18157,
+        "label": "",
+        "attrs": {}
+      },
+      {
+        "id": "3|4b",
+        "a": "3",
+        "b": "4b",
+        "kind": "junction",
+        "state": "alternatives_open",
+        "confidence": 0.1296,
+        "label": "",
+        "attrs": {}
+      },
+      {
+        "id": "4a|5a",
+        "a": "4a",
+        "b": "5a",
+        "kind": "junction",
+        "state": "settled_by_evidence",
+        "confidence": 0.64425,
+        "label": "",
+        "attrs": {}
+      },
+      {
+        "id": "4a|5b",
+        "a": "4a",
+        "b": "5b",
+        "kind": "junction",
+        "state": "alternatives_open",
+        "confidence": 0.18245,
+        "label": "",
+        "attrs": {}
+      }
+    ]
+  },
+  "questions": [
+    {
+      "id": "Q-junction:1|2",
+      "priority": 0.89825,
+      "status": "open",
+      "title": "Is the junction 1|2 right? best knot match 0.10",
+      "subjects": [
+        "junction:1|2"
+      ],
+      "kind": "confirm_junction_no_evidence",
+      "alternatives": [],
+      "tried": [],
+      "view": null
+    },
+    {
+      "id": "Q-junction:3|4",
+      "priority": 0.81843,
+      "status": "open",
+      "title": "Is the junction 3|4 right? best knot match 0.18",
+      "subjects": [
+        "junction:3|4"
+      ],
+      "kind": "confirm_junction_no_evidence",
+      "alternatives": [],
+      "tried": [],
+      "view": null
+    },
+    {
+      "id": "Q-junction:5|6",
+      "priority": 0.57315,
+      "status": "open",
+      "title": "Is the junction 5|6 right? best knot match 0.43",
+      "subjects": [
+        "junction:5|6"
+      ],
+      "kind": "confirm_junction_weak",
+      "alternatives": [],
+      "tried": [],
+      "view": null
+    },
+    {
+      "id": "Q-siblings:disk4",
+      "priority": 0.7,
+      "status": "open",
+      "title": "Arrangement of 4a, 4b in disk 4",
+      "subjects": [
+        "siblings:disk4"
+      ],
+      "kind": "sibling_arrangement",
+      "alternatives": [],
+      "tried": [],
+      "view": null
+    }
+  ],
+  "best": null,
+  "recent_events": [
+    {
+      "seq": 641,
+      "t": 1796476682.3660262,
+      "run_id": "h2760-run5",
+      "level": "info",
+      "kind": "cache_hit",
+      "subject": "a48d9dcd094d",
+      "message": "knot_pair knot 19b|20",
+      "data": null
+    },
+    {
+      "seq": 642,
+      "t": 1796476682.366507,
+      "run_id": "h2760-run5",
+      "level": "info",
+      "kind": "cache_hit",
+      "subject": "48cafb0ef03e",
+      "message": "knot_pair knot 20|21",
+      "data": null
+    },
+    {
+      "seq": 643,
+      "t": 1796476682.3670006,
+      "run_id": "h2760-run5",
+      "level": "info",
+      "kind": "cache_hit",
+      "subject": "8bf587167ba0",
+      "message": "knot_pair knot 21|22",
+      "data": null
+    },
+    {
+      "seq": 644,
+      "t": 1796476682.3675013,
+      "run_id": "h2760-run5",
+      "level": "info",
+      "kind": "cache_hit",
+      "subject": "13a34695247f",
+      "message": "score_vs_ref score vs reference",
+      "data": null
+    },
+    {
+      "seq": 645,
+      "t": 1796476682.3679836,
+      "run_id": "h2760-run5",
+      "level": "info",
+      "kind": "cache_hit",
+      "subject": "b7ba9805dffd",
+      "message": "questions questions",
+      "data": null
+    },
+    {
+      "seq": 646,
+      "t": 1796476682.4097538,
+      "run_id": "h2760-run5",
+      "level": "info",
+      "kind": "run_state",
+      "subject": "",
+      "message": "Parked 26 open questions need a decision",
+      "data": null
+    }
+  ]
+}

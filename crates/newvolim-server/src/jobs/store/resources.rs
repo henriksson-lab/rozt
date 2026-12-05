@@ -35,6 +35,8 @@ pub(in crate::jobs) struct JobDefinitionResources {
     pub(in crate::jobs) registration_executable: Option<Arc<PathBuf>>,
     pub(in crate::jobs) bead_executable: Option<Arc<PathBuf>>,
     pub(in crate::jobs) bead_artifact: Option<JobArtifact>,
+    pub(in crate::jobs) search_executable: Option<Arc<PathBuf>>,
+    pub(in crate::jobs) search_artifact: Option<JobArtifact>,
     pub(in crate::jobs) cache: Arc<OnceLock<Vec<JobDefinitionSummary>>>,
     pub(in crate::jobs) server_artifact: JobArtifact,
 }

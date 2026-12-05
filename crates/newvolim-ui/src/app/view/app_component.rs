@@ -13,6 +13,8 @@ use crate::app::features::analysis::components::AnalysisPage;
 use crate::app::features::jobs::components::JobsPage;
 #[cfg(feature = "ui-page-plates")]
 use crate::app::features::plates::components::PlatesPage;
+#[cfg(feature = "ui-page-search")]
+use crate::app::features::search_status::components::SearchStatusPage;
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::app::services::segmentation_store::SegmentationCommand;
@@ -58,6 +60,11 @@ fn mount_jobs_page() -> AnyView {
     view! { <JobsPage/> }.into_any()
 }
 
+#[cfg(feature = "ui-page-search")]
+fn mount_search_page() -> AnyView {
+    view! { <SearchStatusPage/> }.into_any()
+}
+
 static WORKSPACE_PAGE_ADAPTERS: &[WorkspacePageAdapter] = &[
     WorkspacePageAdapter {
         page: WorkspacePage::Datasets,
@@ -77,6 +84,11 @@ static WORKSPACE_PAGE_ADAPTERS: &[WorkspacePageAdapter] = &[
     WorkspacePageAdapter {
         page: WorkspacePage::Jobs,
         mount: mount_jobs_page,
+    },
+    #[cfg(feature = "ui-page-search")]
+    WorkspacePageAdapter {
+        page: WorkspacePage::Search,
+        mount: mount_search_page,
     },
     WorkspacePageAdapter {
         page: WorkspacePage::Dataset,
@@ -539,6 +551,16 @@ pub fn App() -> impl IntoView {
                             (active > 0).then(|| format!(" ({active})")).unwrap_or_default(),
                             (failed > 0).then(|| format!(" · {failed} failed")).unwrap_or_default())
                     }}
+                    </button>
+                </Show>
+                <Show when=move || page_is_compiled(WorkspacePage::Search)>
+                    <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Search
+                        title="Status and open questions of long-running search jobs"
+                        on:click=move |_| {
+                            session.route.apply(RouteCommand::PageOpened(WorkspacePage::Search));
+                            crate::workspace_route::update_search_url(None);
+                        }>
+                        {capability(UiCapability::WorkspacePage(WorkspacePage::Search)).label}
                     </button>
                 </Show>
                 <For

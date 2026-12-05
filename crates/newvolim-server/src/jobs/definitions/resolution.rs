@@ -440,6 +440,7 @@ fn resolve_dataset_primary(
     Ok(ResolvedPrimaryInput {
         root,
         is_upload: false,
+        external: false,
     })
 }
 
@@ -475,6 +476,7 @@ fn resolve_upload_primary(
     Ok(ResolvedPrimaryInput {
         root,
         is_upload: true,
+        external: false,
     })
 }
 
@@ -632,4 +634,46 @@ fn resolve_movie_annotations(
         .annotation_layers(request.input_dataset.as_str(), feature_root)
         .map(Some)
         .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Internal, message))
+}
+
+/// External search jobs read and write a registered search catalog, not a catalogued dataset. The
+/// submission names the source as `search:<id>`, matching the payload's `source`.
+#[cfg(feature = "job-search")]
+pub(crate) const SEARCH_RESOLUTION: JobResolutionCallbacks = JobResolutionCallbacks {
+    hydrate: hydrate_identity,
+    primary: resolve_search_primary,
+    additional: resolve_no_additional,
+    annotations: resolve_no_annotations,
+    preview_output: preview_in_place,
+    reduce_batch: None,
+};
+
+#[cfg(feature = "job-search")]
+fn resolve_search_primary(
+    port: &dyn JobResolutionPort,
+    _actor: &str,
+    request: &mut JobSubmission,
+) -> Result<ResolvedPrimaryInput, JobAdmissionError> {
+    let payload: newvolim_search_status::api::SearchJobPayload =
+        serde_json::from_value(request.payload.clone()).map_err(|error| {
+            (
+                JobAdmissionErrorKind::Invalid,
+                format!("invalid search job payload: {error}"),
+            )
+        })?;
+    if request.input_dataset != newvolim_protocol::DatasetId(format!("search:{}", payload.source))
+    {
+        return Err(JobAdmissionError::from((
+            JobAdmissionErrorKind::Invalid,
+            "a search job's input must name its status source as search:<source>".into(),
+        )));
+    }
+    let root = port
+        .search_catalog_root(&payload.source)
+        .map_err(|message| JobAdmissionError::new(JobAdmissionErrorKind::Invalid, message))?;
+    Ok(ResolvedPrimaryInput {
+        root,
+        is_upload: false,
+        external: true,
+    })
 }

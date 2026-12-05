@@ -15,6 +15,8 @@ pub struct WorkspaceRoute {
     pub collection: Option<String>,
     pub shared_view: Option<String>,
     pub launch: Option<String>,
+    /// Selected search status source on the search page.
+    pub search: Option<String>,
 }
 
 impl WorkspaceRoute {
@@ -34,6 +36,7 @@ impl WorkspaceRoute {
             Some("plates") => WorkspacePage::Plates,
             Some("analysis") => WorkspacePage::Analysis,
             Some("jobs") => WorkspacePage::Jobs,
+            Some("search") => WorkspacePage::Search,
             _ if values.contains_key("dataset") => WorkspacePage::Dataset,
             _ => WorkspacePage::Datasets,
         };
@@ -45,6 +48,7 @@ impl WorkspaceRoute {
             collection: values.get("collection").cloned(),
             shared_view: values.get("sharedView").cloned(),
             launch: values.get("launch").cloned(),
+            search: values.get("search").cloned(),
         }
     }
 
@@ -55,6 +59,7 @@ impl WorkspaceRoute {
             WorkspacePage::Plates => values.push(("page", "plates")),
             WorkspacePage::Analysis => values.push(("page", "analysis")),
             WorkspacePage::Jobs => values.push(("page", "jobs")),
+            WorkspacePage::Search => values.push(("page", "search")),
             WorkspacePage::Dataset => {}
         }
         if let Some(value) = self.dataset.as_deref() {
@@ -74,6 +79,9 @@ impl WorkspaceRoute {
         }
         if let Some(value) = self.launch.as_deref() {
             values.push(("launch", value));
+        }
+        if let Some(value) = self.search.as_deref() {
+            values.push(("search", value));
         }
         serde_urlencoded::to_string(values).unwrap_or_default()
     }
@@ -142,6 +150,31 @@ pub fn open_jobs_launch_url(launch_id: &str) {
     }
 }
 
+/// Push the search page route with the selected status source.
+#[cfg(target_arch = "wasm32")]
+pub fn update_search_url(source: Option<&str>) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let location = window.location();
+    let Ok(pathname) = location.pathname() else {
+        return;
+    };
+    let query = WorkspaceRoute {
+        page: WorkspacePage::Search,
+        search: source.map(str::to_owned),
+        ..WorkspaceRoute::default()
+    }
+    .query();
+    let url = format!("{pathname}?{query}");
+    let current = format!("{pathname}{}", location.search().unwrap_or_default());
+    if current != url {
+        if let Ok(history) = window.history() {
+            let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&url));
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn show_share_link(relative: &str) {
     let Some(window) = web_sys::window() else {
@@ -166,6 +199,17 @@ mod tests {
         assert_eq!(WorkspaceRoute::parse(&format!("?{}", route.query())), route);
         let dataset = WorkspaceRoute::dataset("folder/image ? 1");
         assert_eq!(WorkspaceRoute::parse(&dataset.query()), dataset);
+    }
+
+    #[test]
+    fn search_page_round_trips_its_source() {
+        let route = WorkspaceRoute {
+            page: WorkspacePage::Search,
+            search: Some("h-1".into()),
+            ..WorkspaceRoute::default()
+        };
+        assert_eq!(route.query(), "page=search&search=h-1");
+        assert_eq!(WorkspaceRoute::parse(&format!("?{}", route.query())), route);
     }
 
     #[test]

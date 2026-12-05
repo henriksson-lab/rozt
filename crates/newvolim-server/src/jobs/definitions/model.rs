@@ -30,6 +30,7 @@ pub(crate) struct DefinitionRuntime<'a> {
     pub(crate) stardist: Option<&'a ModelJobConfig>,
     pub(crate) registration_executable: Option<&'a Path>,
     pub(crate) bead_executable: Option<&'a Path>,
+    pub(crate) search_executable: Option<&'a Path>,
 }
 
 pub(crate) type EmbeddedExecutionFuture<'a> =
@@ -137,6 +138,8 @@ pub(crate) trait JobResolutionPort: Send + Sync {
     fn datasets(&self) -> &dyn DatasetResolutionPort;
     fn compatibility(&self) -> &dyn ResolutionAnnotationPort;
     fn completed_upload_root(&self, id: &str, owner: &str) -> Result<PathBuf, String>;
+    /// Catalog directory of a registered search status source.
+    fn search_catalog_root(&self, id: &str) -> Result<PathBuf, String>;
     fn annotation_snapshot(
         &self,
         id: &str,
@@ -157,6 +160,8 @@ pub(crate) trait JobResolutionPort: Send + Sync {
 pub(crate) struct ResolvedPrimaryInput {
     pub(crate) root: PathBuf,
     pub(crate) is_upload: bool,
+    /// A directory that is not a catalogued dataset (e.g. a search catalog): no dataset inputs are pinned.
+    pub(crate) external: bool,
 }
 
 #[derive(Debug, Default)]
@@ -224,6 +229,7 @@ pub(crate) enum JobAvailability {
     SamTraining,
     Cellpose,
     Stardist,
+    SearchExecutable,
     LegacyOnly,
 }
 
@@ -238,6 +244,7 @@ pub(crate) enum JobResourcePolicy {
 pub(crate) enum JobImplementationPolicy {
     None,
     Bead,
+    Search,
     Registration,
     Cellpose,
     Stardist,

@@ -90,6 +90,7 @@ impl JobStore {
         } = models;
         let registration_executable = workflows.registration;
         let bead_executable = workflows.bead;
+        let search_executable = workflows.search;
         if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err(format!(
                 "job directory must not be a symlink: {}",
@@ -149,6 +150,22 @@ impl JobStore {
             })
             .transpose()?;
         let bead_artifact = bead_executable
+            .as_deref()
+            .map(executable_artifact)
+            .transpose()?;
+        let search_executable = search_executable
+            .map(|path| {
+                if !path.is_file() {
+                    return Err(format!(
+                        "configured search job executable is missing: {}",
+                        path.display()
+                    ));
+                }
+                fs::canonicalize(&path)
+                    .map_err(|error| format!("resolve search job executable: {error}"))
+            })
+            .transpose()?;
+        let search_artifact = search_executable
             .as_deref()
             .map(executable_artifact)
             .transpose()?;
@@ -246,6 +263,8 @@ impl JobStore {
                 registration_executable: registration_executable.map(Arc::new),
                 bead_executable: bead_executable.map(Arc::new),
                 bead_artifact,
+                search_executable: search_executable.map(Arc::new),
+                search_artifact,
                 cache: Default::default(),
                 server_artifact,
             },
@@ -371,6 +390,11 @@ impl JobStore {
                 .bead_executable
                 .as_deref()
                 .map(PathBuf::as_path),
+            search_executable: self
+                .definitions
+                .search_executable
+                .as_deref()
+                .map(PathBuf::as_path),
         }
     }
 
@@ -406,6 +430,7 @@ impl JobStore {
             }
             JobAvailability::Cellpose => self.definitions.cellpose.is_some(),
             JobAvailability::Stardist => self.definitions.stardist.is_some(),
+            JobAvailability::SearchExecutable => self.definitions.search_executable.is_some(),
             JobAvailability::LegacyOnly => false,
         }
     }
@@ -467,6 +492,7 @@ impl JobStore {
     ) -> Result<Option<JobArtifact>, String> {
         match descriptor.implementation {
             JobImplementationPolicy::Bead => Ok(self.definitions.bead_artifact.clone()),
+            JobImplementationPolicy::Search => Ok(self.definitions.search_artifact.clone()),
             JobImplementationPolicy::Cellpose => self
                 .definitions
                 .cellpose

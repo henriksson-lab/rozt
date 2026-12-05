@@ -43,6 +43,10 @@ impl JobResolutionPort for JobResolutionContext {
         JobResolutionContext::completed_upload_root(self, id, owner)
     }
 
+    fn search_catalog_root(&self, id: &str) -> Result<PathBuf, String> {
+        JobResolutionContext::search_catalog_root(self, id)
+    }
+
     fn annotation_snapshot(
         &self,
         id: &str,
@@ -156,11 +160,12 @@ pub(crate) async fn resolve_submission(
     let primary = (resolution.primary)(&state, actor, &mut request)?;
     let root = primary.root;
     let conversion_input = primary.is_upload;
+    let external_input = primary.external;
     let ResolvedAdditionalInputs {
         roots: additional_roots,
         dataset_ids: additional_dataset_ids,
     } = (resolution.additional)(&state, &mut request)?;
-    let feature_root = if conversion_input {
+    let feature_root = if conversion_input || external_input {
         root.clone()
     } else {
         state.resolver().resolve_features(&request.input_dataset)?
@@ -197,7 +202,9 @@ pub(crate) async fn resolve_submission(
                 "unknown job definition".into(),
             )
         })?;
-    let inputs = if conversion_input {
+    let inputs = if external_input {
+        JobInputSelection::None
+    } else if conversion_input {
         let payload: newvolim_protocol::ConvertOmeZarrJobPayload =
             serde_json::from_value(request.payload.clone()).map_err(|error| {
                 (

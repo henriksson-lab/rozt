@@ -1,0 +1,13 @@
+{
+  "subject": "siblings:disk15",
+  "kind": "retract",
+  "value": null,
+  "author": "mahogny",
+  "author_kind": "user",
+  "time": 1796476681.7557013,
+  "confidence": 1.0,
+  "strength": "soft",
+  "supersedes": "e365405cb81b2d3a14d3f979544d7bbd1958de7e3dea9d8753e34686f6fb8883",
+  "answers": null,
+  "note": "retracted from asm-replay"
+}

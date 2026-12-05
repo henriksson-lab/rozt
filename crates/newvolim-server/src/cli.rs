@@ -46,6 +46,21 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) allow_root: Vec<PathBuf>,
 
+    /// A root below which search status sources (catalog directories written by an external
+    /// search manager) may be registered. Defaults to the `--allow-root` set. Repeatable.
+    #[arg(long)]
+    pub(crate) search_status_root: Vec<PathBuf>,
+
+    /// A search status source `ID=DIR`: a catalog directory (or its `status/` directory) below a
+    /// search status root. Repeat for several sources.
+    #[arg(long, value_name = "ID=DIR")]
+    pub(crate) search_status: Vec<String>,
+
+    /// Executable started by "external search" jobs (a search manager, or a stub for testing).
+    /// The job is offered only when this is set.
+    #[arg(long)]
+    pub(crate) search_job_executable: Option<PathBuf>,
+
     /// Named Zarr dataset made available to frame and browser chunk clients as `name`. The path
     /// must be contained by an `--allow-root`. Repeat for multiple datasets.
     #[arg(long, value_name = "NAME=PATH")]

@@ -915,6 +915,12 @@ impl Session {
                         ));
                 }
             }
+            WorkspacePage::Search => {
+                self.route
+                    .apply(crate::app::core::route_store::RouteCommand::PageOpened(
+                        WorkspacePage::Search,
+                    ));
+            }
             WorkspacePage::Jobs => {
                 self.job_store.clear_selection();
                 self.show_jobs();

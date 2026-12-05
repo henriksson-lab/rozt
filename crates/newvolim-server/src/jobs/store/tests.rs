@@ -181,6 +181,7 @@ fn bead_store_with_validator_and_output_roots(
         workflows: WorkflowExecutables {
             registration: None,
             bead: enabled.then(|| PathBuf::from("/bin/sh")),
+            search: enabled.then(|| PathBuf::from("/bin/sh")),
         },
         output_roots,
     })

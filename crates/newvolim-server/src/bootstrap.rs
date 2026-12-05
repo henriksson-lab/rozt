@@ -4,6 +4,11 @@ use crate::catalog::lifecycle::context::CatalogContext;
 use crate::catalog::lifecycle::scan::mark_catalog_scan_failed;
 use crate::clock::unix_now_ms;
 use crate::http::contract::ContractRouterExt;
+use crate::search_status::routes::{
+    answer_search_status_question, get_search_status_events, get_search_status_questions,
+    get_search_status_snapshot, list_search_status_sources, register_search_status_source,
+    withdraw_search_status_decision,
+};
 use crate::{
     annotation_snapshot_store::AnnotationSnapshotStore,
     annotation_store::{self, owner::AnnotationStore},
@@ -376,6 +381,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             devices: args.palace_device,
         },
     ));
+    let search_status_policy = LocalSourcePolicy::new(if args.search_status_root.is_empty() {
+        args.allow_root.clone()
+    } else {
+        args.search_status_root.clone()
+    })?;
     let policy = LocalSourcePolicy::new(args.allow_root)?;
     let output_roots = parse_job_output_roots(
         &args.job_output_root,
@@ -611,6 +621,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         workflows: crate::jobs::store::config::WorkflowExecutables {
             registration: args.registration_job_executable.clone(),
             bead: args.bead_job_executable.clone(),
+            search: args.search_job_executable.clone(),
         },
         output_roots,
     })?;
@@ -646,6 +657,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(root) => ViewStore::open(root.join("views"))?,
         None => ViewStore::default(),
     };
+    let search_status = crate::search_status::SearchStatusStore::open(
+        state_root.as_deref(),
+        search_status_policy,
+        crate::search_status::store::parse_source_args(&args.search_status)?,
+    )?;
     let uploads = UploadStore::open(
         state_root
             .as_ref()
@@ -727,6 +743,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         annotation_snapshots,
         movies,
         views,
+        search_status,
     };
     for root in state
         .registry_config
@@ -1297,6 +1314,13 @@ pub(super) fn app_router(
                 .quality(CompressionLevel::Fastest),
         )
         .bound_json_route::<endpoints::PortableSourceStreamRetire, _, _>(retire_source_stream)
+        .bound_json_route::<endpoints::SearchStatusSources, _, _>(list_search_status_sources)
+        .bound_json_route::<endpoints::SearchStatusRegister, _, _>(register_search_status_source)
+        .bound_json_route::<endpoints::SearchStatusSnapshot, _, _>(get_search_status_snapshot)
+        .bound_json_route::<endpoints::SearchStatusEvents, _, _>(get_search_status_events)
+        .bound_json_route::<endpoints::SearchStatusQuestions, _, _>(get_search_status_questions)
+        .bound_json_route::<endpoints::SearchStatusAnswer, _, _>(answer_search_status_question)
+        .bound_json_route::<endpoints::SearchStatusWithdraw, _, _>(withdraw_search_status_decision)
         // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         .route_layer(middleware::from_fn_with_state(auth, auth_gate))
         .route_layer(middleware::from_fn_with_state(

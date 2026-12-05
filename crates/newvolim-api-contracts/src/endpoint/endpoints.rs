@@ -2501,3 +2501,7 @@ declare_route!(
 pub fn inventory() -> impl Iterator<Item = &'static RouteInventoryEntry> {
     inventory::iter::<RouteInventoryEntry>.into_iter()
 }
+
+
+// Search job status routes, kept in their own file (module size limit).
+include!("search_status_routes.rs");

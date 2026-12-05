@@ -73,6 +73,7 @@ pub mod request_store;
 pub mod resource_cache;
 pub mod scene_requests;
 pub mod segmentation_state;
+pub mod search_status_model;
 pub mod session_shell;
 pub(crate) mod slice_pane_model;
 mod source_batching;

@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["ui-default"]
 ui-all-browser = ["ui-default"]
 ui-default = [
-  "ui-page-plates", "ui-page-analysis", "ui-page-jobs",
+  "ui-page-plates", "ui-page-analysis", "ui-page-jobs", "ui-page-search",
   "ui-ribbon-annotations", "ui-ribbon-landmarks", "ui-ribbon-deform", "ui-ribbon-vessel",
   "ui-ribbon-sam", "ui-ribbon-tracking", "ui-ribbon-labels",
   "ui-pane-gating", "ui-pane-profile", "ui-pane-tracking", "ui-pane-movies",
@@ -24,6 +24,7 @@ ui-default = [
 ui-page-plates = []
 ui-page-analysis = []
 ui-page-jobs = []
+ui-page-search = []
 ui-ribbon-annotations = []
 ui-ribbon-landmarks = []
 ui-ribbon-deform = []
@@ -59,6 +60,7 @@ newvolim-cache = { path = "../newvolim-cache" }
 blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit", optional = true }
 newvolim-protocol = { path = "../newvolim-protocol", default-features = false }
 newvolim-api-contracts = { path = "../newvolim-api-contracts", default-features = false }
+newvolim-search-status = { path = "../newvolim-search-status" }
 ngff-label-map-impl = { package = "ngff-label-map", path = "../../../blockflow/crates/ngff-label-map", default-features = false, optional = true }
 serde_urlencoded = "0.7"
 

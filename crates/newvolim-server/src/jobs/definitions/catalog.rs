@@ -18,6 +18,18 @@ impl JobDefinition for BeadLayerDistanceJob {
     const VERSION: u32 = rozt_bead_job::DEFINITION_VERSION;
 }
 
+/// Generic external search job (a search manager writing `search-status/1` into a catalog).
+#[cfg(feature = "job-search")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSearchJob;
+
+#[cfg(feature = "job-search")]
+impl newvolim_protocol::JobDefinition for ExternalSearchJob {
+    type Payload = newvolim_search_status::api::SearchJobPayload;
+    const KIND: BuiltinJobDefinition = BuiltinJobDefinition::ExternalSearch;
+    const VERSION: u32 = 1;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct JobDefinitionCatalogEntry {
     pub kind: BuiltinJobDefinition,
@@ -64,6 +76,8 @@ macro_rules! for_each_job_definition {
             newvolim_protocol::CellposeJob,
             #[cfg(feature = "job-stardist")]
             newvolim_protocol::StardistJob,
+            #[cfg(feature = "job-search")]
+            $crate::jobs::definitions::catalog::ExternalSearchJob,
         }
     };
 }

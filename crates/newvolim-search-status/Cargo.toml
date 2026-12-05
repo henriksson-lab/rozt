@@ -1,0 +1,14 @@
+[package]
+name = "newvolim-search-status"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Generic search-job status document (search-status/1), decision entries and catalog file layout shared by ROZT and search managers"
+
+# Deliberately small: a search manager outside this workspace (e.g. the assembly manager) can depend on it by path
+# without pulling in ROZT.
+[dependencies]
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"

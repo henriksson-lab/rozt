@@ -5333,6 +5333,7 @@ dependencies = [
  "inventory",
  "newvolim-protocol",
  "newvolim-scene",
+ "newvolim-search-status",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -5475,6 +5476,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "newvolim-search-status"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "newvolim-server"
 version = "0.1.0"
 dependencies = [
@@ -5505,6 +5516,7 @@ dependencies = [
  "newvolim-render",
  "newvolim-residency",
  "newvolim-scene",
+ "newvolim-search-status",
  "ngff-label-map",
  "ngff-object-table",
  "palace-core",
@@ -5549,6 +5561,7 @@ dependencies = [
  "newvolim-protocol",
  "newvolim-residency",
  "newvolim-scene",
+ "newvolim-search-status",
  "ngff-label-map",
  "palace-core",
  "serde",

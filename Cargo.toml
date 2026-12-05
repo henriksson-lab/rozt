@@ -13,6 +13,7 @@ members = [
     "crates/newvolim-wgpu-frame",
     "crates/newvolim-residency",
     "crates/newvolim-protocol",
+    "crates/newvolim-search-status",
     "crates/newvolim-assistant-protocol",
 ]
 resolver = "2"

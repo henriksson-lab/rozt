@@ -1,0 +1,15 @@
+# Standalone check (not a workspace member): decisions written by ROZT's search status code are
+# ingested by the assembly manager's catalog (asm-catalog) with the same keys.
+# Run via scripts/check-search-status-asm-interop.sh.
+[package]
+name = "search-status-asm-interop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+asm-catalog = { path = "ASM_CATALOG_PATH" }
+newvolim-search-status = { path = "NEWVOLIM_SEARCH_STATUS_PATH" }
+serde_json = "1"

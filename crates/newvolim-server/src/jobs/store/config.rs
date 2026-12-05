@@ -30,6 +30,8 @@ pub(crate) struct SegmentationModels {
 pub(crate) struct WorkflowExecutables {
     pub registration: Option<PathBuf>,
     pub bead: Option<PathBuf>,
+    /// Executable of the generic external search job.
+    pub search: Option<PathBuf>,
 }
 
 pub(crate) struct JobStoreConfig {

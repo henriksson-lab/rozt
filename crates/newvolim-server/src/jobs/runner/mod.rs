@@ -33,6 +33,10 @@ use serde_json::json;
 use crate::inspect_job;
 
 mod execution_support;
+#[cfg(feature = "job-search")]
+mod search;
+#[cfg(feature = "job-search")]
+pub(crate) use search::execute_external_search;
 use execution_support::{now_ms, write_json_atomic};
 
 pub fn main() {

@@ -1,0 +1,5 @@
+{"seq":1,"t":1796476398.6661587,"run_id":"h2760-run1","level":"info","kind":"run_state","subject":"","message":"Running ","data":null}
+{"seq":2,"t":1796476402.938245,"run_id":"h2760-run1","level":"info","kind":"worker_joined","subject":"","message":"beagle-local0-3887690 on beagle (pid 3887860)","data":null}
+{"seq":3,"t":1796476402.941972,"run_id":"h2760-run1","level":"info","kind":"worker_joined","subject":"","message":"beagle-local1-3887690 on beagle (pid 3887861)","data":null}
+{"seq":4,"t":1796476402.9424736,"run_id":"h2760-run1","level":"info","kind":"worker_joined","subject":"","message":"beagle-local2-3887690 on beagle (pid 3887862)","data":null}
+{"seq":5,"t":1796476403.9314697,"run_id":"h2760-run1","level":"info","kind":"task_done","subject":"1f02afb7d06c","message":"piece_outline outline 1 on beagle-local0-3887690 in 1.0 s","data":null}
