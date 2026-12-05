@@ -1150,7 +1150,7 @@ button { cursor: pointer; }
 .fitting-picker-head input { flex:1; padding:3px 6px; background:var(--bg-deep); color:var(--text); border:1px solid var(--border); border-radius:4px; }
 .fitting-picker-groups { overflow:auto; padding:6px 8px; column-width:220px; column-gap:14px; }
 .fitting-picker-group { break-inside:avoid; margin-bottom:8px; display:flex; flex-direction:column; }
-.fitting-picker-group h4 { margin:0 0 2px; font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:.03em; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fitting-picker-group h4 { margin:0 0 2px; font-size:11px; font-weight:600; color:var(--muted); line-height:1.25; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
 .fitting-picker-entry { text-align:left; background:none; border:1px solid transparent; border-radius:3px; color:var(--text); padding:2px 5px; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
 .fitting-picker-entry:hover { background:var(--bg-deep); }
 .fitting-picker-entry.active { background:var(--accent); color:#fff; }
