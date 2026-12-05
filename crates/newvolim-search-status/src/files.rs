@@ -168,7 +168,12 @@ pub fn read_events(paths: &CatalogPaths, q: &EventQuery) -> io::Result<EventPage
         f.seek(SeekFrom::Start(len - MAX_EVENT_LOG_READ))?;
     }
     f.take(MAX_EVENT_LOG_READ).read_to_end(&mut buf)?;
-    let text = String::from_utf8_lossy(&buf);
+    Ok(event_page(&String::from_utf8_lossy(&buf), truncated, q))
+}
+
+/// A page of events from the text of an event log (`truncated`: the text starts mid-log, its first line is
+/// dropped as probably partial). Shared by the file and object-store readers.
+pub(crate) fn event_page(text: &str, truncated: bool, q: &EventQuery) -> EventPage {
     let mut lines: Vec<&str> = text.lines().collect();
     if truncated && !lines.is_empty() {
         lines.remove(0); // probably a partial line
@@ -234,7 +239,7 @@ pub fn read_events(paths: &CatalogPaths, q: &EventQuery) -> io::Result<EventPage
         .map(|(kind, count)| KindCount { kind, count })
         .collect();
     kinds.sort_by(|a, b| b.count.cmp(&a.count).then(a.kind.cmp(&b.kind)));
-    Ok(EventPage {
+    EventPage {
         events: page,
         next_before,
         newest_seq: newest,
@@ -242,7 +247,7 @@ pub fn read_events(paths: &CatalogPaths, q: &EventQuery) -> io::Result<EventPage
         kinds,
         skipped_lines: skipped,
         truncated,
-    })
+    }
 }
 
 /// Write `bytes` to `path` atomically (temporary dot-file in the same directory, then rename); readers skip
@@ -294,20 +299,23 @@ fn read_decision_dir(dir: &Path, ingested: bool, out: &mut Vec<SubmittedDecision
         if name.starts_with('.') || !name.ends_with(".json") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&p) else {
+        let Ok(bytes) = fs::read(&p) else {
             continue;
         };
-        let Ok(d) = serde_json::from_str::<Decision>(&text) else {
-            continue;
-        };
-        let Ok(key) = d.key() else { continue };
-        out.push(SubmittedDecision {
-            key,
-            decision: d,
-            ingested,
-            withdrawn: false,
-        });
+        out.extend(parse_decision(&bytes, ingested));
     }
+}
+
+/// A decision file's content as a submitted decision (`None`: not a decision).
+pub(crate) fn parse_decision(bytes: &[u8], ingested: bool) -> Option<SubmittedDecision> {
+    let d = serde_json::from_slice::<Decision>(bytes).ok()?;
+    let key = d.key().ok()?;
+    Some(SubmittedDecision {
+        key,
+        decision: d,
+        ingested,
+        withdrawn: false,
+    })
 }
 
 /// Decisions in the inbox and the ingested directory, newest first, with `withdrawn` set for those a retract names.
@@ -315,6 +323,11 @@ pub fn list_decisions(paths: &CatalogPaths) -> Vec<SubmittedDecision> {
     let mut all = Vec::new();
     read_decision_dir(&paths.ingested(), true, &mut all);
     read_decision_dir(&paths.inbox(), false, &mut all);
+    resolve_decisions(all)
+}
+
+/// Deduplicate (ingested first), mark withdrawn ones, newest first.
+pub(crate) fn resolve_decisions(mut all: Vec<SubmittedDecision>) -> Vec<SubmittedDecision> {
     let mut seen = BTreeSet::new();
     all.retain(|d| seen.insert(d.key.clone()));
     let retracted: BTreeSet<String> = all

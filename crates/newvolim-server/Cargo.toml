@@ -75,7 +75,7 @@ overlay-scientific = [
 ]
 source-local = ["newvolim-io/source-local", "newvolim-portable/source-local"]
 source-http = ["newvolim-io/source-http", "newvolim-portable/source-http"]
-source-s3 = ["newvolim-io/source-s3", "newvolim-portable/source-s3"]
+source-s3 = ["newvolim-io/source-s3", "newvolim-portable/source-s3", "newvolim-search-status/object-store"]
 sam-cuda = ["job-sam", "blockflow/sam-cuda"]
 # Path-checked writable-directory capabilities on targets without Linux's descriptor-relative
 # APIs (macOS, Windows). Off for the standalone server, which fails closed there; the single-user

@@ -12,3 +12,11 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+# Catalogs in an object store (S3): status and decision inbox through OpenDAL. Off by default (the UI builds this
+# crate for wasm); the server turns it on with its `source-s3` feature.
+opendal = { version = "0.58", features = ["services-s3", "services-memory"], optional = true }
+pollster = { version = "1", optional = true }
+
+[features]
+default = []
+object-store = ["dep:opendal", "dep:pollster"]

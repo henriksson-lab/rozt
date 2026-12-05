@@ -18,12 +18,15 @@
 //! - [`decision`]: decision entries and their catalog key;
 //! - [`api`]: request/response types of the viewer's HTTP API;
 //! - [`files`]: reading snapshots and events, writing decisions;
+//! - `object_store` (feature `object-store`): the same for a catalog on S3 (OpenDAL);
 //! - [`schema`]: JSON Schema of the document.
 
 pub mod api;
 pub mod canonical;
 pub mod decision;
 pub mod files;
+#[cfg(feature = "object-store")]
+pub mod object_store;
 pub mod status;
 
 pub use decision::{AuthorKind, Decision, Strength};
