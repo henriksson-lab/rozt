@@ -18,6 +18,13 @@ pub(crate) struct RetainedDirectory {
     file: File,
 }
 
+/// `(device, inode)` of a `stat`. `dev_t` is `u64` on Linux but `i32` on macOS, so it is widened here.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_identity(stat: &libc::stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
 impl RetainedDirectory {
     #[cfg(unix)]
     pub(crate) fn open(root: &Path) -> Result<Self, String> {
@@ -277,7 +284,7 @@ impl RetainedDirectory {
             ));
         }
         let stat = unsafe { stat.assume_init() };
-        Ok((stat.st_dev, stat.st_ino))
+        Ok(stat_identity(&stat))
     }
 
     #[cfg(unix)]
@@ -299,7 +306,7 @@ impl RetainedDirectory {
             ));
         }
         let stat = unsafe { stat.assume_init() };
-        Ok((stat.st_dev, stat.st_ino))
+        Ok(stat_identity(&stat))
     }
 
     /// Move a directory child to an unpredictable sibling name, then prove that the moved entry
