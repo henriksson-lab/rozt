@@ -252,15 +252,26 @@ impl Selection {
     /// A click in the 3D view at `pixel` of a frame of `extent` pixels.
     pub(in crate::app) fn click_volume(self, pixel: [u32; 2], extent: [u32; 2], toggle: bool) {
         let session = self.session;
-        if let Some(fitting) = crate::app::features::fitting::FittingState::get() {
-            if fitting.pick_volume(pixel, extent, LINK_PICK_PX) {
-                if !toggle {
-                    self.pose.select_only(session, None);
-                    self.select_annotation_none();
+        // Links drawn by the renderer are picked first, with the server's projection for this view.
+        if let Some(fitting) = crate::app::features::fitting::FittingState::get().filter(|f| f.has_volume_links()) {
+            spawn_local(async move {
+                if crate::app::features::fitting::volume_links::pick(session, fitting, pixel, extent).await {
+                    if !toggle {
+                        self.pose.select_only(session, None);
+                        self.select_annotation_none();
+                    }
+                } else {
+                    self.click_volume_scene(pixel, extent, toggle);
                 }
-                return;
-            }
+            });
+            return;
         }
+        self.click_volume_scene(pixel, extent, toggle);
+    }
+
+    /// A 3D click on the scene itself: meshes and image layers.
+    fn click_volume_scene(self, pixel: [u32; 2], extent: [u32; 2], toggle: bool) {
+        let session = self.session;
         let Some(identity) = session.workspace_requests.identity() else {
             return;
         };

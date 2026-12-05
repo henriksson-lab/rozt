@@ -1,7 +1,6 @@
-//! Drawing link sets: one instanced GPU segment/point layer per 2D pane (the pane renderer's `Links` overlay
-//! channel, in pane voxel coordinates, so pan and zoom cost nothing) and one over the 3D view (a transparent WebGL
-//! canvas in CSS pixels, projected with the server camera recovered from four projected points).
-//! Picking is done in code from the segments of the last drawn scene (see the unified selection).
+//! Drawing link sets in the 2D panes: one instanced GPU segment/point layer per pane (the pane renderer's `Links`
+//! overlay channel, in pane voxel coordinates, so pan and zoom cost nothing). The 3D view draws links through the
+//! renderer itself (see `volume_links`). Picking is done in code from the segments of the last drawn scene.
 
 use crate::app::features::fitting::FittingState;
 use crate::fitting_model as model;
@@ -9,7 +8,7 @@ use crate::app::application::session::Session;
 use crate::app::view::plane_overlay_scene::{
     OverlayChannel, OverlayPointPrimitive, OverlayPointShape, OverlaySegmentPrimitive, PlaneOverlayScene, OVERLAY_DASHED,
 };
-use leptos::{prelude::*, task::spawn_local};
+use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 
 /// GPU primitives of a link scene.
@@ -122,136 +121,3 @@ pub(in crate::app) fn link_overlay(
         .into_any()
 }
 
-/// Links over the 3D view.
-#[component]
-pub(in crate::app) fn FittingVolumeLinks() -> impl IntoView {
-    let session = expect_context::<Session>();
-    let Some(state) = FittingState::get() else {
-        return ().into_any();
-    };
-    let node = NodeRef::<leptos::html::Div>::new();
-    let projector = RwSignal::new(None::<(model::Projector, [f64; 2])>);
-    let requests = crate::app::core::request_authority::RequestAuthority::<u64>::new();
-    let generation = StoredValue::new(0u64);
-    let any_links = Memo::new(move |_| state.attached().with(|a| a.iter().any(|a| a.view.style.show_3d && a.doc.is_some())));
-    // Recover the camera whenever it, the layout or the scene changes.
-    Effect::new(move |_| {
-        let camera = session.resources.presentation().camera().get();
-        let _ = session.resources.workspace().focus.get();
-        let _ = session.resources.presentation().volume_focus().get();
-        let _ = session.resources.presentation().volume_center_locked().get();
-        let _ = session.shell.layout_revision().get();
-        let layers = session.resources.workspace().layers.get();
-        if !any_links.get() {
-            requests.retire();
-            projector.set(None);
-            return;
-        }
-        let Some(element) = node.get() else { return };
-        let Some(identity) = session.workspace_requests.identity() else { return };
-        let Some(reference) = layers.iter().find(|l| l.instance_id == "primary" || l.layer_id == 0).or_else(|| layers.first()) else {
-            return;
-        };
-        let origin = crate::app::features::layer_pose::layer_centre(reference);
-        let step = model::layer_box(reference)
-            .map(|(_, size)| size.iter().fold(0.0_f64, |a, b| a.max(*b)) * 0.25)
-            .filter(|s| *s > 0.0)
-            .unwrap_or(1.0);
-        let points = [origin, [origin[0] + step, origin[1], origin[2]], [origin[0], origin[1] + step, origin[2]], [origin[0], origin[1], origin[2] + step]];
-        let rect = element.get_bounding_client_rect();
-        let (width, height) = (rect.width().round().max(1.0) as u32, rect.height().round().max(1.0) as u32);
-        let shape = session.resources.workspace().voxel_shape.get_untracked().unwrap_or([1; 3]);
-        let query = newvolim_protocol::AnnotationSceneQuery {
-            width,
-            height,
-            orbit_x: 0,
-            orbit_y: 0,
-            zoom: camera.zoom,
-            orientation: Some(newvolim_protocol::QueryValueV1(camera.orientation)),
-            focus_xyz: Some(newvolim_protocol::QueryValueV1(crate::plane_mapping::normalized_focus_xyz(
-                session.render_lifecycle.effective_focus(),
-                shape,
-            ))),
-            recipe: Some(newvolim_protocol::QueryValueV1(newvolim_protocol::TileDisplayRecipe::from_layers(
-                &layers,
-                &std::collections::HashMap::new(),
-            ))),
-            annotation_visibility: None,
-        };
-        generation.update_value(|g| *g += 1);
-        let Ok(ticket) = requests.issue(generation.get_value()) else { return };
-        spawn_local(async move {
-            let target = crate::transport::core::route_target::<newvolim_api_contracts::endpoints::AnnotationHandlesProject>(
-                &identity.origin,
-                &newvolim_api_contracts::endpoints::DatasetPath { dataset: identity.route_name.clone() },
-                &query,
-            );
-            let result = match target {
-                Ok(target) => crate::app::services::http_client::post_route_abortable(&target, &points.to_vec(), ticket.signal())
-                    .await
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error),
-            };
-            if !requests.accepts(&ticket) || !session.workspace_requests.accepts(&identity) {
-                return;
-            }
-            let Ok(screen) = result else { return };
-            let screen: [Option<[f64; 3]>; 4] = std::array::from_fn(|i| screen.get(i).copied().flatten());
-            let size = [f64::from(width), f64::from(height)];
-            projector.set(model::Projector::fit(points, screen, size).map(|p| (p, size)));
-        });
-    });
-    on_cleanup(move || requests.retire());
-    let canvas = NodeRef::<leptos::html::Canvas>::new();
-    let layer = StoredValue::new_local(None::<crate::app::view::plane_gl_overlay::ScreenOverlayLayer>);
-    let drawn_count = RwSignal::new(0usize);
-    Effect::new(move |_| {
-        let drawn = state.drawn.get();
-        let shown: Vec<bool> = state.attached().with(|a| a.iter().map(|a| a.view.style.show_3d).collect());
-        let projector = projector.get();
-        let Some(canvas) = canvas.get() else { return };
-        let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio());
-        let rect = canvas.get_bounding_client_rect();
-        let backing = [(rect.width() * scale).round().max(1.0) as u32, (rect.height() * scale).round().max(1.0) as u32];
-        if canvas.width() != backing[0] || canvas.height() != backing[1] {
-            canvas.set_width(backing[0]);
-            canvas.set_height(backing[1]);
-        }
-        let (scene, hits) = match projector {
-            Some((projector, size)) => {
-                let indices: Vec<usize> =
-                    (0..drawn.len()).filter(|&i| shown.get(drawn[i].fitting).copied().unwrap_or(false)).collect();
-                let subset: Vec<model::DrawnLink> = indices.iter().map(|&i| drawn[i]).collect();
-                let mut scene = model::volume_scene(&subset, &projector);
-                for hit in &mut scene.hits {
-                    hit.drawn = indices[hit.drawn];
-                }
-                let hits = std::mem::take(&mut scene.hits);
-                (overlay_scene(&scene, Plane::Xy, 0), Some((size, hits)))
-            }
-            None => (overlay_scene(&model::LinkScene::default(), Plane::Xy, 0), None),
-        };
-        drawn_count.set(scene.segments.len());
-        state.store_volume_hits(hits);
-        layer.update_value(|layer| {
-            if layer.is_none() && !scene.is_empty() {
-                match crate::app::view::plane_gl_overlay::ScreenOverlayLayer::new(&canvas) {
-                    Ok(created) => *layer = Some(created),
-                    Err(message) => web_sys::console::warn_1(&message.into()),
-                }
-            }
-            if let Some(layer) = layer.as_mut() {
-                if let Err(message) = layer.draw(&scene, backing, scale as f32) {
-                    web_sys::console::warn_1(&message.into());
-                }
-            }
-        });
-    });
-    view! {
-        <div node_ref=node class="fitting-volume-links" data-link-count=move || drawn_count.get().to_string()
-            style="position:absolute;inset:0;pointer-events:none;z-index:4">
-            <canvas node_ref=canvas style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas>
-        </div>
-    }
-    .into_any()
-}

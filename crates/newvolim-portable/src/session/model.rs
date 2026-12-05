@@ -19,6 +19,8 @@ pub struct LocalSession {
     /// are derived only at the renderer boundary; source precision and channel identity remain
     /// available to model jobs.
     pub(super) chunk_runtime: ChunkRuntime,
+    /// World-space vector segments drawn on top of 3D frames (`TopOverlay`), per view session.
+    pub(super) top_overlay: Option<std::sync::Arc<newvolim_protocol::TopOverlay>>,
 }
 
 mod annotation_scene;

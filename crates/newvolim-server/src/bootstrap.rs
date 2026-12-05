@@ -1212,6 +1212,10 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::DatasetImageGroup, _, _>(dataset_image_group)
         .bound_json_route::<endpoints::DisplayLayerAdd, _, _>(add_dataset_layer)
         .bound_json_route::<endpoints::DisplayLayersState, _, _>(set_dataset_image_display_state)
+        .bound_transport_layered_route::<endpoints::DisplayTopOverlay, _, _, _>(
+            crate::dataset::image_group::routes::set_dataset_top_overlay,
+            DefaultBodyLimit::max(32 * 1024 * 1024),
+        )
         .bound_json_route::<endpoints::DisplayLayerRemove, _, _>(remove_dataset_layer)
         .bound_json_route::<endpoints::DisplayLayerVisibility, _, _>(set_dataset_layer_visibility)
         .bound_json_route::<endpoints::DisplayLayerOrder, _, _>(move_dataset_layer)

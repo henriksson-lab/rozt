@@ -324,6 +324,23 @@ pub(crate) async fn set_dataset_image_display_state(
         .map_err(application_error)
 }
 
+/// Replace the view session's on-top vector overlay: world segments projected with each 3D
+/// frame's own camera and composited over the volume (e.g. fitting links). The client then
+/// installs a volume scene carrying the same revision.
+pub(crate) async fn set_dataset_top_overlay(
+    State(state): State<DatasetImageGroupRouteState>,
+    AxumPath(endpoints::DatasetPath { dataset }): AxumPath<endpoints::DatasetPath>,
+    Json(overlay): Json<newvolim_protocol::TopOverlay>,
+) -> Result<Json<endpoints::TopOverlayReceipt>, CanonicalApiError> {
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let revision = overlay.revision;
+    application(&state)
+        .set_top_overlay(dataset, root, overlay)
+        .await
+        .map(|segments| Json(endpoints::TopOverlayReceipt { revision, segments }))
+        .map_err(application_error)
+}
+
 /// Replace one channel's transfer state; every later frame of the dataset renders it.
 pub(crate) async fn set_dataset_channel(
     State(state): State<DatasetImageGroupRouteState>,

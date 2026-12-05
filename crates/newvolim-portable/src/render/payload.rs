@@ -590,7 +590,7 @@ pub fn scene_render_plan_with_extensions(
                 enabled_channels: image.enabled_channels,
                 transformed_layers: image.transformed_layers,
                 projected_annotations: include_session_overlays
-                    && session.has_projected_annotation_fallback(),
+                    && session.has_projected_overlays(),
                 world_annotations: include_session_overlays
                     && session.world_graph_annotations().is_some(),
                 marker_points: !markers.points.is_empty(),
@@ -805,7 +805,7 @@ fn backend_composition(
 
     let mut executed = newvolim_render::ExecutedComposition::default();
     if attachments.annotation_revision.is_some() {
-        if session.has_projected_annotation_fallback() {
+        if session.has_projected_overlays() {
             executed.consumed(
                 CompositionSemantic::ProjectedAnnotations,
                 CompositionOwner::Backend,

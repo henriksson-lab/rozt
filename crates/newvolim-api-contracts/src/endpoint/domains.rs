@@ -52,7 +52,7 @@ pub mod render {
         DisplayLayerDeformation, DisplayLayerDeformationReload, DisplayLayerDeformations,
         DisplayLayerOrder,
         DisplayLayerPlacement, DisplayLayerRemove, DisplayLayerTransform, DisplayLayerVisibility,
-        DisplayLayersState, FrameSocket, GetSceneSettings, ObjectsMarkers3d, PlaneProfileQuery,
+        DisplayLayersState, DisplayTopOverlay, TopOverlayReceipt, FrameSocket, GetSceneSettings, ObjectsMarkers3d, PlaneProfileQuery,
         DatasetSourceContentChunksPath, PortableChunks, PortablePlan, PortableSourceChunks,
         PortableSourceContentChunks, PortableSourcePlan,
         PortableSourceStreamRetire, RenderFrame, SetSceneSettings, ThumbnailQuery,

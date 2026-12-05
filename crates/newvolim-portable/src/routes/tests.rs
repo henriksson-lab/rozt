@@ -4722,3 +4722,73 @@ fn measure_real_ahlgren_compact_camera() {
         std::env::remove_var("ROZT_EXPLICIT_SCENE_RAYS");
     }
 }
+
+/// The on-top overlay is projected with the frame's own camera (the annotations' fit), at ray
+/// distance zero so the compositor draws it over the volume, and clipped where it passes behind
+/// the camera.
+#[test]
+fn top_overlay_projects_with_the_frame_camera_on_top_of_the_volume() {
+    use crate::render::overlays::{project_authoring_points, project_session_annotation_words, TOP_OVERLAY_ANNOTATION_ID};
+    let dir = tempfile::tempdir().unwrap();
+    let root = chunked_two_level_store(dir.path(), [(64, 48, 32), (32, 24, 16)], [1, 16, 32, 32]);
+    let mut session = LocalSession::default();
+    session.open_local_omezarr(&root).unwrap();
+    session.prepare_default_portable_image_layer().unwrap();
+    assert!(!session.has_projected_overlays());
+    let segment = newvolim_protocol::TopOverlaySegment {
+        a: [10.0, 12.0, 8.0],
+        b: [50.0, 30.0, 20.0],
+        rgba: [255, 0, 0, 255],
+        width: 4.0,
+        end_radius: 3.0,
+    };
+    session.set_top_overlay(Some(newvolim_protocol::TopOverlay { revision: 1, segments: vec![segment], reference_width: 0 }));
+    assert!(session.has_projected_overlays());
+    let size = palace_frame::FrameSize::new(320, 240).unwrap();
+    for orientation in [[0.0, 0.0, 0.0, 1.0], [0.2, -0.3, 0.1, 0.927]] {
+        let norm = (orientation.iter().map(|v: &f32| v * v).sum::<f32>()).sqrt();
+        let controls = palace_frame::CameraControls {
+            orbit_delta: [0, 0],
+            zoom: 1.3,
+            orientation: Some(orientation.map(|v| v / norm)),
+            focus_xyz: Some([0.5, 0.5, 0.5]),
+        }
+        .validate()
+        .unwrap();
+        let words = project_session_annotation_words(&session, &root, size, controls).unwrap();
+        // Segment, then its two end dots.
+        assert_eq!(words.len(), 3 * 13);
+        assert_eq!(words[0], 2);
+        assert_eq!(words[1], TOP_OVERLAY_ANNOTATION_ID);
+        assert_eq!(f32::from_bits(words[3]), 2.0, "radius is half the width");
+        let expected = project_authoring_points(&session, size, controls, &[segment.a, segment.b]).unwrap();
+        for (k, base) in [(0, 4), (1, 7)] {
+            let e = expected[k].unwrap();
+            assert!((f32::from_bits(words[base]) as f64 - e[0]).abs() < 1e-3);
+            assert!((f32::from_bits(words[base + 1]) as f64 - e[1]).abs() < 1e-3);
+            assert_eq!(f32::from_bits(words[base + 2]), 0.0, "on top: zero ray distance");
+        }
+        assert_eq!(words[13], 1);
+        assert_eq!(words[26], 1);
+    }
+    // A segment reaching behind the camera keeps its visible part.
+    let controls = palace_frame::CameraControls { orbit_delta: [0, 0], zoom: 1.0, orientation: None, focus_xyz: None }
+        .validate()
+        .unwrap();
+    let words_far = project_session_annotation_words(&session, &root, size, controls).unwrap();
+    assert!(!words_far.is_empty());
+    session.set_top_overlay(Some(newvolim_protocol::TopOverlay {
+        revision: 2,
+        segments: vec![newvolim_protocol::TopOverlaySegment { a: [32.0, 24.0, 16.0], b: [32.0, 24.0, -1.0e9], ..segment }],
+        reference_width: 0,
+    }));
+    let words = project_session_annotation_words(&session, &root, size, controls).unwrap();
+    assert!(words.len() >= 13 && words[0] == 2);
+    assert!((0..6).all(|i| f32::from_bits(words[4 + i]).is_finite()));
+    // Widths refer to a 640-pixel-wide view: this 320-pixel frame draws them at half width.
+    session.set_top_overlay(Some(newvolim_protocol::TopOverlay { revision: 3, segments: vec![segment], reference_width: 640 }));
+    let words = project_session_annotation_words(&session, &root, size, controls).unwrap();
+    assert_eq!(f32::from_bits(words[3]), 1.0);
+    session.set_top_overlay(None);
+    assert!(!session.has_projected_overlays());
+}

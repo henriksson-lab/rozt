@@ -621,6 +621,65 @@ pub struct VolumeScene {
     pub movie_scene: Option<SceneSnapshot>,
     #[serde(default, deserialize_with = "deserialize_scene_instances")]
     pub instance_overlays: Vec<ImageInstanceOverlays>,
+    /// Revision of the view session's on-top vector overlay (`PUT .../display/top-overlay`); part of
+    /// the scene identity so a changed overlay installs a new scene (and captures the new session).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub top_overlay_revision: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Most segments one on-top overlay may hold.
+pub const MAX_TOP_OVERLAY_SEGMENTS: usize = 120_000;
+
+/// World-space vector segments a view draws on top of its 3D frames: projected with each frame's
+/// own camera together with the annotations and composited after the volume, never hidden by it
+/// (e.g. the links of a fitting). Held per view session.
+#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopOverlay {
+    /// Chosen by the client; echoed back and carried by the volume scene.
+    pub revision: u64,
+    pub segments: Vec<TopOverlaySegment>,
+    /// Frame width (pixels) the segment widths refer to, normally the 3D view's CSS width. Frames
+    /// of another width (interactive previews, device-pixel frames) scale the widths, so lines
+    /// keep their on-screen thickness. 0: widths are frame pixels.
+    #[serde(default)]
+    pub reference_width: u32,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopOverlaySegment {
+    /// Scene world coordinates (the frame image layer placements act in).
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+    /// sRGB colour and opacity.
+    pub rgba: [u8; 4],
+    /// Line width in pixels of a frame `reference_width` wide.
+    pub width: f32,
+    /// Radius of the dots drawn at both ends, in the same pixels (0: none).
+    #[serde(default)]
+    pub end_radius: f32,
+}
+
+impl TopOverlay {
+    pub fn validate(&self) -> Result<(), String> {
+        bounded("top overlay segments", self.segments.len(), MAX_TOP_OVERLAY_SEGMENTS)?;
+        for segment in &self.segments {
+            if segment.a.iter().chain(&segment.b).any(|v| !v.is_finite())
+                || !segment.width.is_finite()
+                || !(0.0..=64.0).contains(&segment.width)
+                || !segment.end_radius.is_finite()
+                || !(0.0..=64.0).contains(&segment.end_radius)
+            {
+                return Err("top overlay segments need finite points and widths of at most 64 pixels".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl VolumeScene {
@@ -1666,6 +1725,7 @@ mod tests {
             selected_label_overlays: Vec::new(),
             movie_scene: None,
             instance_overlays: Vec::new(),
+            top_overlay_revision: 0,
         };
         let message = BinarySetVolumeScene {
             scene_revision: 17,
@@ -1825,5 +1885,23 @@ mod tests {
         assert!(BinaryVolumeFrame::decode(&encoded)
             .unwrap_err()
             .contains("unsupported binary render protocol version"));
+    }
+
+    #[test]
+    fn top_overlay_validates_and_scene_revision_is_optional_on_the_wire() {
+        let segment = TopOverlaySegment { a: [0.0; 3], b: [1.0, 2.0, 3.0], rgba: [1, 2, 3, 255], width: 2.0, end_radius: 0.0 };
+        let mut overlay = TopOverlay { revision: 1, segments: vec![segment], reference_width: 800 };
+        overlay.validate().unwrap();
+        overlay.segments[0].b[1] = f64::NAN;
+        assert!(overlay.validate().is_err());
+        overlay.segments[0].b[1] = 2.0;
+        overlay.segments[0].width = 100.0;
+        assert!(overlay.validate().is_err());
+        let back: TopOverlay = serde_json::from_value(serde_json::json!({
+            "revision": 2, "segments": [{"a": [0, 0, 0], "b": [1, 1, 1], "rgba": [9, 9, 9, 255], "width": 3}]
+        }))
+        .unwrap();
+        assert_eq!(back.reference_width, 0);
+        assert_eq!(back.segments[0].end_radius, 0.0);
     }
 }

@@ -164,6 +164,16 @@ impl ImageGroupApplication {
         .await
     }
 
+    pub(crate) async fn set_top_overlay(
+        &self,
+        dataset: String,
+        root: PathBuf,
+        overlay: newvolim_protocol::TopOverlay,
+    ) -> Result<u64, ImageGroupError> {
+        let sessions = self.sessions.clone();
+        self.run("overlay", move || sessions.set_top_overlay(&dataset, &root, overlay)).await
+    }
+
     pub(crate) async fn set_layer_deformation(
         &self,
         dataset: String,

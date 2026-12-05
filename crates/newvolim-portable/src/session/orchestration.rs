@@ -1811,6 +1811,22 @@ impl LocalSession {
                     }))
     }
 
+    /// Replace the on-top vector overlay (`None` or no segments removes it).
+    pub fn set_top_overlay(&mut self, overlay: Option<newvolim_protocol::TopOverlay>) {
+        self.top_overlay = overlay.filter(|o| !o.segments.is_empty()).map(Arc::new);
+    }
+
+    /// The on-top vector overlay, if any.
+    pub fn top_overlay(&self) -> Option<&newvolim_protocol::TopOverlay> {
+        self.top_overlay.as_deref()
+    }
+
+    /// Whether frames carry projected primitives: annotations on the projected path or the
+    /// on-top overlay.
+    pub fn has_projected_overlays(&self) -> bool {
+        self.has_projected_annotation_fallback() || self.top_overlay.is_some()
+    }
+
     /// Triangles and landmark glyphs retain their projected path. Native graph eligibility
     /// must use the same span authority as packet construction and projection filtering.
     pub fn has_projected_annotation_fallback(&self) -> bool {

@@ -1384,6 +1384,8 @@ impl Session {
             selected_label_overlays: self.selected_label_overlay_requests(),
             instance_overlays: self.instance_overlay_requests(),
             movie_scene,
+            top_overlay_revision: crate::app::features::fitting::FittingState::get()
+                .map_or(0, |fitting| fitting.top_overlay_revision().get_untracked()),
         };
         let installed_scene = self.resources.render().transport().wire_scene();
         let scene_revision = match installed_scene.clone() {

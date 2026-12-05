@@ -554,6 +554,27 @@ impl SessionStore {
         Ok(session.layer_channels())
     }
 
+    /// Replace the view session's on-top vector overlay (drawn over 3D frames).
+    pub(super) fn set_top_overlay(
+        &self,
+        dataset: &str,
+        root: &Path,
+        overlay: newvolim_protocol::TopOverlay,
+    ) -> Result<u64, String> {
+        overlay.validate()?;
+        self.session_for(dataset, root)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "portable session store lock was poisoned")?;
+        let session = sessions
+            .get_mut(&self.stable_session_key(root)?)
+            .ok_or("portable session vanished while setting its overlay")?;
+        let count = overlay.segments.len() as u64;
+        session.set_top_overlay(Some(overlay));
+        Ok(count)
+    }
+
     pub(super) fn set_layer_placement(
         &self,
         dataset: &str,

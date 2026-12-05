@@ -8,6 +8,7 @@
 
 pub(in crate::app) use crate::fitting_model as model;
 pub(in crate::app) mod overlay;
+pub(in crate::app) mod volume_links;
 #[cfg(feature = "ui-ribbon-fitting")]
 pub(in crate::app) mod ribbon;
 
@@ -63,7 +64,8 @@ pub(in crate::app) struct FittingState {
     restored: RwSignal<u64>,
     waits_for_view: bool,
     pane_hits: StoredValue<HashMap<u64, PaneHits>>,
-    volume_hits: StoredValue<Option<([f64; 2], Vec<SegmentHit>)>>,
+    /// Revision of the on-top 3D overlay installed in the view's server session (0: none yet).
+    top_overlay_revision: RwSignal<u64>,
 }
 
 thread_local! {
@@ -121,10 +123,11 @@ impl FittingState {
             restored: RwSignal::new(0),
             waits_for_view,
             pane_hits: StoredValue::new(HashMap::new()),
-            volume_hits: StoredValue::new(None),
+            top_overlay_revision: RwSignal::new(0),
         };
         STATE.with(|cell| cell.set(Some(state)));
         provide_context(state);
+        volume_links::install(session, state);
         // A different dataset starts without fittings.
         Effect::new(move |previous: Option<Option<String>>| {
             let dataset = session.identity.dataset().get();
@@ -334,7 +337,7 @@ impl FittingState {
         })
     }
 
-    fn link_ref(self, drawn: &DrawnLink) -> Option<LinkRef> {
+    pub(in crate::app) fn link_ref(self, drawn: &DrawnLink) -> Option<LinkRef> {
         self.attached.with_untracked(|a| {
             let doc = a.get(drawn.fitting)?.doc.clone()?;
             let set = doc.link_sets.get(drawn.set)?;
@@ -355,10 +358,6 @@ impl FittingState {
         });
     }
 
-    pub(in crate::app) fn store_volume_hits(self, hits: Option<([f64; 2], Vec<SegmentHit>)>) {
-        self.volume_hits.set_value(hits);
-    }
-
     /// Select the link drawn within `radius` (pane units) of `at` in a pane showing `plane` at `cut`.
     pub(in crate::app) fn pick_plane(self, plane: Plane, cut: u32, at: [f64; 2], radius: f64) -> bool {
         let drawn = self.drawn.get_untracked();
@@ -376,24 +375,15 @@ impl FittingState {
         }
     }
 
-    /// Select the link drawn near `pixel` of a 3D frame of `extent` pixels.
-    pub(in crate::app) fn pick_volume(self, pixel: [u32; 2], extent: [u32; 2], radius_css: f64) -> bool {
-        let drawn = self.drawn.get_untracked();
-        let hit = self.volume_hits.with_value(|hits| {
-            let (size, hits) = hits.as_ref()?;
-            let at = [
-                f64::from(pixel[0]) * size[0] / f64::from(extent[0].max(1)),
-                f64::from(pixel[1]) * size[1] / f64::from(extent[1].max(1)),
-            ];
-            model::pick(hits, at, radius_css)
-        });
-        match hit.and_then(|i| drawn.get(i)).and_then(|d| self.link_ref(d)) {
-            Some(link) => {
-                self.select(Some(link));
-                true
-            }
-            None => false,
-        }
+    /// Revision of the 3D overlay the view's scene must carry (tracked).
+    pub(in crate::app) fn top_overlay_revision(self) -> ReadSignal<u64> {
+        self.top_overlay_revision.read_only()
+    }
+
+    /// Whether any link is drawn in the 3D view.
+    pub(in crate::app) fn has_volume_links(self) -> bool {
+        let shown: Vec<bool> = self.attached.with_untracked(|a| a.iter().map(|a| a.view.style.show_3d).collect());
+        self.drawn.with_untracked(|d| d.iter().any(|d| shown.get(d.fitting).copied().unwrap_or(false)))
     }
 
     /// Centre the view on a link's midpoint.
@@ -431,7 +421,7 @@ impl FittingState {
     pub(in crate::app) fn apply_arrangement(self, fitting: &str, arrangement: &str) {
         let Some(doc) = self.doc(fitting) else { return };
         let Some(arr) = doc.arrangements.iter().find(|a| a.id == arrangement) else {
-            self.message.set(Some(format!("No arrangement {arrangement}")));
+            self.message.set(Some("That arrangement is no longer in the fitting".into()));
             return;
         };
         let layers = self.layers();
@@ -504,6 +494,7 @@ impl FittingState {
         };
         let origin = self.origin();
         let fitting = fitting.to_owned();
+        let saved_label = arrangement.label.clone();
         spawn_local(async move {
             let result = async {
                 let target = crate::transport::core::route_target::<FittingArrangementPut>(
@@ -522,7 +513,7 @@ impl FittingState {
                             v.revision = Some(receipt.revision);
                         }
                     });
-                    self.message.set(Some(format!("Saved arrangement {id}")));
+                    self.message.set(Some(format!("Saved \u{201c}{saved_label}\u{201d}")));
                     self.load(&fitting);
                 }
                 Err(error) => self.message.set(Some(format!("Saving failed: {error}"))),

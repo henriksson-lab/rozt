@@ -193,7 +193,8 @@ pub use render::tracking::{
 pub use render::wire::{
     BinaryLabelTile, BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene,
     BinaryVolumeFrame, FrameCacheTelemetry, FrameCodec, FrameProgress, FrameRenderer,
-    FrameSocketBinaryCommand, FrameTimings, VolumeScene, MAX_RENDER_WIRE_PAYLOAD,
+    FrameSocketBinaryCommand, FrameTimings, TopOverlay, TopOverlaySegment, VolumeScene,
+    MAX_RENDER_WIRE_PAYLOAD, MAX_TOP_OVERLAY_SEGMENTS,
     MAX_VOLUME_FRAME_PIXELS, MAX_VOLUME_SCENE_GATE_CLAUSES, MAX_VOLUME_SCENE_GATE_VERTICES,
     MAX_VOLUME_SCENE_INSTANCES, MAX_VOLUME_SCENE_OVERLAYS, MAX_VOLUME_SCENE_SELECTIONS,
     MAX_VOLUME_SCENE_SOURCES, RENDER_WIRE_VERSION, VOLUME_HEADER_BYTES, VOLUME_SCENE_VERSION,

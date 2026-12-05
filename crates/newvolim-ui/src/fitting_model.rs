@@ -353,88 +353,6 @@ pub(crate) fn plane_scene(
     scene
 }
 
-/// Exact projection of the 3D view, recovered from the server's projection of four points. The server camera is a
-/// pinhole: with `d` the depth along the view direction and `h`, `v` the normalised image coordinates, `d`, `h*d`
-/// and `v*d` are affine in the world point, so four non-coplanar points determine them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Projector {
-    origin: [f64; 3],
-    /// Values and gradients of `d`, `h*d`, `v*d`.
-    value: [f64; 3],
-    gradient: [[f64; 3]; 3],
-    size: [f64; 2],
-}
-
-impl Projector {
-    /// `points[0]` and the three axis steps `points[k] = points[0] + step * e_k`; `screen` the server's
-    /// `[px, py, depth]` for each (CSS pixels of a frame of `size`).
-    pub(crate) fn fit(points: [[f64; 3]; 4], screen: [Option<[f64; 3]>; 4], size: [f64; 2]) -> Option<Self> {
-        let mut rows = [[0.0; 3]; 4];
-        for (row, s) in rows.iter_mut().zip(screen) {
-            let [px, py, d] = s?;
-            let hn = (px + 0.5) / (0.5 * size[0]) - 1.0;
-            let vn = 1.0 - (py + 0.5) / (0.5 * size[1]);
-            *row = [d, hn * d, vn * d];
-        }
-        let mut gradient = [[0.0; 3]; 3];
-        for k in 0..3 {
-            let step = points[k + 1][k] - points[0][k];
-            if step.abs() < 1e-12 {
-                return None;
-            }
-            for q in 0..3 {
-                gradient[q][k] = (rows[k + 1][q] - rows[0][q]) / step;
-            }
-        }
-        Some(Self { origin: points[0], value: rows[0], gradient, size })
-    }
-
-    fn affine(&self, p: [f64; 3]) -> [f64; 3] {
-        std::array::from_fn(|q| self.value[q] + (0..3).map(|k| self.gradient[q][k] * (p[k] - self.origin[k])).sum::<f64>())
-    }
-
-    fn to_screen(&self, [d, hd, vd]: [f64; 3]) -> [f64; 2] {
-        [(hd / d + 1.0) * 0.5 * self.size[0] - 0.5, (1.0 - vd / d) * 0.5 * self.size[1] - 0.5]
-    }
-
-    /// Screen position of a world point (`None` behind the camera).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn project(&self, p: [f64; 3]) -> Option<[f64; 2]> {
-        let q = self.affine(p);
-        (q[0] > 1e-9).then(|| self.to_screen(q))
-    }
-
-    /// Screen segment of a world segment, clipped at a near plane in front of the camera.
-    pub(crate) fn project_segment(&self, a: [f64; 3], b: [f64; 3]) -> Option<([f64; 2], [f64; 2])> {
-        let (qa, qb) = (self.affine(a), self.affine(b));
-        let near = self.value[0].abs().max(1e-6) * 1e-3;
-        let clip = |inside: [f64; 3], outside: [f64; 3]| {
-            let t = (inside[0] - near) / (inside[0] - outside[0]);
-            std::array::from_fn(|q| inside[q] + (outside[q] - inside[q]) * t)
-        };
-        match (qa[0] > near, qb[0] > near) {
-            (true, true) => Some((self.to_screen(qa), self.to_screen(qb))),
-            (true, false) => Some((self.to_screen(qa), self.to_screen(clip(qa, qb)))),
-            (false, true) => Some((self.to_screen(clip(qb, qa)), self.to_screen(qb))),
-            (false, false) => None,
-        }
-    }
-}
-
-/// Screen-space scene of the 3D view.
-pub(crate) fn volume_scene(drawn: &[DrawnLink], projector: &Projector) -> LinkScene {
-    let mut scene = LinkScene::default();
-    for (index, link) in drawn.iter().enumerate() {
-        let Some((from, to)) = projector.project_segment(link.a, link.b) else { continue };
-        scene.segments.push(SceneSegment { from, to, width: link.width, rgba: link.rgba, dashed: link.dashed });
-        for at in [from, to] {
-            scene.markers.push(SceneMarker { at, radius: (link.width * 1.1).max(2.0), rgba: link.rgba, exit: false });
-        }
-        scene.hits.push(SegmentHit { drawn: index, from, to });
-    }
-    scene
-}
-
 /// Placement of each member under `arrangement`, expressed so the view's fixed reference layer keeps its current
 /// placement: `P_i = R * A_ref^-1 * A_i`, where `A_ref` is the arrangement's placement of the member shown by the
 /// reference layer (identity when it has none) and `R` that layer's current placement. Members the arrangement
@@ -700,31 +618,6 @@ mod tests {
         assert_eq!(pick(hits, [50.0, 50.0], 1.0), None);
         // A thick slab takes the third link too.
         assert_eq!(plane_scene(&drawn, reference, Plane::Xy, 5, (0, 3)).segments.len(), 3);
-    }
-
-    #[test]
-    fn projector_reproduces_a_pinhole_camera() {
-        // A pinhole looking along +z from (0, 0, -100), focal scale 0.5, frame 200 x 100.
-        let size = [200.0, 100.0];
-        let camera = |p: [f64; 3]| -> Option<[f64; 3]> {
-            let d = p[2] + 100.0;
-            (d > 0.0).then(|| {
-                let h = p[0] / (d * 2.0 * 0.5);
-                let v = p[1] / (d * 0.5);
-                [(h + 1.0) * 0.5 * size[0] - 0.5, (1.0 - v) * 0.5 * size[1] - 0.5, d]
-            })
-        };
-        let o = [3.0, -2.0, 10.0];
-        let points = [o, [o[0] + 7.0, o[1], o[2]], [o[0], o[1] + 7.0, o[2]], [o[0], o[1], o[2] + 7.0]];
-        let projector = Projector::fit(points, points.map(camera), size).unwrap();
-        for p in [[40.0, 12.0, 300.0], [-5.0, 9.0, -50.0], [0.0, 0.0, 0.0]] {
-            let expected = camera(p).unwrap();
-            let got = projector.project(p).unwrap();
-            assert!((got[0] - expected[0]).abs() < 1e-9 && (got[1] - expected[1]).abs() < 1e-9, "{got:?} {expected:?}");
-        }
-        assert!(projector.project([0.0, 0.0, -150.0]).is_none());
-        let (a, _) = projector.project_segment([0.0, 0.0, -150.0], [0.0, 0.0, 0.0]).unwrap();
-        assert!(a[0].is_finite());
     }
 
     #[test]

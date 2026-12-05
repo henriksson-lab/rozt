@@ -9,6 +9,14 @@ use newvolim_protocol::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The on-top overlay a view session now holds.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopOverlayReceipt {
+    pub revision: u64,
+    pub segments: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelRevisionPath {
@@ -2187,6 +2195,9 @@ declare_route!(DATASET_IMAGE_GROUP, DatasetImageGroup, Get,
 declare_route!(DISPLAY_LAYER_ADD, DisplayLayerAdd, Post,
         "/v1/datasets/{dataset}/layers", path_params = DatasetPath,
         query = NoParameters, body = ImageInstanceAddRequest, response = Vec<LayerChannelSummary>, access = AccessClass::View);
+declare_route!(DISPLAY_TOP_OVERLAY, DisplayTopOverlay, Put,
+        "/v1/datasets/{dataset}/display/top-overlay", path_params = DatasetPath,
+        query = NoParameters, body = TopOverlay, response = TopOverlayReceipt, access = AccessClass::View);
 declare_route!(DISPLAY_LAYERS_STATE, DisplayLayersState, Put,
         "/v1/datasets/{dataset}/layers/state", path_params = DatasetPath,
         query = NoParameters, body = ImageInstanceDisplayStateRequest, response = Vec<LayerChannelSummary>, access = AccessClass::View);

@@ -57,6 +57,12 @@ pub fn project_session_annotation_words(
 ) -> Result<Vec<u32>, String> {
     let mut scratch = AnnotationProjectionScratch::default();
     let mut words = Vec::new();
+    visit_top_overlay(session, size, controls, |record, opacity| {
+        let mut encoded = record.words();
+        encoded[2] |= (((1.0 - opacity) * 255.0).round() as u32) << 24;
+        words.extend(encoded);
+        Ok(())
+    })?;
     visit_projected_annotation_spans(
         session,
         root,
@@ -125,6 +131,31 @@ pub fn palace_annotation_primitives_for_route_into(
     output: &mut Vec<palace_core::gpu::ProjectedAnnotationPrimitive>,
 ) -> Result<(), String> {
     output.clear();
+    // The on-top overlay is declared first: ties at equal ray distance go to the earliest
+    // primitive, and its zero ray distance puts it over every annotation and the volume.
+    visit_top_overlay(session, size, controls, |record, opacity| {
+        let vertex = |index: usize| {
+            let vertex = record.vertices[index];
+            [vertex.pixel[0], vertex.pixel[1], vertex.ray_distance]
+        };
+        let id = u64::from(record.annotation_id);
+        let primitive = match record.kind {
+            newvolim_render::PortableAnnotationPrimitiveKind::Point => {
+                palace_core::gpu::ProjectedAnnotationPrimitive::point(id, record.color_srgb, record.radius, vertex(0))
+            }
+            _ => palace_core::gpu::ProjectedAnnotationPrimitive::segment(
+                id,
+                record.color_srgb,
+                record.radius,
+                vertex(0),
+                vertex(1),
+            ),
+        }
+        .and_then(|primitive| primitive.with_opacity(opacity))
+        .ok_or_else(|| "on-top overlay primitive is not admitted by Palace".to_owned())?;
+        output.push(primitive);
+        Ok(())
+    })?;
     if native_world_graphs
         && session.world_graph_annotations().is_some()
         && !session.has_projected_annotation_fallback()
@@ -834,4 +865,70 @@ pub fn project_authoring_points(session: &LocalSession, size: FrameSize, control
         let depth=(0..3).map(|a|(local[a]-basis.origin[a])*basis.forward[a]).sum::<f32>();
         Some([projection.pixel[0] as f64,projection.pixel[1] as f64,depth as f64])
     }).collect())
+}
+
+
+/// Annotation ID carried by on-top overlay primitives (below the physical-surface ID range).
+pub const TOP_OVERLAY_ANNOTATION_ID: u32 = 0x7fff_fff0;
+
+/// Project the session's on-top overlay with the frame's own camera (the fit annotations use) into
+/// primitives at ray distance zero, so the compositor draws them over the volume and every
+/// annotation. Segments come first, then their end dots; within a kind, declaration order wins
+/// ties, so a client puts the segment it wants on top first. `visitor` receives each primitive and
+/// its opacity.
+pub(crate) fn visit_top_overlay(
+    session: &LocalSession,
+    size: FrameSize,
+    controls: CameraControls,
+    mut visitor: impl FnMut(newvolim_render::PortableAnnotationPrimitive, f32) -> Result<(), String>,
+) -> Result<(), String> {
+    use newvolim_render::{PortableAnnotationPrimitive, PortableAnnotationPrimitiveKind, ProjectedAnnotationVertex};
+    let Some(overlay) = session.top_overlay() else {
+        return Ok(());
+    };
+    let (basis, spacing) = fitted_session_basis(session, controls)?;
+    let projector = FittedAnnotationProjector {
+        calibration: session.portable_level_transform(0).map_err(|e| e.to_string())?,
+        shape: session.summary().voxel_shape_xyz.ok_or("overlay projection needs level-zero shape")?,
+        basis,
+        spacing_zyx: [spacing[2], spacing[1], spacing[0]],
+        size,
+    };
+    let scale = if overlay.reference_width > 0 { size.width as f32 / overlay.reference_width as f32 } else { 1.0 };
+    let on_top = |v: ProjectedAnnotationVertex| ProjectedAnnotationVertex { pixel: v.pixel, ray_distance: 0.0 };
+    let mut ends = Vec::new();
+    for segment in &overlay.segments {
+        let Some((a, b)) = projector.segment_unbounded(segment.a, segment.b) else { continue };
+        let (a, b) = (on_top(a), on_top(b));
+        let color = [segment.rgba[0], segment.rgba[1], segment.rgba[2]];
+        let opacity = f32::from(segment.rgba[3]) / 255.0;
+        visitor(
+            PortableAnnotationPrimitive {
+                kind: PortableAnnotationPrimitiveKind::Segment,
+                annotation_id: TOP_OVERLAY_ANNOTATION_ID,
+                color_srgb: color,
+                radius: (0.5 * segment.width * scale).max(0.5),
+                vertices: [a, b, b],
+            },
+            opacity,
+        )?;
+        if segment.end_radius > 0.0 {
+            for end in [a, b] {
+                ends.push((
+                    PortableAnnotationPrimitive {
+                        kind: PortableAnnotationPrimitiveKind::Point,
+                        annotation_id: TOP_OVERLAY_ANNOTATION_ID,
+                        color_srgb: color,
+                        radius: (segment.end_radius * scale).max(0.5),
+                        vertices: [end; 3],
+                    },
+                    opacity,
+                ));
+            }
+        }
+    }
+    for (primitive, opacity) in ends {
+        visitor(primitive, opacity)?;
+    }
+    Ok(())
 }
