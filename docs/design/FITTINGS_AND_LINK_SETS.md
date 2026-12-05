@@ -148,10 +148,17 @@ current arrangement.
   (`[cut - before, cut + 1 + after)` along the normal, the pane slot's slab): a link inside the slab is drawn
   whole with dots at its ends; a crossing link is drawn over the part inside the slab with a diamond where it leaves.
   The scene is rebuilt when links, placements, the cut or the slab change.
-- **3D view**: the same instanced primitives on a transparent WebGL canvas over the volume. The server camera is a
-  pinhole whose depth `d` and `h*d`, `v*d` (normalised image coordinates) are affine in the world point, so the
-  projection of four points (one request per camera, layout or scene change) recovers it exactly; every
-  endpoint is then projected locally, with segments clipped at a near plane.
+- **3D view**: drawn by the renderer, through the path annotations use. The shown links are handed to the view's
+  server session as an **on-top overlay** (`PUT /v1/datasets/{dataset}/display/top-overlay`, world segments with
+  colour, width and end dots, at most 120 000; `TopOverlay` in `newvolim-protocol`). Every frame projects them with
+  its own camera (`fitted_session_basis`, the projection of annotations and the ray caster) into Palace's projected
+  annotation primitives at ray distance zero; the annotation composite pass, which runs after the volume, therefore
+  draws them over the volume and over every annotation. The volume scene carries the overlay revision
+  (`VolumeScene.topOverlayRevision`), so a changed overlay installs a new scene that captures the new session.
+  This covers the native Palace route (and its progressive refinement), the portable routes and the browser WebGPU
+  renderer (which composites the same server projection). Widths are given in CSS pixels of the 3D view
+  (`referenceWidth`) and scaled to each frame's width, so interactive previews keep the line thickness.
+  Picking in 3D projects the shown links' endpoints with the server's projection for the current view at click time.
 - About 10 000 links per set: world endpoints are computed once per layer or document change; each pane rebuilds
   only its clipped primitive list; drawing is two instanced draw calls.
 
@@ -163,11 +170,17 @@ current arrangement.
 - **Saved**: arrangements users saved; **Save** stores where the images are now as a new arrangement
   (`author: user`, id `user-<ms>`, `metadata.basedOn` = the active arrangement), in the frame of the active
   arrangement so the producer reads it in its own frame.
-- **Links**: colour by category / score / length / set, width by score / length, minimum score, line width, 3D on/off.
-- **Details** panel: link sets and categories (show / hide), the selected link (id with **Copy id**, label, score,
-  category, current length, endpoints, metadata, **Go to**), a list of the shown links sorted by score or by length
-  (longest first: the links the current placement fits worst), and the search questions with a button per
+- **Links**: colour by and width by (dropdowns: category / score / length / link set; same for all / score / length),
+  minimum score, line width, 3D on/off.
+- **Details** (hidden until **Show details**): side-by-side columns over the ribbon width at one bounded height,
+  each scrolling on its own: link sets and categories (show / hide); the selected link (short id with **Copy id**,
+  set, category, score, current length in µm or mm, both ends as piece name plus rounded position, short readable
+  metadata values, **Copy details** when values were left out, **Go to**); the shown links sorted by score or by
+  length (longest first: the links the current placement fits worst); and the search questions with a button per
   alternative that applies its arrangement and a link to the Searches page.
+
+When the ribbon changes height (a details panel, another tab, collapsing) a `ResizeObserver` on the ribbon runs the
+same relayout as a splitter drag, so the 2D panes and the 3D view resize their render targets.
 
 Applying an arrangement or a layout is one placement edit of all moved layers: one undo step, saved through the
 placement endpoint like a gizmo move. The fixed reference image never moves: an arrangement is applied relative to

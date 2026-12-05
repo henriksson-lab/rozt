@@ -192,6 +192,42 @@ pub fn Ribbon() -> impl IntoView {
     let session = expect_context::<Session>();
     let tab = RwSignal::new(RibbonTab::View);
     let collapsed = RwSignal::new(false);
+    // The panes take the space the ribbon leaves. Any change of the ribbon's height (a tab with
+    // another height, a details panel shown or hidden, collapsing) goes through the same relayout
+    // as a splitter drag, so 2D panes and the 3D view resize their targets.
+    let ribbon_node = NodeRef::<leptos::html::Div>::new();
+    {
+        let observed = StoredValue::new_local(None::<(web_sys::ResizeObserver, wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>)>);
+        let last_height = StoredValue::new(-1.0_f64);
+        Effect::new(move |_| {
+            let Some(element) = ribbon_node.get() else { return };
+            if observed.with_value(Option::is_some) {
+                return;
+            }
+            let target: web_sys::Element = element.clone().into();
+            let measured = target.clone();
+            let callback = wasm_bindgen::closure::Closure::<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>::new(
+                move |_entries: js_sys::Array, _observer: web_sys::ResizeObserver| {
+                    let height = measured.get_bounding_client_rect().height().round();
+                    if last_height.get_value() >= 0.0 && last_height.get_value() != height {
+                        session.relayout();
+                    }
+                    last_height.set_value(height);
+                },
+            );
+            if let Ok(observer) = web_sys::ResizeObserver::new(wasm_bindgen::JsCast::unchecked_ref(callback.as_ref())) {
+                observer.observe(&target);
+                observed.set_value(Some((observer, callback)));
+            }
+        });
+        on_cleanup(move || {
+            observed.update_value(|observed| {
+                if let Some((observer, _)) = observed.take() {
+                    observer.disconnect();
+                }
+            });
+        });
+    }
     let marker_selection = expect_context::<super::marker_tools::MarkerSelection>().0;
     let has_markers = move || {
         session.resources.measurements().object_layers().with(|layers| !layers.is_empty())
@@ -263,7 +299,7 @@ pub fn Ribbon() -> impl IntoView {
         }
     };
     view! {
-        <div class="ribbon" class:collapsed=move || collapsed.get()>
+        <div class="ribbon" node_ref=ribbon_node class:collapsed=move || collapsed.get()>
             <div class="ribbon-tabs" role="tablist">
                 <span class="ribbon-global-tools">
                     <button class="ribbon-pan" title="Pan the image (hold Space to pan temporarily)"

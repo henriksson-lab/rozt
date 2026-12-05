@@ -17,13 +17,106 @@ fn encoding_label(e: LinkEncoding) -> &'static str {
         LinkEncoding::Category => "Category",
         LinkEncoding::Score => "Score",
         LinkEncoding::Length => "Length",
-        LinkEncoding::Set => "Set",
-        LinkEncoding::None => "Same",
+        LinkEncoding::Set => "Link set",
+        LinkEncoding::None => "Same for all",
     }
 }
 
-fn format_point(p: [f64; 3]) -> String {
-    format!("{:.1}, {:.1}, {:.1}", p[0], p[1], p[2])
+fn encoding_value(e: LinkEncoding) -> &'static str {
+    match e {
+        LinkEncoding::Category => "category",
+        LinkEncoding::Score => "score",
+        LinkEncoding::Length => "length",
+        LinkEncoding::Set => "set",
+        LinkEncoding::None => "none",
+    }
+}
+
+fn encoding_from(value: &str) -> Option<LinkEncoding> {
+    [LinkEncoding::Category, LinkEncoding::Score, LinkEncoding::Length, LinkEncoding::Set, LinkEncoding::None]
+        .into_iter()
+        .find(|e| encoding_value(*e) == value)
+}
+
+/// Whether the scene unit is micrometres (lengths are then shown in µm or mm).
+fn micrometres(session: Session) -> Option<bool> {
+    let unit = session.resources.workspace().spatial_units.get_untracked()[0].clone()?;
+    Some(matches!(unit.as_str(), "micrometer" | "micrometre" | "um" | "µm"))
+}
+
+/// A length in the scene unit, rounded: µm below a millimetre, mm above.
+fn format_length(session: Session, value: f64) -> String {
+    match micrometres(session) {
+        Some(true) if value.abs() >= 1000.0 => format!("{:.2} mm", value / 1000.0),
+        Some(true) => format!("{value:.0} µm"),
+        _ => format!("{value:.3}"),
+    }
+}
+
+/// A position as rounded coordinates in mm or µm.
+fn format_position(session: Session, p: [f64; 3]) -> String {
+    match micrometres(session) {
+        Some(true) if p.iter().any(|v| v.abs() >= 1000.0) => {
+            format!("{:.2}, {:.2}, {:.2} mm", p[0] / 1000.0, p[1] / 1000.0, p[2] / 1000.0)
+        }
+        Some(true) => format!("{:.0}, {:.0}, {:.0} µm", p[0], p[1], p[2]),
+        _ => format!("{:.2}, {:.2}, {:.2}", p[0], p[1], p[2]),
+    }
+}
+
+/// A number with a sensible amount of digits.
+fn format_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e9 {
+        format!("{v:.0}")
+    } else if v.abs() >= 100.0 {
+        format!("{v:.1}")
+    } else if v.abs() >= 1.0 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
+    }
+}
+
+/// `camelCase` / `snake_case` key as words with a capital first letter.
+fn readable_key(key: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in key.chars().enumerate() {
+        if c == '_' || c == '-' {
+            out.push(' ');
+        } else if c.is_ascii_uppercase() && i > 0 {
+            out.push(' ');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    let mut chars = out.trim().chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Readable key–value rows of free metadata: short scalar values only; long text, hashes, lists and
+/// nested objects are left out (they stay available through "Copy details").
+fn metadata_rows(metadata: &serde_json::Value) -> (Vec<(String, String)>, bool) {
+    use serde_json::Value;
+    let Some(object) = metadata.as_object() else { return (Vec::new(), !metadata.is_null()) };
+    let mut rows = Vec::new();
+    let mut omitted = false;
+    for (key, value) in object {
+        let shown = match value {
+            Value::Bool(b) => Some(if *b { "yes".to_owned() } else { "no".to_owned() }),
+            Value::Number(n) => n.as_f64().map(format_number),
+            Value::String(text) => {
+                let hashlike = text.len() >= 16 && text.chars().all(|c| c.is_ascii_hexdigit() || c == '_' || c == '-');
+                (text.chars().count() <= 32 && !hashlike && !text.starts_with("ds_")).then(|| text.clone())
+            }
+            _ => None,
+        };
+        match shown {
+            Some(text) if rows.len() < 6 => rows.push((readable_key(key), text)),
+            _ => omitted = true,
+        }
+    }
+    (rows, omitted)
 }
 
 #[component]
@@ -33,7 +126,8 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
         return view! { <span class="capability-unavailable">"Fitting is unavailable"</span> }.into_any();
     };
     state.refresh_available();
-    let panel = RwSignal::new(true);
+    // Details start hidden; the ribbon stays one row high until the user asks for them.
+    let panel = RwSignal::new(false);
     let current = Memo::new(move |_| state.attached().with(|a| a.first().cloned()));
     let current_id = move || current.with(|c| c.as_ref().map(|c| c.view.id.clone()));
     let datasets = Memo::new(move |_| {
@@ -60,7 +154,7 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
                         {move || candidates().into_iter().take(6).map(|f| {
                             let id = f.id.clone();
                             let title = if f.title.is_empty() { f.id.clone() } else { f.title.clone() };
-                            view! { <button class="plain-button" title=format!("Attach fitting {} (revision {})", f.id, f.revision)
+                            view! { <button class="plain-button" title="Show this fitting's arrangements and links"
                                 on:click=move |_| state.attach(&id, None)>{title}</button> }
                         }).collect_view()}
                         <button class="plain-button" title="Look for fittings again" on:click=move |_| state.refresh_available()>"↻"</button>
@@ -71,13 +165,18 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
                         let title = doc.as_ref().map(|d| if d.title.is_empty() { d.id.clone() } else { d.title.clone() }).unwrap_or_else(|| id.clone());
                         let revision = doc.as_ref().map(|d| d.revision).unwrap_or_default();
                         view! {
-                            <span class="ribbon-note fitting-title" title=format!("Fitting {id}, revision {revision}")>{title}</span>
+                            <span class="ribbon-note fitting-title" title=format!("Revision {revision}")>{title}</span>
                             {error.map(|e| view! { <span class="error ribbon-note" title=e.clone()>"not loaded"</span> })}
                             <button class="plain-button" title="Load the newest revision" on:click=move |_| state.load(&reload)>"↻"</button>
                             <button class="plain-button" title="Remove the fitting from this view" on:click=move |_| state.detach(&id)>"✕"</button>
                         }.into_any()
                     }
                 }}
+            </RibbonGroup>
+            <RibbonGroup label="Details">
+                <button class="plain-button" aria-expanded=move || panel.get().to_string() on:click=move |_| panel.update(|p| *p = !*p)>
+                    {move || if panel.get() { "Hide details" } else { "Show details" }}</button>
+                {move || state.message().get().map(|m| view! { <span class="ribbon-note" title=m.clone()>{m.clone()}</span> })}
             </RibbonGroup>
             <RibbonGroup label="Arrangements">
                 {move || current.get().and_then(|c| c.doc.clone().map(|doc| (c.view.active_arrangement.clone(), doc))).map(|(active, doc)| {
@@ -91,21 +190,33 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
                             on:click=move |_| state.apply_arrangement(&fitting, &id)>{label}</button> }
                     }).collect_view()
                 })}
-                <button class="plain-button" title="Lay all images out in rows, one row per group (the fitting's member groups, else the name without its last letters)"
-                    disabled=move || session.readonly() on:click=move |_| state.lay_out(true)>"Rows"</button>
-                <button class="plain-button" title="Lay all images out on a grid in name order"
-                    disabled=move || session.readonly() on:click=move |_| state.lay_out(false)>"Grid"</button>
+                <select class="compact-select fitting-layout" aria-label="Lay out the images" title="Lay all images out for an overview (one undo step)"
+                    disabled=move || session.readonly()
+                    on:change=move |ev| {
+                        let value = event_target_value(&ev);
+                        let select = event_target::<web_sys::HtmlSelectElement>(&ev);
+                        select.set_value("");
+                        match value.as_str() {
+                            "rows" => state.lay_out(true),
+                            "grid" => state.lay_out(false),
+                            _ => {}
+                        }
+                    }>
+                    <option value="" selected>"Lay out…"</option>
+                    <option value="rows">"In rows by group"</option>
+                    <option value="grid">"On a grid by name"</option>
+                </select>
             </RibbonGroup>
             <Show when=move || current.with(|c| c.as_ref().is_some_and(|c| c.doc.is_some()))>
             <RibbonGroup label="Saved">
                 {move || current.get().and_then(|c| c.doc.clone().map(|doc| (c.view.active_arrangement.clone(), doc))).map(|(active, doc)| {
                     let fitting = doc.id.clone();
-                    doc.arrangements.iter().filter(|a| a.author == Author::User).rev().take(5).cloned().collect::<Vec<_>>().into_iter().map(|a| {
+                    doc.arrangements.iter().filter(|a| a.author == Author::User).rev().take(3).cloned().collect::<Vec<_>>().into_iter().map(|a| {
                         let (fitting, id) = (fitting.clone(), a.id.clone());
                         let is_active = active.as_deref() == Some(a.id.as_str());
                         let label = if a.label.is_empty() { a.id.clone() } else { a.label.clone() };
-                        let title = format!("Place the images as saved in \"{label}\" ({})", a.id);
-                        view! { <button class="plain-button" class:active=is_active title=title
+                        let title = format!("Place the images as saved in \"{label}\"");
+                        view! { <button class="plain-button fitting-saved" class:active=is_active title=title
                             disabled=move || session.readonly() on:click=move |_| state.apply_arrangement(&fitting, &id)>{label}</button> }
                     }).collect_view()
                 })}
@@ -120,14 +231,9 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
                     }>"Save"</button>
             </RibbonGroup>
             <RibbonGroup label="Links">
-                <LinkStyleControls state=state/>
+                <div class="fitting-links"><LinkStyleControls state=state/></div>
             </RibbonGroup>
             </Show>
-            <RibbonGroup label="Details">
-                <button class="plain-button" aria-expanded=move || panel.get().to_string() on:click=move |_| panel.update(|p| *p = !*p)>
-                    {move || if panel.get() { "Hide details" } else { "Show details" }}</button>
-                {move || state.message().get().map(|m| view! { <span class="ribbon-note" title=m.clone()>{m.clone()}</span> })}
-            </RibbonGroup>
           </div>
           <Show when=move || panel.get() && current.with(|c| c.as_ref().is_some_and(|c| c.doc.is_some()))>
             <div class="fitting-panel">
@@ -151,28 +257,33 @@ fn LinkStyleControls(state: FittingState) -> impl IntoView {
             state.update_view(&id, |v| f(&mut v.style));
         }
     };
-    let choices = move |current: Option<LinkEncoding>, options: &'static [LinkEncoding], colour: bool| {
-        options
-            .iter()
-            .map(|&e| {
-                view! { <button class="plain-button fitting-choice" class:active=current == Some(e)
-                    title=if colour { format!("Colour links by {}", encoding_label(e).to_lowercase()) } else { format!("Width by {}", encoding_label(e).to_lowercase()) }
-                    on:click=move |_| edit(Box::new(move |s| if colour { s.color_by = e } else { s.width_by = e }))>{encoding_label(e)}</button> }
-            })
-            .collect_view()
+    let select = move |colour: bool, options: &'static [LinkEncoding]| {
+        view! {
+            <select class="compact-select" aria-label=if colour { "Colour links by" } else { "Link width by" }
+                title=if colour { "What the link colour shows" } else { "What the link width shows" }
+                on:change=move |ev| {
+                    if let Some(e) = encoding_from(&event_target_value(&ev)) {
+                        edit(Box::new(move |s| if colour { s.color_by = e } else { s.width_by = e }));
+                    }
+                }>
+                {options.iter().map(|&e| view! {
+                    <option value=encoding_value(e)
+                        prop:selected=move || style().is_some_and(|s| if colour { s.color_by == e } else { s.width_by == e })>
+                        {encoding_label(e)}</option>
+                }).collect_view()}
+            </select>
+        }
     };
     view! {
-        <span class="ribbon-note">"Colour"</span>
-        {move || choices(style().map(|s| s.color_by), &[LinkEncoding::Category, LinkEncoding::Score, LinkEncoding::Length, LinkEncoding::Set], true)}
-        <span class="ribbon-note">"Width"</span>
-        {move || choices(style().map(|s| s.width_by), &[LinkEncoding::None, LinkEncoding::Score, LinkEncoding::Length], false)}
+        <label class="ribbon-number">"Colour"{select(true, &[LinkEncoding::Category, LinkEncoding::Score, LinkEncoding::Length, LinkEncoding::Set])}</label>
+        <label class="ribbon-number">"Width"{select(false, &[LinkEncoding::None, LinkEncoding::Score, LinkEncoding::Length])}</label>
         <label class="ribbon-number" title="Hide links whose score is below this (links without a score stay); empty shows all">"Min score"
             <input type="number" step="0.05" prop:value=move || style().and_then(|s| s.min_score).map(|v| v.to_string()).unwrap_or_default()
                 on:change=move |ev| {
                     let value = event_target_value(&ev).trim().parse::<f64>().ok().filter(|v| v.is_finite());
                     edit(Box::new(move |s| s.min_score = value));
                 }/></label>
-        <label class="ribbon-number" title="Line width in pixels">"Width"
+        <label class="ribbon-number" title="Line width in pixels">"Line"
             <input type="number" min="0.5" max="12" step="0.5" prop:value=move || style().map(|s| s.width.to_string()).unwrap_or_default()
                 on:change=move |ev| {
                     if let Some(value) = event_target_value(&ev).trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
@@ -201,7 +312,7 @@ fn LinkSetsPanel(state: FittingState) -> impl IntoView {
                     let all_ids: Vec<String> = doc.link_sets.iter().map(|s| s.id.clone()).collect();
                     view! {
                         <div class="fitting-set">
-                            <label class="ribbon-check" title=format!("Link set {}", set.id)>
+                            <label class="ribbon-check">
                                 <input type="checkbox" prop:checked=shown on:change=move |ev| {
                                     let on = event_target_checked(&ev);
                                     let (set, ids) = (s1.clone(), all_ids.clone());
@@ -261,25 +372,59 @@ fn LinkSetsPanel(state: FittingState) -> impl IntoView {
 /// The selected link: id (copyable), score, category, live length, endpoints and metadata.
 #[component]
 fn SelectedLinkPanel(state: FittingState) -> impl IntoView {
+    let session = expect_context::<Session>();
     let details = move || {
         let selected = state.selected().get()?;
         let _ = state.worlds.get();
+        let layers = session.resources.workspace().layers.get();
         let (doc, s, l) = state.resolve(&selected)?;
         let set = &doc.link_sets[s];
         let link = set.links[l].clone();
         let f = state.attached().with_untracked(|a| a.iter().position(|a| a.view.id == doc.id))?;
         let world = state.worlds.with_untracked(|w| w.get(f)?.get(s)?.get(l).copied().flatten());
-        let member = |id: &str| doc.member(id).map(|m| m.label.clone().unwrap_or_else(|| m.dataset_id.clone())).unwrap_or_else(|| id.to_owned());
-        Some((selected, set.label.clone(), set.score_label.clone(), link.clone(), world, member(&link.a.member), member(&link.b.member)))
+        let resolved = model::resolve_members(&doc, &layers);
+        // Piece name (the member's label, else its layer's name, else its short id) and the endpoint's
+        // position in that piece's own frame, rounded.
+        let end = |end: &newvolim_fitting::Endpoint| {
+            let index = doc.members.iter().position(|m| m.id == end.member);
+            let member = index.map(|i| &doc.members[i]);
+            let layer = index.and_then(|i| resolved[i]).map(|i| &layers[i]);
+            let name = member
+                .and_then(|m| m.label.clone())
+                .or_else(|| layer.map(|l| l.name.clone()).filter(|n| !n.trim().is_empty()))
+                .unwrap_or_else(|| end.member.clone());
+            let position = match (set.frame, layer) {
+                (newvolim_fitting::LinkFrame::Physical, _) => format_position(session, end.point),
+                (newvolim_fitting::LinkFrame::Voxel, Some(layer)) => {
+                    let t = layer.source_transform;
+                    format_position(session, std::array::from_fn(|d| t.translation[d] + end.point[d] * t.scale[d]))
+                }
+                (newvolim_fitting::LinkFrame::Voxel, None) => {
+                    format!("voxel {:.0}, {:.0}, {:.0}", end.point[0], end.point[1], end.point[2])
+                }
+            };
+            (name, position)
+        };
+        let (a, b) = (end(&link.a), end(&link.b));
+        let set_name = if set.label.is_empty() { set.id.clone() } else { set.label.clone() };
+        let category = set
+            .categories
+            .iter()
+            .find(|c| c.id == link.category)
+            .and_then(|c| c.label.clone())
+            .unwrap_or_else(|| link.category.clone());
+        Some((selected, set_name, set.score_label.clone(), category, link, world, a, b))
     };
     view! {
         <div class="fitting-section fitting-selected">
             <div class="fitting-heading">"Selected link"</div>
             {move || match details() {
                 None => view! { <span class="hint">"Click a link in a 2D or 3D view."</span> }.into_any(),
-                Some((reference, set_label, score_label, link, world, a_name, b_name)) => {
+                Some((reference, set_name, score_label, category, link, world, a, b)) => {
                     let copy_id = link.id.clone();
+                    let details_text = serde_json::to_string_pretty(&link).unwrap_or_default();
                     let jump = reference.clone();
+                    let (rows, omitted) = metadata_rows(&link.metadata);
                     view! {
                         <div class="fitting-link-id">
                             <strong>{link.id.clone()}</strong>
@@ -292,17 +437,24 @@ fn SelectedLinkPanel(state: FittingState) -> impl IntoView {
                             <button class="plain-button" title="Centre the views on this link" on:click=move |_| state.jump_to(&jump)>"Go to"</button>
                             <button class="plain-button" title="Clear the selection" on:click=move |_| state.select(None)>"✕"</button>
                         </div>
-                        {link.label.clone().map(|l| view! { <div>{l}</div> })}
                         <table class="fitting-props">
-                            <tr><th>"Set"</th><td>{if set_label.is_empty() { reference.set.clone() } else { set_label }}</td></tr>
-                            <tr><th>{score_label.unwrap_or_else(|| "Score".into())}</th><td>{link.score.map(|s| format!("{s:.4}")).unwrap_or_else(|| "–".into())}</td></tr>
-                            <tr><th>"Category"</th><td>{link.category.clone()}</td></tr>
-                            <tr><th>"Length"</th><td>{world.map(|w| format!("{:.2}", w.length)).unwrap_or_else(|| "a layer is hidden or not loaded".into())}</td></tr>
-                            <tr><th>"A"</th><td>{format!("{a_name}: {}", format_point(link.a.point))}</td></tr>
-                            <tr><th>"B"</th><td>{format!("{b_name}: {}", format_point(link.b.point))}</td></tr>
+                            <tr><th>"Set"</th><td>{set_name}</td></tr>
+                            {(!category.is_empty()).then(|| view! { <tr><th>"Category"</th><td>{category.clone()}</td></tr> })}
+                            {link.score.map(|score| view! {
+                                <tr><th>{score_label.clone().unwrap_or_else(|| "Score".into())}</th><td>{format_number(score)}</td></tr>
+                            })}
+                            <tr><th>"Length"</th><td>{world.map(|w| format_length(session, w.length)).unwrap_or_else(|| "a piece is hidden".into())}</td></tr>
+                            <tr><th>"From"</th><td>{format!("{} · {}", a.0, a.1)}</td></tr>
+                            <tr><th>"To"</th><td>{format!("{} · {}", b.0, b.1)}</td></tr>
+                            {rows.into_iter().map(|(key, value)| view! { <tr><th>{key}</th><td>{value}</td></tr> }).collect_view()}
                         </table>
-                        {(!link.metadata.is_null()).then(|| view! {
-                            <pre class="fitting-metadata">{serde_json::to_string_pretty(&link.metadata).unwrap_or_default()}</pre>
+                        {omitted.then(|| view! {
+                            <button class="plain-button" title="Copy everything known about this link (for the agent conversation)" on:click=move |_| {
+                                let text = details_text.clone();
+                                leptos::task::spawn_local(async move {
+                                    let _ = crate::app::services::browser_clipboard::write_browser_clipboard(&text).await;
+                                });
+                            }>"Copy details"</button>
                         })}
                     }.into_any()
                 }
@@ -314,6 +466,7 @@ fn SelectedLinkPanel(state: FittingState) -> impl IntoView {
 /// Shown links sorted by score or by current length; a click selects and centres on one.
 #[component]
 fn LinkListPanel(state: FittingState) -> impl IntoView {
+    let session = expect_context::<Session>();
     let by_length = RwSignal::new(false);
     let rows = move || {
         let drawn = state.drawn.get();
@@ -340,7 +493,7 @@ fn LinkListPanel(state: FittingState) -> impl IntoView {
     };
     view! {
         <div class="fitting-section fitting-list">
-            <div class="fitting-heading">"Links "
+            <div class="fitting-heading">"Links"
                 <button class="plain-button fitting-choice" class:active=move || !by_length.get() title="Highest score first" on:click=move |_| by_length.set(false)>"by score"</button>
                 <button class="plain-button fitting-choice" class:active=move || by_length.get() title="Longest first: the links the current placement fits worst" on:click=move |_| by_length.set(true)>"by length"</button>
             </div>
@@ -357,8 +510,8 @@ fn LinkListPanel(state: FittingState) -> impl IntoView {
                                 view! {
                                     <tr class="fitting-row" class:selected=is_selected on:click=move |_| { state.select(Some(pick.clone())); state.jump_to(&pick); }>
                                         <td>{link.link.clone()}</td>
-                                        <td>{score.map(|s| format!("{s:.3}")).unwrap_or_else(|| "–".into())}</td>
-                                        <td>{format!("{length:.1}")}</td>
+                                        <td>{score.map(format_number).unwrap_or_else(|| "–".into())}</td>
+                                        <td>{format_length(session, length)}</td>
                                     </tr>
                                 }
                             }).collect_view()}
@@ -390,7 +543,7 @@ fn QuestionsPanel(state: FittingState) -> impl IntoView {
                     {doc.questions.iter().map(|q| {
                         let info = known.iter().find(|k| k.id == q.question);
                         let title = info.map(|i| i.title.clone()).unwrap_or_else(|| q.question.clone());
-                        let status = info.map(|i| format!("{:?}", i.status).to_lowercase()).unwrap_or_default();
+                        let status = info.map(|i| i.status.label().to_owned()).unwrap_or_default();
                         let whole = q.arrangement.clone().map(|arrangement| {
                             let fitting = fitting.clone();
                             view! { <button class="plain-button" disabled=move || session.readonly() title="Show the situation of this question"
@@ -404,7 +557,7 @@ fn QuestionsPanel(state: FittingState) -> impl IntoView {
                                 {q.alternatives.iter().map(|alt| {
                                     let label = info.and_then(|i| i.alternatives.iter().find(|a| a.id == alt.alternative)).map(|a| a.label.clone()).unwrap_or_else(|| alt.alternative.clone());
                                     let (fitting, arrangement) = (fitting.clone(), alt.arrangement.clone());
-                                    view! { <button class="plain-button" disabled=move || session.readonly() title=format!("Place the images as in alternative {} (arrangement {})", alt.alternative, alt.arrangement)
+                                    view! { <button class="plain-button" disabled=move || session.readonly() title="Place the images as in this alternative"
                                         on:click=move |_| state.apply_arrangement(&fitting, &arrangement)>{label}</button> }
                                 }).collect_view()}
                             </div>
