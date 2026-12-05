@@ -86,7 +86,7 @@ pub mod annotations {
         InstanceAnnotationSources, LabelValueQuery, LabelsCreate, LabelsPaint, LabelsRawPlaneTile,
         LabelsReview, LabelsReviewEdit, LabelsReviewItem, LabelsSurfacePaint, LabelsValue,
         LandmarksSurfacePick, ObjectExport, ObjectGateEvaluate, ObjectGatePlot,
-        ObjectReviewFromGate, ObjectsItem, ObjectsMarkers3d, ObjectsQuery, ObjectsReview,
+        ObjectCategories, ObjectReviewFromGate, ObjectsItem, ObjectsMarkers3d, ObjectsQuery, ObjectsReview,
         ObjectsReviewEdit, ObjectsRow, PhysicalObjectDisplayEdit, PhysicalObjectDocument,
         PhysicalObjectsClear, PhysicalObjectsDelete, PhysicalObjectsDisplay, PhysicalObjectsImport,
         PhysicalObjectsList, RegionQuery, SceneObjectHit, SceneObjectPickRequest,

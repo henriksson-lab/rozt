@@ -227,6 +227,8 @@ impl Session {
                         gate.all.extend(current.gate.all.clone());
                     }
                 }
+                gate.all.extend(layer.gene_category_clause());
+                gate.all.extend(layer.marker_category_clause());
                 ObjectOverlayRequest {
                     t: layer
                         .summary

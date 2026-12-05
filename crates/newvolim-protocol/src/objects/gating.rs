@@ -69,6 +69,17 @@ pub enum GateClause {
     Polygon { polygon: PolygonGate },
     Frame { frame: FrameGate },
     Track { track: TrackGate },
+    Categories { categories: CategoryGate },
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryGate {
+    pub column: String,
+    #[serde(default, deserialize_with = "crate::render::wire::deserialize_gate_categories")]
+    pub excluded: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::render::wire::deserialize_included_categories")]
+    pub included: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]

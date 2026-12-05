@@ -76,7 +76,7 @@ use crate::{
         },
         proofreading::routes::{
             create_dataset_label, dataset_label_review, dataset_label_review_item,
-            dataset_object_item, dataset_object_review, dataset_object_row, dataset_segment_info,
+            dataset_object_categories, dataset_object_item, dataset_object_review, dataset_object_row, dataset_segment_info,
             dataset_segment_map, detach_dataset_fragment, merge_dataset_segments,
             mutate_dataset_label_review, mutate_dataset_object_review, paint_dataset_label,
             paint_dataset_surface_label, redo_dataset_segment_map, split_dataset_segment,
@@ -1142,6 +1142,7 @@ pub(super) fn app_router(
                 .zstd(true)
                 .quality(CompressionLevel::Fastest),
         )
+        .bound_json_route::<endpoints::ObjectCategories, _, _>(dataset_object_categories)
         .bound_json_route::<endpoints::ObjectsRow, _, _>(dataset_object_row)
         .bound_json_route::<endpoints::TrackingTrack, _, _>(dataset_tracking_track)
         .bound_json_route::<endpoints::TrackingLineage, _, _>(dataset_tracking_lineage)

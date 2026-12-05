@@ -31,6 +31,9 @@ pub(in crate::app) fn object_point_matches_gate(
         GateClause::Polygon { polygon } => value(&polygon.x)
             .zip(value(&polygon.y))
             .is_some_and(|point| point_in_polygon([point.0, point.1], &polygon.vertices)),
+        GateClause::Categories { categories } => value(&categories.column)
+            .filter(|&number| number >= 0.0 && number < u64::MAX as f64 && number.fract() == 0.0)
+            .is_none_or(|number| !categories.excluded.contains(&(number as u64))),
         GateClause::Frame { .. } | GateClause::Track { .. } => true,
     })
 }

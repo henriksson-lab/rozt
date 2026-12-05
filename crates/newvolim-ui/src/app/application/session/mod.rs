@@ -983,7 +983,7 @@ impl Session {
     pub(in crate::app) fn dispatch_feature(self, command: FeatureCommand) {
         self.feature_effects.dispatch(
             command,
-            Callback::new(move |effects| self.execute_feature_effects(effects)),
+            move |effects| self.execute_feature_effects(effects),
         );
     }
 
@@ -996,7 +996,16 @@ impl Session {
     }
 
     pub(in crate::app) fn dispatch_object(self, command: ObjectCommand) {
+        let reload = match &command {
+            ObjectCommand::SetMarkerFilter { layer, .. }
+            | ObjectCommand::SetGeneGroupVisible { layer, .. }
+            | ObjectCommand::ShowAllGeneGroups { layer } => Some(layer.as_str().to_owned()),
+            _ => None,
+        };
         self.dispatch_feature(FeatureCommand::Object(command));
+        if let Some(name) = reload {
+            self.refresh_object_layer_planes(name);
+        }
     }
 
     pub(in crate::app) fn dispatch_measurement(self, command: MeasurementPresentationCommand) {

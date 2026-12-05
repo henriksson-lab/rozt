@@ -235,6 +235,16 @@ impl FeatureManifestController {
                                         .iter()
                                         .position(|column| column.name == set.track_column)
                                 });
+                            let color_by = track_column.or_else(|| {
+                                (!summary.gene_groups.is_empty())
+                                    .then(|| {
+                                        summary
+                                            .columns
+                                            .iter()
+                                            .position(|column| column.name == "gene_id")
+                                    })
+                                    .flatten()
+                            });
                             ObjectUiState {
                                 id: LayerId::new(summary.name.clone()),
                                 summary,
@@ -250,10 +260,13 @@ impl FeatureManifestController {
                                 opacity: 0.9,
                                 size: 7.0,
                                 slab: 8.0,
-                                color_by: track_column,
-                                categorical: track_column.is_some(),
+                                color_by,
+                                categorical: color_by.is_some(),
                                 size_by,
                                 filters,
+                                marker_filter: None,
+                                shape_by: None,
+                                hidden_gene_groups: Default::default(),
                                 isolate_selected_3d: false,
                                 display_mode: ObjectDisplayMode::All,
                             }

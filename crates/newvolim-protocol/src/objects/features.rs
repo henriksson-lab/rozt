@@ -88,6 +88,8 @@ pub struct ObjectSummary {
     pub count: u64,
     pub has_z: bool,
     pub columns: Vec<ObjectColumn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gene_groups: Vec<GeneGroup>,
     pub identity_column: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_domain: Option<DomainId>,
@@ -95,6 +97,34 @@ pub struct ObjectSummary {
     pub time_column: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timepoints: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct CategorySearch {
+    pub field: String,
+    #[serde(default)]
+    pub search: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CategoryValue {
+    pub value: String,
+    pub count: u64,
+}
+
+impl ObjectColumn {
+    pub fn supports_categories(&self) -> bool {
+        !self.numeric || self.name == "id" || self.name.ends_with("_id")
+            || self.name.ends_with("ID") || matches!(self.name.as_str(), "cluster" | "cell_type")
+    }
+}
+
+/// Counts of spots in an object table grouped by numeric gene ID.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GeneGroup {
+    pub id: u64,
+    pub name: String,
+    pub count: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

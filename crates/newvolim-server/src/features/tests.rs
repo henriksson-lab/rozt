@@ -2087,6 +2087,104 @@ fn overlay(name: &str) -> ObjectOverlayRequest {
 }
 
 #[test]
+fn iss_gene_groups_filter_object_queries_and_markers() {
+    let root = fixture();
+    let spots = root.path().join("tables/iss_spots");
+    fs::create_dir_all(&spots).unwrap();
+    fs::write(
+        spots.join("table.csv"),
+        concat!(
+            "detection_id,x,y,gene_id,gene,confidence\n",
+            "1,1,1,0,Unassigned,0.2\n",
+            "2,2,1,7,Gad1,0.3\n",
+            "3,3,1,7,Gad1,0.4\n",
+            "4,4,1,13,Snap25,0.9\n",
+            "5,5,1,,Unknown,0.8\n",
+        ),
+    )
+    .unwrap();
+    let store = FeatureStore::default();
+    let dataset = store.reviews().dataset(root.path()).unwrap();
+    let table = super::review::ReviewFeatures::table(&dataset, "iss_spots").unwrap();
+    let summary = serde_json::to_value(table.summary()).unwrap();
+    assert_eq!(
+        summary["geneGroups"],
+        serde_json::json!([
+            {"id":0,"name":"Unassigned","count":1},
+            {"id":7,"name":"Gad1","count":2},
+            {"id":13,"name":"Snap25","count":1},
+        ])
+    );
+    let categories = store.tracking().object_categories(root.path(), "iss_spots",
+        newvolim_protocol::CategorySearch { field: "gene".into(), search: "GAD".into() }).unwrap();
+    assert_eq!(categories, vec![newvolim_protocol::CategoryValue { value: "Gad1".into(), count: 2 }]);
+    let include: GateDefinition = serde_json::from_value(serde_json::json!({
+        "all":[{"categories":{"column":"gene","included":["Gad1","Unknown"]}}]
+    })).unwrap();
+    let mut included = overlay("iss_spots");
+    included.gate = Some(include);
+    included.color_by = Some(table.columns.iter().position(|(name, _)| name == "gene").unwrap() as u32);
+    included.categorical = true;
+    let points = store.tracking().query_objects_filtered(root.path(), "iss_spots", included.bounds,
+        100, false, included.gate.as_ref(), true, None).unwrap();
+    assert_eq!(points.total, 3);
+    let gene = included.color_by.unwrap() as usize;
+    assert!(points.points.iter().all(|point| point.values[gene].is_some()));
+    let rendered = store.overlays().object_markers(root.path(), &[included], [1.0; 3], 100).unwrap();
+    assert_eq!(rendered.layers[0].total, 3);
+
+    let cells = super::review::ReviewFeatures::table(&dataset, "cells").unwrap();
+    assert!(serde_json::to_value(cells.summary())
+        .unwrap()
+        .get("geneGroups")
+        .is_none());
+    let gate: GateDefinition = serde_json::from_value(serde_json::json!({
+        "all":[{"categories":{"column":"gene_id","excluded":[0,7]}}]
+    }))
+    .unwrap();
+
+    let mut request = overlay("iss_spots");
+    let result = store
+        .tracking()
+        .query_objects_filtered(
+            root.path(),
+            "iss_spots",
+            request.bounds,
+            100,
+            false,
+            Some(&gate),
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(result.total, 2);
+    assert!(result.points.iter().all(|point| point.x >= 4.0));
+
+    request.gate = Some(gate.clone());
+    let markers = store
+        .overlays()
+        .object_markers(root.path(), &[request], [1.0; 3], 100)
+        .unwrap();
+    assert_eq!(markers.layers[0].total, 2);
+    assert_eq!(markers.points.len(), 2);
+    assert!(markers
+        .points
+        .iter()
+        .all(|point| point.position_zyx[2] >= 4.0));
+
+    let mut gate = gate;
+    gate.all.push(GateClause::Range {
+        range: newvolim_protocol::RangeGate {
+            column: "confidence".into(),
+            min: 0.85,
+            max: 1.0,
+        },
+    });
+    let mask = super::review::ReviewFeatures::gate_mask(table, &gate).unwrap();
+    assert_eq!(mask, vec![false, false, false, true, false]);
+}
+
+#[test]
 fn object_markers_cover_the_table_and_decimate_deterministically_to_the_budget() {
     let root = marker_fixture(3_000);
     let store = FeatureStore::default();

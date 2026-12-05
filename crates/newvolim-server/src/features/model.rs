@@ -6,7 +6,7 @@ use std::{
 };
 
 use newvolim_protocol::{
-    FeatureMetadata, GateDefinition, MeasurementSummary, ObjectColumn, ObjectSummary,
+    FeatureMetadata, GateDefinition, GeneGroup, MeasurementSummary, ObjectColumn, ObjectSummary,
 };
 use ngff_label_map::{DomainId, IdentityGraph, ScopedId, ScopedRelation};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,25 @@ pub(super) enum ColumnValues {
 }
 
 impl ColumnValues {
+    pub(super) fn category(&self, row: usize) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Self::Text(values) => values.get(row).map(String::as_str).filter(|s| !s.is_empty()).map(std::borrow::Cow::Borrowed),
+            Self::Number(values) => values.get(row).filter(|v| v.is_finite()).map(|v| std::borrow::Cow::Owned(v.to_string())),
+        }
+    }
+
+    pub(super) fn marker_value(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::Number(values) => values.get(row).copied().filter(|v| v.is_finite()),
+            Self::Text(_) => self.category(row).map(|value| {
+                let hash = value.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+                });
+                (hash & ((1 << 53) - 1)) as f64
+            }),
+        }
+    }
+
     pub(super) fn as_numbers(&self) -> Option<&[f64]> {
         match self {
             Self::Number(values) => Some(values),
@@ -273,12 +292,49 @@ impl ObjectTable {
         ])
     }
 
+    fn gene_groups(&self) -> Vec<GeneGroup> {
+        let find_column = |name| {
+            self.columns
+                .iter()
+                .find_map(|(column, values)| (column == name).then_some(values))
+        };
+        let (Some(ColumnValues::Number(ids)), Some(ColumnValues::Text(names))) =
+            (find_column("gene_id"), find_column("gene"))
+        else {
+            return Vec::new();
+        };
+        let mut groups = BTreeMap::<u64, (Option<&str>, bool, u64)>::new();
+        for (&id, name) in ids.iter().zip(names) {
+            let Some(id) = category_id(id) else {
+                continue;
+            };
+            let (label, conflicting, count) = groups.entry(id).or_default();
+            let name = name.trim();
+            if !name.is_empty() {
+                *conflicting |= *label.get_or_insert(name) != name;
+            }
+            *count += 1;
+        }
+        groups
+            .into_iter()
+            .map(|(id, (label, conflicting, count))| GeneGroup {
+                id,
+                name: match (label, conflicting) {
+                    (Some(name), false) => name.to_owned(),
+                    _ => id.to_string(),
+                },
+                count,
+            })
+            .collect()
+    }
+
     pub(super) fn summary(&self) -> ObjectSummary {
         ObjectSummary {
             name: self.name.clone(),
             content_revision: String::new(),
             count: self.positions.len() as u64,
             has_z: self.has_z,
+            gene_groups: self.gene_groups(),
             identity_column: self.identity_column.clone(),
             identity_domain: self
                 .ids
@@ -316,6 +372,15 @@ impl ObjectTable {
                 })
                 .collect(),
         }
+    }
+}
+
+/// Object-table numbers pass through f64 and browser JSON numbers.
+pub(super) fn category_id(value: f64) -> Option<u64> {
+    if (0.0..=9_007_199_254_740_991.0).contains(&value) && value.fract() == 0.0 {
+        Some(value as u64)
+    } else {
+        None
     }
 }
 

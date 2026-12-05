@@ -123,6 +123,17 @@ impl ProofreadingService {
             .map_err(|_| ProofreadingError::task_failed(task))
     }
 
+    pub(super) async fn object_categories(
+        &self,
+        root: PathBuf,
+        objects: String,
+        query: newvolim_protocol::CategorySearch,
+    ) -> Result<Vec<newvolim_protocol::CategoryValue>, ProofreadingError> {
+        self.run("category search", move |features| {
+            features.tracking().object_categories(&root, &objects, query)
+        }).await?.map_err(ProofreadingError::invalid)
+    }
+
     pub(super) async fn inspect_object(
         &self,
         root: PathBuf,

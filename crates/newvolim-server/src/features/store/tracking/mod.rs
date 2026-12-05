@@ -263,6 +263,32 @@ fn validate_feature_name(name: &str) -> Result<(), String> {
 }
 
 impl TrackingFeatures {
+    pub fn object_categories(&self, root: &Path, name: &str, query: newvolim_protocol::CategorySearch)
+        -> Result<Vec<newvolim_protocol::CategoryValue>, String>
+    {
+        const LIMIT: usize = 40;
+        let data = self.catalog.dataset(root)?;
+        let table = data.objects.iter().find(|table| table.name == name).ok_or("unknown object table")?;
+        let review = self.reviews.review(root, table)?;
+        let values = table.columns.iter().find(|(name, _)| *name == query.field).map(|(_, values)| values)
+            .ok_or("unknown marker field")?;
+        let term = query.search.trim().to_lowercase();
+        let mut counts = BTreeMap::<String, u64>::new();
+        for row in 0..table.positions.len() {
+            let Some(value) = values.category(row) else { continue };
+            if !value.to_lowercase().contains(&term) || logical_review_flags(table, &review, row).1 {
+                continue;
+            }
+            if let Some(count) = counts.get_mut(value.as_ref()) {
+                *count += 1;
+            } else if counts.len() < LIMIT || counts.last_key_value().is_some_and(|(last, _)| value.as_ref() < last.as_str()) {
+                counts.insert(value.into_owned(), 1);
+                if counts.len() > LIMIT { counts.pop_last(); }
+            }
+        }
+        Ok(counts.into_iter().map(|(value, count)| newvolim_protocol::CategoryValue { value, count }).collect())
+    }
+
     #[cfg(test)]
     pub fn query_objects(
         &self,
@@ -317,10 +343,7 @@ impl TrackingFeatures {
                     table
                         .columns
                         .iter()
-                        .map(|(_, values)| match values {
-                            ColumnValues::Number(v) => v[row].is_finite().then_some(v[row]),
-                            ColumnValues::Text(_) => None,
-                        })
+                        .map(|(_, values)| values.marker_value(row))
                         .collect()
                 } else {
                     Vec::new()

@@ -265,7 +265,11 @@ pub(in crate::app) fn build_plane_overlay_scene(
                 position: [coordinates[h_axis] as f32, coordinates[v_axis] as f32],
                 radius_pixels: (layer.size * 0.5) as f32,
                 rgba: rgba(color, alpha),
-                shape: OverlayPointShape::Circle,
+                shape: layer.shape_by.and_then(|column| point.values.get(column).copied().flatten())
+                    .map_or(OverlayPointShape::Circle, |value| {
+                        [OverlayPointShape::Circle, OverlayPointShape::Diamond, OverlayPointShape::Square]
+                            [(value as u64 % 3) as usize]
+                    }),
                 layer: Some(layer_index),
                 flags,
             });

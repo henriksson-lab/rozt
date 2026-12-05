@@ -33,6 +33,15 @@ fn service(state: &DatasetProofreadingRouteState) -> ProofreadingService {
     ProofreadingService::new(state.features.clone(), state.dataset_changes.clone())
 }
 
+pub(crate) async fn dataset_object_categories(
+    State(state): State<DatasetProofreadingRouteState>,
+    AxumPath((dataset, objects)): AxumPath<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<features::CategorySearch>,
+) -> Result<Json<Vec<features::CategoryValue>>, CanonicalApiError> {
+    let root = state.resolver.resolve_features(&dataset)?;
+    service(&state).object_categories(root, objects, query).await.map(Json).map_err(application_error)
+}
+
 pub(crate) async fn dataset_object_row(
     State(state): State<DatasetProofreadingRouteState>,
     AxumPath((dataset, objects, row)): AxumPath<(String, String, usize)>,

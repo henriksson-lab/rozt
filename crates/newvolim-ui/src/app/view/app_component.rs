@@ -178,6 +178,7 @@ fn DatasetPage() -> impl IntoView {
 #[component]
 fn DatasetWorkspaceInstance() -> impl IntoView {
     let session = expect_context::<Session>();
+    provide_context(super::marker_tools::MarkerSelection(RwSignal::new(None)));
     view! {
         <div class="app-container" class:probing=move || !session.resources.runtime().layout_ready().get()>
             <ViewerShell/>

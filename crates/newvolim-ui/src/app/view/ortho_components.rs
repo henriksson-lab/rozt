@@ -9,7 +9,7 @@ use crate::app::features::annotations::vessel_tracing;
 use crate::app::features::labels::proofread;
 use crate::app::features::measurements::gating_view::axis_slider;
 use crate::app::features::measurements::object_ui_state::object_supports_cut;
-use crate::app::features::measurements::object_ui_state::ObjectContextMenu;
+use crate::app::features::measurements::object_ui_state::{MarkerHit, ObjectContextMenu};
 use crate::app::services::annotation_store::AnnotationCommand;
 use crate::app::services::browser_clipboard::{
     write_browser_clipboard, write_legacy_browser_clipboard,
@@ -1646,7 +1646,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 None,
             ),
         );
-        let mut nearest = None::<(f64, ObjectContextMenu)>;
+        let mut nearby = Vec::<(f64, MarkerHit)>::new();
         for layer in measurements_enabled
             .then(|| {
                 session
@@ -1662,28 +1662,34 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             let points = layer.plane_points.get(plane);
             let (h_axis, v_axis, _) = plane.axes();
             for point in points {
-                let Some(id) = point.id else { continue };
                 let coordinates = [point.x, point.y, point.z];
                 let distance = (coordinates[h_axis] - at[0]).hypot(coordinates[v_axis] - at[1]);
-                if distance <= layer.size * hit_radius * 1.5
-                    && nearest.as_ref().is_none_or(|nearest| distance < nearest.0)
-                {
-                    nearest = Some((
-                        distance,
-                        ObjectContextMenu {
-                            client: [ev.client_x(), ev.client_y()],
-                            object_name: layer.summary.name.clone(),
-                            id,
-                            toggled: point.toggled,
-                            centroid: [point.x, point.y, point.z],
-                            label_only: false,
-                            proof: None,
-                        },
-                    ));
+                if distance <= layer.size * hit_radius * 1.5 {
+                    nearby.push((distance, MarkerHit {
+                        name: layer.summary.name.clone(),
+                        row: point.row as usize,
+                        id: point.id,
+                        toggled: point.toggled,
+                        centroid: coordinates,
+                    }));
                 }
             }
         }
-        if let Some((_, menu)) = nearest {
+        nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut overlapping: Vec<_> = nearby.into_iter().take(20).map(|(_, hit)| hit).collect();
+        if let Some(first) = overlapping.first().cloned() {
+            let menu = ObjectContextMenu {
+                client: [ev.client_x(), ev.client_y()],
+                object_name: first.name.clone(),
+                id: first.id.unwrap_or(first.row as u64),
+                row: Some(first.row),
+                has_id: first.id.is_some(),
+                overlapping: std::mem::take(&mut overlapping),
+                toggled: first.toggled,
+                centroid: first.centroid,
+                label_only: false,
+                proof: None,
+            };
             ev.prevent_default();
             session.resources.segmentation().apply(
                 crate::app::services::segmentation_store::SegmentationCommand::AreaContextMenuChanged(None),

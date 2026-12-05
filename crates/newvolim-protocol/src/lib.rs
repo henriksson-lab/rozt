@@ -124,11 +124,12 @@ pub use objects::embedding_wire::{
     EMBEDDING_COLUMNAR_CONTENT_TYPE,
 };
 pub use objects::features::{
-    FeatureMetadata, LabelInspection, LabelSummary, MeasurementSummary, ObjectColumn, ObjectPoint,
-    ObjectQueryResult, ObjectSummary, RegionCount, SegmentationSummary, TrashEntry,
+    CategorySearch, CategoryValue, FeatureMetadata, GeneGroup, LabelInspection, LabelSummary, MeasurementSummary, ObjectColumn,
+    ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount, SegmentationSummary, TrashEntry,
 };
 pub use objects::gating::{
-    FrameGate, GateClause, GateDefinition, PolygonGate, RangeGate, TrackGate, TrackStat,
+    CategoryGate, FrameGate, GateClause, GateDefinition, PolygonGate, RangeGate, TrackGate,
+    TrackStat,
 };
 pub use objects::query::{
     ObjectMarkersQuery, ObjectOverlayRequest, ObjectsQuery, SelectedLabel3dRequest,

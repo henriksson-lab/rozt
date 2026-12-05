@@ -1996,6 +1996,17 @@ declare_compat_json_route!(
     access = AccessClass::Read
 );
 declare_compat_json_route!(
+    ObjectCategories,
+    Get,
+    "/v1/datasets/{dataset}/objects/{objects}/categories",
+    path_params = DatasetObjectsPath,
+    handler_path = (String, String),
+    query = newvolim_protocol::CategorySearch,
+    body = (),
+    response = Vec<newvolim_protocol::CategoryValue>,
+    access = AccessClass::Read
+);
+declare_compat_json_route!(
     ObjectsRow,
     Get,
     "/v1/datasets/{dataset}/objects/{objects}/rows/{row}",

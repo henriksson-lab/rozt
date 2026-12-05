@@ -302,6 +302,22 @@ pub(in crate::app) enum ObjectCommand {
         layer: LayerId,
         value: Option<usize>,
     },
+    SetMarkerFilter {
+        layer: LayerId,
+        value: Option<(String, Vec<String>)>,
+    },
+    SetShapeBy {
+        layer: LayerId,
+        value: Option<usize>,
+    },
+    SetGeneGroupVisible {
+        layer: LayerId,
+        group: u64,
+        value: bool,
+    },
+    ShowAllGeneGroups {
+        layer: LayerId,
+    },
     SetFilter {
         layer: LayerId,
         column: usize,

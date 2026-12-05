@@ -20,6 +20,7 @@ pub enum WorkspacePageCapability {
 pub enum RibbonCapability {
     #[default]
     View,
+    Markers,
     Annotate,
     Landmarks,
     Deform,
@@ -230,7 +231,7 @@ pub const fn compiled(value: UiCapability) -> bool {
         UiCapability::WorkspacePage(
             WorkspacePageCapability::Datasets | WorkspacePageCapability::Dataset,
         )
-        | UiCapability::Ribbon(RibbonCapability::View)
+        | UiCapability::Ribbon(RibbonCapability::View | RibbonCapability::Markers)
         | UiCapability::Tool(ToolCapability::Pan | ToolCapability::Select)
         | UiCapability::Pane(PaneCapability::VolumeReview | PaneCapability::TwoDReview) => true,
         UiCapability::WorkspacePage(WorkspacePageCapability::Plates) => {
@@ -377,6 +378,7 @@ pub static UI_CAPABILITIES: &[UiCapabilitySpec] = &[
         "View",
         UiCapability::Ribbon(RibbonCapability::View)
     ),
+    capability!("ribbon.markers", 205, "Markers", UiCapability::Ribbon(RibbonCapability::Markers)),
     capability!(
         "ribbon.annotate",
         210,
@@ -965,6 +967,7 @@ mod tests {
             UiCapability::WorkspacePage(WorkspacePageCapability::Jobs),
             UiCapability::WorkspacePage(WorkspacePageCapability::Dataset),
             UiCapability::Ribbon(RibbonCapability::View),
+            UiCapability::Ribbon(RibbonCapability::Markers),
             UiCapability::Ribbon(RibbonCapability::Annotate),
             UiCapability::Ribbon(RibbonCapability::Landmarks),
             UiCapability::Ribbon(RibbonCapability::Deform),

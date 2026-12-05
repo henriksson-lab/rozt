@@ -412,10 +412,33 @@ fn ObjectContextMenuView() -> impl IntoView {
     view! { <Show when=move||session.resources.measurements().object_context_menu().get().is_some()>
         {move||session.resources.measurements().object_context_menu().get().map(|menu|{let toggle_name=menu.object_name.clone();let inspect_name=menu.object_name.clone();let delete_name=menu.object_name.clone();let centroid=menu.centroid;let toggle_label=menu.label_only;let delete_label=menu.label_only;view!{
             <div class="object-context-menu" style:left=format!("{}px",menu.client[0]) style:top=format!("{}px",menu.client[1]) on:pointerleave=move|_|session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)>
-                <div class="context-title">{format!("{} · ID {}",menu.object_name,menu.id)}</div>
-                <button on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
+                <div class="context-title">{format!("{} · {} {}",menu.object_name,if menu.has_id {"ID"}else{"Row"},menu.id)}</div>
+                {(menu.overlapping.len()>1).then(|| {
+                    let hits=menu.overlapping.clone();
+                    let next=menu.clone();
+                    let options=hits.iter().enumerate().map(|(i,hit)| view! {
+                        <option value=i.to_string() selected=menu.row==Some(hit.row)&&menu.object_name==hit.name>
+                            {format!("{} · {} {}",hit.name,if hit.id.is_some(){"ID"}else{"Row"},hit.id.unwrap_or(hit.row as u64))}
+                        </option>
+                    }).collect_view();
+                    view! { <select aria-label="Overlapping markers" on:change=move|event| {
+                        use leptos::prelude::event_target_value;
+                        let Some(hit)=event_target_value(&event).parse::<usize>().ok().and_then(|i|hits.get(i)) else {return};
+                        let mut selected=next.clone();
+                        selected.object_name=hit.name.clone();
+                        selected.row=Some(hit.row);
+                        selected.id=hit.id.unwrap_or(hit.row as u64);
+                        selected.has_id=hit.id.is_some();
+                        selected.toggled=hit.toggled;
+                        selected.centroid=hit.centroid;
+                        session.resources.measurements().apply(MeasurementCommand::ObjectContextOpened(selected));
+                    }>{options}</select> }
+                })}
+                {(!menu.label_only).then(|| view! { <super::marker_tools::MarkerRecordPreview layer=menu.object_name.clone() id=menu.id row=menu.row/> })}
+
+                <button disabled=!menu.has_id on:click=move|_|{let operation=if menu.toggled{ReviewOperation::Exclude}else{ReviewOperation::Include};if toggle_label {session.mutate_label_review(toggle_name.clone(),vec![menu.id],operation)} else {session.mutate_object_review(toggle_name.clone(),vec![menu.id],operation)};session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>{if menu.toggled{"Exclude"}else{"Include"}}</button>
                 <button on:click=move|_|{session.centre_object(centroid);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Centre in views"</button>
-                <button disabled=menu.label_only on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Inspect measurements"</button>
+                <button disabled=menu.label_only||!menu.has_id on:click=move|_|{session.inspect_object_id(inspect_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Inspect measurements"</button>
                 {(!menu.label_only&&session.resources.features().tracking().get_untracked().iter().any(|set|set.detections==menu.object_name)).then(||{let include_name=menu.object_name.clone();let exclude_name=menu.object_name.clone();let select_name=menu.object_name.clone();view!{
                     <button on:click=move|_|{session.tracking_actions().select_track_by_detection(select_name.clone(),menu.id);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Select track"</button>
                     <button on:click=move|_|{session.tracking_actions().review_whole_track(include_name.clone(),menu.id,ReviewOperation::Include);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Include whole track"</button>
@@ -437,7 +460,7 @@ fn ObjectContextMenuView() -> impl IntoView {
                     <button disabled=readonly title="Move the fragment under the pointer into a new segment"
                         on:click=move|_|{session.proof_detach(p5.layer.clone(),p5.xyz);session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Detach this fragment"</button>
                 }})}
-                <button class="danger" on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Delete object"</button>
+                <button class="danger" disabled=!menu.has_id on:click=move|_|{if delete_label {session.mutate_label_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)} else {session.mutate_object_review(delete_name.clone(),vec![menu.id],ReviewOperation::Delete)};session.resources.measurements().apply(MeasurementCommand::ObjectContextClosed)}>"Delete object"</button>
             </div>
         }})}
     </Show> }

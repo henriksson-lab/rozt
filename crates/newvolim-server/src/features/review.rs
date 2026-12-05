@@ -7,7 +7,7 @@ use newvolim_protocol::{
 };
 use ngff_label_map::{IdScope, ScopedId};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,13 +16,28 @@ use std::{
 use super::store::{catalog::FeatureCatalog, review_gate_store::ReviewGateStore};
 use super::{
     label_map_adapter::{domain_to_wire, entity_to_engine, generation_to_wire},
-    model::{ColumnValues, DatasetFeatures, ObjectTable, ReviewDisk, ReviewFlags},
+    model::{category_id, ColumnValues, DatasetFeatures, ObjectTable, ReviewDisk, ReviewFlags},
     operations::{
         logical_review_flags, normalize_review_overlay, point_in_polygon, rebuild_review_bitsets,
     },
 };
 use crate::scalar_predicates::{CompiledScalarPredicates, RangeOrder, ScalarRange};
 use crate::versioned_document::next_durable_revision;
+
+struct CategoryExclusion<'a> {
+    values: &'a ColumnValues,
+    excluded: HashSet<u64>,
+    included: HashSet<String>,
+}
+
+impl CategoryExclusion<'_> {
+    fn excludes(&self, row: usize) -> bool {
+        (!self.included.is_empty()
+            && !self.values.category(row).is_some_and(|value| self.included.contains(value.as_ref())))
+            || self.values.as_numbers().and_then(|values| values.get(row)).copied()
+                .and_then(category_id).is_some_and(|id| self.excluded.contains(&id))
+    }
+}
 
 /// Owns review, gate, and population-export behavior for discovered feature tables.
 ///
@@ -96,7 +111,18 @@ impl ReviewFeatures {
     ) -> Result<Vec<usize>, String> {
         let frame = time.zip(table.times.as_deref());
         let review = self.review(root, table)?;
-        let gate = gate.map(|gate| Self::gate_mask(table, gate)).transpose()?;
+        let categories = gate
+            .map(|gate| Self::category_exclusions(table, gate))
+            .transpose()?
+            .unwrap_or_default();
+        let gate = gate
+            .filter(|gate| {
+                gate.all
+                    .iter()
+                    .any(|clause| !matches!(clause, GateClause::Categories { .. }))
+            })
+            .map(|gate| Self::gate_mask_without_categories(table, gate))
+            .transpose()?;
         let mut rows = Vec::new();
         for row in table
             .grid
@@ -108,7 +134,10 @@ impl ReviewFeatures {
                 continue;
             }
             let (toggled, deleted) = logical_review_flags(table, &review, row);
-            if deleted || (toggled_only && !toggled) || gate.as_ref().is_some_and(|mask| !mask[row])
+            if deleted
+                || (toggled_only && !toggled)
+                || gate.as_ref().is_some_and(|mask| !mask[row])
+                || categories.iter().any(|category| category.excludes(row))
             {
                 continue;
             }
@@ -736,7 +765,45 @@ impl ReviewFeatures {
         Self::numeric_column(table, name)
     }
 
+    fn category_exclusions<'a>(
+        table: &'a ObjectTable,
+        gate: &GateDefinition,
+    ) -> Result<Vec<CategoryExclusion<'a>>, String> {
+        let mut compiled = Vec::new();
+        for clause in &gate.all {
+            if let GateClause::Categories { categories } = clause {
+                let values = table.columns.iter().find(|(name, _)| *name == categories.column)
+                    .map(|(_, values)| values).ok_or_else(|| format!("unknown gate column {}", categories.column))?;
+                if !categories.excluded.is_empty() {
+                    Self::gateable_numeric_column(table, &categories.column)?;
+                }
+                if !categories.excluded.is_empty() || !categories.included.is_empty() {
+                    compiled.push(CategoryExclusion {
+                        values,
+                        excluded: categories.excluded.iter().copied().collect(),
+                        included: categories.included.iter().cloned().collect(),
+                    });
+                }
+            }
+        }
+        Ok(compiled)
+    }
+
     pub(super) fn gate_mask(
+        table: &ObjectTable,
+        gate: &GateDefinition,
+    ) -> Result<Vec<bool>, String> {
+        let categories = Self::category_exclusions(table, gate)?;
+        let mut mask = Self::gate_mask_without_categories(table, gate)?;
+        if !categories.is_empty() {
+            for (row, included) in mask.iter_mut().enumerate() {
+                *included = *included && !categories.iter().any(|category| category.excludes(row));
+            }
+        }
+        Ok(mask)
+    }
+
+    fn gate_mask_without_categories(
         table: &ObjectTable,
         gate: &GateDefinition,
     ) -> Result<Vec<bool>, String> {
@@ -777,7 +844,7 @@ impl ReviewFeatures {
         })?;
         for clause in &gate.all {
             match clause {
-                GateClause::Range { .. } => {}
+                GateClause::Range { .. } | GateClause::Categories { .. } => {}
                 GateClause::Polygon { polygon } => {
                     if polygon.vertices.len() < 3 {
                         return Err("polygon gate needs at least three vertices".into());

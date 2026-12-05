@@ -24,6 +24,7 @@ mod raw_plane_annotations;
 pub(in crate::app) mod raw_plane_components;
 pub(in crate::app) mod raw_plane_surface;
 pub(in crate::app) mod ribbon;
+mod marker_tools;
 mod sidebar_annotations;
 pub(in crate::app) mod box_annotations;
 pub(in crate::app) mod source_axis_gizmo;

@@ -3,8 +3,11 @@ use crate::app::features::labels::proofread::ProofContext;
 use crate::app::services::feature_store::LayerId;
 use crate::measurement_gate::ObjectDisplayMode;
 use newvolim_protocol::{
-    Axis3, ObjectPoint, ObjectSummary, OrthogonalPlane, PerPlane, ReviewSummary,
+    Axis3, CategoryGate, GateClause, ObjectPoint, ObjectSummary, OrthogonalPlane, PerPlane,
+    ReviewSummary,
 };
+
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct SelectedObjectRecord {
@@ -17,10 +20,22 @@ pub(in crate::app) struct ObjectContextMenu {
     pub(in crate::app) client: [i32; 2],
     pub(in crate::app) object_name: String,
     pub(in crate::app) id: u64,
+    pub(in crate::app) row: Option<usize>,
+    pub(in crate::app) has_id: bool,
+    pub(in crate::app) overlapping: Vec<MarkerHit>,
     pub(in crate::app) toggled: bool,
     pub(in crate::app) centroid: [f64; 3],
     pub(in crate::app) label_only: bool,
     pub(in crate::app) proof: Option<ProofContext>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct MarkerHit {
+    pub name: String,
+    pub row: usize,
+    pub id: Option<u64>,
+    pub toggled: bool,
+    pub centroid: [f64; 3],
 }
 
 pub(in crate::app) fn typed_object_record(
@@ -60,6 +75,9 @@ pub(in crate::app) struct ObjectUiState {
     pub color_by: Option<usize>,
     pub size_by: Option<usize>,
     pub filters: Vec<Option<[f64; 2]>>,
+    pub marker_filter: Option<(String, Vec<String>)>,
+    pub shape_by: Option<usize>,
+    pub hidden_gene_groups: BTreeSet<u64>,
     pub categorical: bool,
     pub isolate_selected_3d: bool,
     pub display_mode: ObjectDisplayMode,
@@ -100,6 +118,9 @@ pub(in crate::app) struct ObjectPresentation {
     pub color_by: Option<usize>,
     pub size_by: Option<usize>,
     pub filters: Vec<Option<[f64; 2]>>,
+    pub marker_filter: Option<(String, Vec<String>)>,
+    pub shape_by: Option<usize>,
+    pub hidden_gene_groups: BTreeSet<u64>,
     pub categorical: bool,
     pub isolate_selected_3d: bool,
     pub display_mode: ObjectDisplayMode,
@@ -110,7 +131,31 @@ impl ObjectUiState {
         &self.id
     }
     pub(in crate::app) fn replace_manifest(&mut self, summary: ObjectSummary) {
+        let group_ids: BTreeSet<_> = summary.gene_groups.iter().map(|group| group.id).collect();
+        self.hidden_gene_groups.retain(|id| group_ids.contains(id));
+        self.shape_by = self.shape_by.and_then(|previous| {
+            let name = &self.summary.columns.get(previous)?.name;
+            summary.columns.iter().position(|column| &column.name == name)
+        });
+        if self.marker_filter.as_ref().is_some_and(|(field, _)| !summary.columns.iter().any(|column| column.name == *field)) {
+            self.marker_filter = None;
+        }
         self.summary = summary;
+    }
+    pub(in crate::app) fn marker_category_clause(&self) -> Option<GateClause> {
+        let (column, included) = self.marker_filter.as_ref()?;
+        (!included.is_empty()).then(|| GateClause::Categories {
+            categories: CategoryGate { column: column.clone(), included: included.clone(), excluded: Vec::new() },
+        })
+    }
+    pub(in crate::app) fn gene_category_clause(&self) -> Option<GateClause> {
+        (!self.hidden_gene_groups.is_empty()).then(|| GateClause::Categories {
+            categories: CategoryGate {
+                column: "gene_id".into(),
+                included: Vec::new(),
+                excluded: self.hidden_gene_groups.iter().copied().collect(),
+            },
+        })
     }
     pub(in crate::app) fn into_domains(
         self,
@@ -137,6 +182,9 @@ impl ObjectUiState {
             color_by: self.color_by,
             size_by: self.size_by,
             filters: self.filters,
+            marker_filter: self.marker_filter,
+            shape_by: self.shape_by,
+            hidden_gene_groups: self.hidden_gene_groups,
             categorical: self.categorical,
             isolate_selected_3d: self.isolate_selected_3d,
             display_mode: self.display_mode,
@@ -166,6 +214,9 @@ impl ObjectUiState {
             color_by: presentation.color_by,
             size_by: presentation.size_by,
             filters: presentation.filters,
+            marker_filter: presentation.marker_filter,
+            shape_by: presentation.shape_by,
+            hidden_gene_groups: presentation.hidden_gene_groups,
             categorical: presentation.categorical,
             isolate_selected_3d: presentation.isolate_selected_3d,
             display_mode: presentation.display_mode,

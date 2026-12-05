@@ -457,6 +457,7 @@ impl OverlayFeatures {
                 .map(usize::try_from)
                 .transpose()
                 .map_err(|_| "size column index exceeds this platform")?;
+            let marker_values = color_column.and_then(|column| table.columns.get(column)).map(|(_, values)| values);
             let color_values = color_column
                 .and_then(|column| table.columns.get(column))
                 .and_then(|(_, values)| values.as_numbers());
@@ -500,9 +501,9 @@ impl OverlayFeatures {
                 }
                 let categorical = request
                     .categorical
-                    .then_some(color_values)
+                    .then_some(marker_values)
                     .flatten()
-                    .map(|values| values[row])
+                    .and_then(|values| values.marker_value(row))
                     .filter(|value| value.is_finite() && *value >= 0.0)
                     .map(|value| {
                         let [r, g, b, _] = categorical_domain.as_ref().map_or_else(

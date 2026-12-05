@@ -481,6 +481,10 @@ impl Session {
         self.resources.measurements().apply(
             crate::app::services::measurement_store::MeasurementCommand::ObjectContentChanged,
         );
+        self.refresh_object_layer_planes(name);
+    }
+
+    pub(in crate::app) fn refresh_object_layer_planes(self, name: String) {
         for (plane, bounds) in self
             .resources
             .measurements()
@@ -517,7 +521,7 @@ impl Session {
             delay_ms,
             plane,
             tracking_filter,
-            Callback::new(move |command| self.dispatch_feature(command)),
+            move |command| self.dispatch_feature(command),
         );
     }
 

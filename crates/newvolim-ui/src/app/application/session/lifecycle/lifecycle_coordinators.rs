@@ -206,7 +206,7 @@ impl FeatureEffectCoordinator {
     pub(in crate::app) fn dispatch(
         self,
         command: FeatureCommand,
-        execute: Callback<FeatureEffects>,
+        execute: impl Fn(FeatureEffects) + 'static,
     ) {
         let Some(identity) = self.requests.identity() else {
             return;
@@ -233,7 +233,7 @@ impl FeatureEffectCoordinator {
         spawn_local(async move {
             gloo_timers::future::TimeoutFuture::new(0).await;
             if self.requests.accepts_metadata(&identity) {
-                execute.run(measurements.take_effects());
+                execute(measurements.take_effects());
             } else {
                 measurements.take_effects();
             }

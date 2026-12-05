@@ -8,7 +8,7 @@ use crate::app::services::feature_store::{FeatureCommand, LayerId, ObjectCommand
 use crate::app::services::http_client::get_route;
 use crate::app::services::measurement_store::MeasurementCommand;
 use crate::measurement_gate::ObjectDisplayMode;
-use leptos::prelude::{Callable, Callback, GetUntracked};
+use leptos::prelude::GetUntracked;
 use leptos::task::spawn_local;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use std::collections::HashSet;
@@ -40,7 +40,7 @@ impl ObjectQueryController {
         delay_ms: u32,
         plane: Plane,
         tracking_filter: Option<(usize, HashSet<u64>)>,
-        dispatch: Callback<FeatureCommand>,
+        dispatch: impl Fn(FeatureCommand) + 'static,
     ) {
         let Some(identity) = self.requests.identity() else {
             return;
@@ -67,11 +67,14 @@ impl ObjectQueryController {
             key: generation_key.clone(),
             generation,
         });
-        let gate = (layer.display_mode == ObjectDisplayMode::Gated)
+        let mut gate = (layer.display_mode == ObjectDisplayMode::Gated)
             .then(|| store.gate_editor().get_untracked())
             .flatten()
             .filter(|editor| editor.object_name == name)
             .map(|editor| editor.gate);
+        for clause in layer.gene_category_clause().into_iter().chain(layer.marker_category_clause()) {
+            gate.get_or_insert_with(Default::default).all.push(clause);
+        }
         let target = match crate::transport::annotations::objects_target(
             &identity.origin,
             &identity.route_name,
@@ -79,6 +82,7 @@ impl ObjectQueryController {
             bounds,
             layer.display_mode == ObjectDisplayMode::Toggled,
             gate.as_ref(),
+            layer.summary.columns.iter().any(|column| column.supports_categories()),
             layer
                 .summary
                 .timepoints
@@ -117,7 +121,7 @@ impl ObjectQueryController {
                     if features.trail_settings().get_untracked().selected_only {
                         result.total = u64::try_from(result.points.len()).unwrap_or(u64::MAX);
                     }
-                    dispatch.run(FeatureCommand::Object(ObjectCommand::SetPlaneData {
+                    dispatch(FeatureCommand::Object(ObjectCommand::SetPlaneData {
                         layer: LayerId::new(name),
                         plane,
                         points: result.points,

@@ -44,6 +44,7 @@ pub const MAX_VOLUME_SCENE_INSTANCES: usize = 64;
 pub const MAX_VOLUME_SCENE_SELECTIONS: usize = 100_000;
 pub const MAX_VOLUME_SCENE_GATE_CLAUSES: usize = 64;
 pub const MAX_VOLUME_SCENE_GATE_VERTICES: usize = 4_096;
+const MAX_GATE_EXCLUDED_CATEGORIES: usize = 32_768;
 
 pub(crate) fn deserialize_scene_sources<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
@@ -734,6 +735,21 @@ fn validate_object_overlays(overlays: &[ObjectOverlayRequest]) -> Result<(), Str
     Ok(())
 }
 
+pub(crate) fn deserialize_gate_categories<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, u64, MAX_GATE_EXCLUDED_CATEGORIES>(
+        deserializer,
+        "excluded gate categories",
+    )
+}
+
+pub(crate) fn deserialize_included_categories<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where D: serde::Deserializer<'de> {
+    deserialize_bounded_vec::<D, String, MAX_GATE_EXCLUDED_CATEGORIES>(deserializer, "included gate categories")
+}
+
 fn validate_gate(gate: &GateDefinition) -> Result<(), String> {
     bounded(
         "gate clauses",
@@ -746,6 +762,13 @@ fn validate_gate(gate: &GateDefinition) -> Result<(), String> {
                 "gate polygon vertices",
                 polygon.vertices.len(),
                 MAX_VOLUME_SCENE_GATE_VERTICES,
+            )?;
+        }
+        if let GateClause::Categories { categories } = clause {
+            bounded(
+                "excluded gate categories",
+                categories.excluded.len().max(categories.included.len()),
+                MAX_GATE_EXCLUDED_CATEGORIES,
             )?;
         }
     }

@@ -85,11 +85,16 @@ fn mount_proofread_tab(_: Signal<bool>) -> AnyView {
     view! { <crate::app::features::labels::proofread::ProofreadTab/> }.into_any()
 }
 
+fn mount_markers_tab(_: Signal<bool>) -> AnyView {
+    view! { <super::marker_tools::MarkersTab/> }.into_any()
+}
+
 static RIBBON_ADAPTERS: &[RibbonAdapter] = &[
     RibbonAdapter {
         tab: RibbonTab::View,
         mount: mount_view_tab,
     },
+    RibbonAdapter { tab: RibbonTab::Markers, mount: mount_markers_tab },
     #[cfg(feature = "ui-ribbon-annotations")]
     RibbonAdapter {
         tab: RibbonTab::Annotate,
@@ -178,6 +183,21 @@ pub fn Ribbon() -> impl IntoView {
     let session = expect_context::<Session>();
     let tab = RwSignal::new(RibbonTab::View);
     let collapsed = RwSignal::new(false);
+    let marker_selection = expect_context::<super::marker_tools::MarkerSelection>().0;
+    let has_markers = move || {
+        session.resources.measurements().object_layers().with(|layers| !layers.is_empty())
+    };
+    Effect::new(move |_| {
+        if marker_selection.get().is_some() {
+            tab.set(RibbonTab::Markers);
+            collapsed.set(false);
+        }
+    });
+    Effect::new(move |_| {
+        if tab.get() == RibbonTab::Markers && !has_markers() {
+            tab.set(RibbonTab::View);
+        }
+    });
     let is_2d = move || {
         session
             .resources
@@ -248,6 +268,7 @@ pub fn Ribbon() -> impl IntoView {
                 </span>
                 {compiled_capabilities(UiCapabilityClass::Ribbon).filter_map(|entry| match entry.capability {
                     UiCapability::Ribbon(which) => Some(match which {
+                        RibbonTab::Markers => view! { <Show when=has_markers>{tab_button(which)}</Show> }.into_any(),
                         RibbonTab::Tracking => view! { <Show when=has_tracking>{tab_button(which)}</Show> }.into_any(),
                         RibbonTab::Proofread => view! { <Show when=has_labels>{tab_button(which)}</Show> }.into_any(),
                         _ => tab_button(which).into_any(),

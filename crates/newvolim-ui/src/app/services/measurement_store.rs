@@ -14,12 +14,12 @@ use crate::measurement_gate::{GateEditorState, GatePlotSpec, MeasurementLut};
 use leptos::prelude::*;
 use newvolim_protocol::OrthogonalPlane as Plane;
 use newvolim_protocol::{
-    FrameGate, GateClause, GateDefinition, GatePlotKind, GatePlotResponse,
+    FrameGate, GateClause, GateDefinition, GatePlotKind, GatePlotResponse, GeneGroup,
     LabelPaintConflictPolicy, LineProfile as LineProfileResponse, ObjectOverlayRequest, PerPlane,
     PolygonGate, RangeGate, SavedGateClause, SavedGateDefinition, SelectedLabel3dRequest,
     TrackGate, TrackStat,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub(in crate::app) fn encode_gate(gate: &GateDefinition) -> SavedGateDefinition {
@@ -27,24 +27,27 @@ pub(in crate::app) fn encode_gate(gate: &GateDefinition) -> SavedGateDefinition 
         all: gate
             .all
             .iter()
-            .map(|clause| match clause {
-                GateClause::Range { range } => SavedGateClause::Range {
-                    column: range.column.clone(),
-                    min: range.min,
-                    max: range.max,
-                },
-                GateClause::Polygon { polygon } => SavedGateClause::Polygon {
-                    x: polygon.x.clone(),
-                    y: polygon.y.clone(),
-                    vertices: polygon.vertices.clone(),
-                },
-                GateClause::Frame { frame } => SavedGateClause::Frame { timepoint: frame.t },
-                GateClause::Track { track } => SavedGateClause::Track {
-                    column: track.column.clone(),
-                    statistic: track.stat.to_string(),
-                    min: track.min,
-                    max: track.max,
-                },
+            .filter_map(|clause| {
+                Some(match clause {
+                    GateClause::Categories { .. } => return None,
+                    GateClause::Range { range } => SavedGateClause::Range {
+                        column: range.column.clone(),
+                        min: range.min,
+                        max: range.max,
+                    },
+                    GateClause::Polygon { polygon } => SavedGateClause::Polygon {
+                        x: polygon.x.clone(),
+                        y: polygon.y.clone(),
+                        vertices: polygon.vertices.clone(),
+                    },
+                    GateClause::Frame { frame } => SavedGateClause::Frame { timepoint: frame.t },
+                    GateClause::Track { track } => SavedGateClause::Track {
+                        column: track.column.clone(),
+                        statistic: track.stat.to_string(),
+                        min: track.min,
+                        max: track.max,
+                    },
+                })
             })
             .collect(),
     }
@@ -178,6 +181,34 @@ impl ObjectLayerStore {
     pub fn with<T>(self, read: impl FnOnce(&Vec<ObjectUiState>) -> T) -> T {
         let layers = self.get();
         read(&layers)
+    }
+    pub fn gene_groups(self, layer: &LayerId) -> Vec<GeneGroup> {
+        self.0.with(|state| {
+            state
+                .manifests
+                .get(layer)
+                .map(|manifest| manifest.summary.gene_groups.clone())
+                .unwrap_or_default()
+        })
+    }
+    pub fn hidden_gene_groups(self, layer: &LayerId) -> BTreeSet<u64> {
+        self.0.with(|state| {
+            state
+                .presentations
+                .get(layer)
+                .map(|presentation| presentation.hidden_gene_groups.clone())
+                .unwrap_or_default()
+        })
+    }
+    pub fn gene_colors_active(self, layer: &LayerId) -> bool {
+        self.0
+            .with(|state| {
+                let presentation = state.presentations.get(layer)?;
+                let manifest = state.manifests.get(layer)?;
+                let column = manifest.summary.columns.get(presentation.color_by?)?;
+                Some(presentation.categorical && column.name == "gene_id")
+            })
+            .unwrap_or(false)
     }
     fn update_runtime(
         self,
@@ -1004,15 +1035,19 @@ impl MeasurementDomainStore {
         use ObjectCommand::*;
         let (layer, effects) = match command {
             ToggleExpanded { layer } => (layer, FeatureEffects::default()),
-            SetVisible { layer, .. } => (layer, FeatureEffects::BOTH),
+            SetVisible { layer, .. }
+            | SetMarkerFilter { layer, .. }
+            | SetGeneGroupVisible { layer, .. }
+            | ShowAllGeneGroups { layer } => (layer, FeatureEffects::BOTH),
             SetColor { layer, .. }
             | SetDisplayMode { layer, .. }
             | SetSlab { layer, .. }
-            | SetColorBy { layer, .. }
+            | SetShapeBy { layer, .. }
             | SetFilter { layer, .. } => (layer, FeatureEffects::PLANE),
             SetOpacity { layer, .. } => (layer, FeatureEffects::VOLUME),
             SetSize { layer, .. }
             | SetIsolateSelected3d { layer, .. }
+            | SetColorBy { layer, .. }
             | SetCategorical { layer, .. }
             | SetSizeBy { layer, .. } => (layer, FeatureEffects::BOTH),
             SetPlaneData { layer, .. } => (layer, FeatureEffects::default()),
@@ -1070,6 +1105,16 @@ impl MeasurementDomainStore {
                         target.categorical = *categorical;
                     }
                     SetSizeBy { value, .. } => target.size_by = *value,
+                    SetShapeBy { value, .. } => target.shape_by = *value,
+                    SetMarkerFilter { value, .. } => target.marker_filter = value.clone(),
+                    SetGeneGroupVisible { group, value, .. } => {
+                        if *value {
+                            target.hidden_gene_groups.remove(group);
+                        } else {
+                            target.hidden_gene_groups.insert(*group);
+                        }
+                    }
+                    ShowAllGeneGroups { .. } => target.hidden_gene_groups.clear(),
                     SetFilter { column, value, .. } => {
                         if let Some(filter) = target.filters.get_mut(*column) {
                             *filter = Some(*value);

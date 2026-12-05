@@ -367,6 +367,7 @@ pub(crate) fn objects_target(
     bounds: [f64; 6],
     toggled_only: bool,
     gate: Option<&GateDefinition>,
+    include_values: bool,
     t: Option<u32>,
 ) -> Result<RouteTarget<endpoints::ObjectsQuery>, String> {
     route_target::<endpoints::ObjectsQuery>(
@@ -385,7 +386,7 @@ pub(crate) fn objects_target(
             max: newvolim_protocol::DEFAULT_OBJECT_LIMIT,
             toggled_only,
             gate: gate.cloned().map(newvolim_protocol::QueryValueV1),
-            include_values: gate.is_some(),
+            include_values: include_values || gate.is_some(),
             t,
         },
     )
