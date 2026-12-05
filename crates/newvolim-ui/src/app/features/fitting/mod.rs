@@ -88,6 +88,8 @@ impl FittingState {
         let attached = RwSignal::new(Vec::<Attached>::new());
         let selected = RwSignal::new(None::<LinkRef>);
         let worlds = Memo::new(move |_| {
+            // See the pending-arrangement effect: follow the active tab's layer store.
+            let _ = session.identity.dataset().get();
             let layers = session.resources.workspace().layers.get();
             Arc::new(attached.with(|attached| {
                 attached
@@ -139,8 +141,12 @@ impl FittingState {
         });
         // The URL's fitting (and arrangement) once the layers and any shared view are in place.
         Effect::new(move |_| {
-            let ready = session.resources.workspace().layers.with(|layers| !layers.is_empty())
-                && (!state.waits_for_view || state.restored.get() > 0);
+            // The workspace store belongs to the active dataset tab, which is not itself reactive:
+            // track the dataset so this effect subscribes to the new tab's layers once it opens.
+            let _ = session.identity.dataset().get();
+            let has_layers = session.resources.workspace().layers.with(|layers| !layers.is_empty());
+            let restored = state.restored.get();
+            let ready = has_layers && (!state.waits_for_view || restored > 0);
             if !ready {
                 return;
             }

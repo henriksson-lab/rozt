@@ -527,5 +527,13 @@ mod tests {
         assert_eq!(links[1].0.as_deref(), Some("B"));
         assert_eq!(links[1].1, "q7-b");
         assert!(question_arrangement_links(&fittings, "Q8").is_empty());
+        // Real ids carry ':' and '.': the value is query-encoded and decodes back exactly.
+        let mut real = fittings[0].clone();
+        real.questions[0].alternatives[0].arrangement = "q.siblings:disk13.alt2".into();
+        let links = question_arrangement_links(&[real], "Q7");
+        assert_eq!(links[1].2, "/?sharedView=sv_abc&fitting=fit-1&arrangement=q.siblings%3Adisk13.alt2");
+        let query = links[1].2.split_once('?').unwrap().1;
+        let values: Vec<(String, String)> = serde_urlencoded::from_str(query).unwrap();
+        assert_eq!(values[2], ("arrangement".to_owned(), "q.siblings:disk13.alt2".to_owned()));
     }
 }

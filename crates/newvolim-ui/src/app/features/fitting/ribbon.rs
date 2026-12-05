@@ -7,7 +7,6 @@ use crate::app::application::session::Session;
 use crate::app::view::ribbon::RibbonGroup;
 use leptos::prelude::*;
 use model::LinkRef;
-use newvolim_fitting::Author;
 use newvolim_protocol::LinkEncoding;
 
 const LIST_ROWS: usize = 200;
@@ -181,15 +180,23 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
             <RibbonGroup label="Arrangements">
                 {move || current.get().and_then(|c| c.doc.clone().map(|doc| (c.view.active_arrangement.clone(), doc))).map(|(active, doc)| {
                     let fitting = doc.id.clone();
-                    doc.arrangements.iter().filter(|a| a.author == Author::Producer).cloned().collect::<Vec<_>>().into_iter().map(|a| {
+                    model::main_arrangements(&doc).into_iter().cloned().collect::<Vec<_>>().into_iter().map(|a| {
                         let (fitting, id) = (fitting.clone(), a.id.clone());
                         let is_active = active.as_deref() == Some(a.id.as_str());
-                        let label = if a.label.is_empty() { a.id.clone() } else { a.label.clone() };
-                        let title = format!("Place the images as in \"{label}\"{} (Ctrl+Z undoes)", a.score.map(|s| format!(", score {s:.3}")).unwrap_or_default());
-                        view! { <button class="plain-button" class:active=is_active title=title disabled=move || session.readonly()
+                        let full = if a.label.is_empty() { a.id.clone() } else { a.label.clone() };
+                        // Main kinds read as one short word; the producer's label is the tooltip.
+                        let label = match a.kind.as_str() {
+                            "overview" => "Overview".to_owned(),
+                            "best" => "Best".to_owned(),
+                            "partial" => "As far as known".to_owned(),
+                            _ => full.clone(),
+                        };
+                        let title = format!("Place the images as in \"{full}\" (Ctrl+Z undoes)");
+                        view! { <button class="plain-button fitting-main-arrangement" class:active=is_active title=title disabled=move || session.readonly()
                             on:click=move |_| state.apply_arrangement(&fitting, &id)>{label}</button> }
                     }).collect_view()
                 })}
+                <ArrangementPicker state=state/>
                 <select class="compact-select fitting-layout" aria-label="Lay out the images" title="Lay all images out for an overview (one undo step)"
                     disabled=move || session.readonly()
                     on:change=move |ev| {
@@ -208,18 +215,7 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
                 </select>
             </RibbonGroup>
             <Show when=move || current.with(|c| c.as_ref().is_some_and(|c| c.doc.is_some()))>
-            <RibbonGroup label="Saved">
-                {move || current.get().and_then(|c| c.doc.clone().map(|doc| (c.view.active_arrangement.clone(), doc))).map(|(active, doc)| {
-                    let fitting = doc.id.clone();
-                    doc.arrangements.iter().filter(|a| a.author == Author::User).rev().take(3).cloned().collect::<Vec<_>>().into_iter().map(|a| {
-                        let (fitting, id) = (fitting.clone(), a.id.clone());
-                        let is_active = active.as_deref() == Some(a.id.as_str());
-                        let label = if a.label.is_empty() { a.id.clone() } else { a.label.clone() };
-                        let title = format!("Place the images as saved in \"{label}\"");
-                        view! { <button class="plain-button fitting-saved" class:active=is_active title=title
-                            disabled=move || session.readonly() on:click=move |_| state.apply_arrangement(&fitting, &id)>{label}</button> }
-                    }).collect_view()
-                })}
+            <RibbonGroup label="Save">
                 <input class="fitting-save-name" type="text" placeholder="Name" aria-label="Name of the saved arrangement"
                     prop:value=move || save_label.get() on:input=move |ev| save_label.set(event_target_value(&ev))/>
                 <button class="plain-button" title="Save where the images are now as an arrangement of this fitting (readable by the agent)"
@@ -563,6 +559,117 @@ fn QuestionsPanel(state: FittingState) -> impl IntoView {
                             </div>
                         }
                     }).collect_view()}
+                </div>
+            }
+        })}
+    }
+}
+
+/// Every arrangement that is not a main button, in a searchable list grouped by question, then saved and evaluated
+/// ones (newest first), then the rest. The button shows the active arrangement when it is one of these.
+#[component]
+fn ArrangementPicker(state: FittingState) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let open = RwSignal::new(None::<[f64; 2]>);
+    let filter = RwSignal::new(String::new());
+    let doc = Memo::new(move |_| state.attached().with(|a| a.first().and_then(|a| a.doc.clone().map(|d| (a.view.active_arrangement.clone(), d)))));
+    let titles = move || {
+        let source = doc.with(|d| d.as_ref().and_then(|(_, d)| d.search.as_ref().map(|s| s.source.clone())));
+        source
+            .and_then(|source| state.questions().with(|q| q.get(&source).cloned()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|q| (q.id, q.title))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let active_other = move || {
+        doc.with(|d| {
+            let (active, doc) = d.as_ref()?;
+            let active = active.as_deref()?;
+            if model::main_arrangements(doc).iter().any(|a| a.id == active) {
+                return None;
+            }
+            doc.arrangements.iter().find(|a| a.id == active).map(|a| if a.label.is_empty() { a.id.clone() } else { a.label.clone() })
+        })
+    };
+    let count = move || doc.with(|d| d.as_ref().map_or(0, |(_, d)| d.arrangements.len() - model::main_arrangements(d).len()));
+    // Close on Escape and on a click outside the list.
+    let close_handles = [
+        window_event_listener(leptos::ev::keydown, move |ev| {
+            if ev.key() == "Escape" && open.get_untracked().is_some() {
+                open.set(None);
+            }
+        }),
+        window_event_listener(leptos::ev::pointerdown, move |ev| {
+            if open.get_untracked().is_none() {
+                return;
+            }
+            let inside = ev
+                .target()
+                .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+                .and_then(|e| e.closest(".fitting-picker, .fitting-picker-toggle").ok().flatten())
+                .is_some();
+            if !inside {
+                open.set(None);
+            }
+        }),
+    ];
+    on_cleanup(move || {
+        for handle in close_handles {
+            handle.remove();
+        }
+    });
+    view! {
+        <button class="plain-button fitting-picker-toggle" class:active=move || active_other().is_some()
+            title=move || active_other().map_or_else(|| "All arrangements: question alternatives, saved and evaluated ones".to_owned(), |l| format!("Showing \"{l}\"; click for all arrangements"))
+            disabled=move || count() == 0
+            on:click=move |ev| {
+                if open.get_untracked().is_some() {
+                    open.set(None);
+                    return;
+                }
+                let rect = event_target::<web_sys::Element>(&ev).get_bounding_client_rect();
+                open.set(Some([rect.left(), rect.bottom() + 4.0]));
+            }>
+            {move || match active_other() {
+                Some(label) => format!("{label} ▾"),
+                None => format!("More ({}) ▾", count()),
+            }}
+        </button>
+        {move || open.get().map(|[left, top]| {
+            let groups = doc.with(|d| d.as_ref().map(|(_, d)| model::arrangement_groups(d, &titles(), &filter.get())).unwrap_or_default());
+            let (active, fitting) = doc.with(|d| d.as_ref().map(|(a, d)| (a.clone(), d.id.clone()))).unwrap_or((None, String::new()));
+            let shown: usize = groups.iter().map(|g| g.entries.len()).sum();
+            view! {
+                <div class="fitting-picker" style=format!("left:{:.0}px;top:{top:.0}px", left.min(f64::from(web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).unwrap_or(1600.0) as f64) - 760.0).max(8.0))>
+                    <div class="fitting-picker-head">
+                        <input type="search" placeholder="Search arrangements" aria-label="Search arrangements" autofocus
+                            prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev))/>
+                        <span class="hint">{format!("{shown} shown")}</span>
+                    </div>
+                    <div class="fitting-picker-groups">
+                        {groups.into_iter().map(|group| {
+                            let fitting = fitting.clone();
+                            let active = active.clone();
+                            view! {
+                                <section class="fitting-picker-group">
+                                    <h4 title=group.title.clone()>{group.title.clone()}</h4>
+                                    {group.entries.into_iter().map(|entry| {
+                                        let (fitting, id) = (fitting.clone(), entry.id.clone());
+                                        let is_active = active.as_deref() == Some(entry.id.as_str());
+                                        view! {
+                                            <button class="fitting-picker-entry" class:active=is_active title=entry.label.clone()
+                                                disabled=move || session.readonly()
+                                                on:click=move |_| { state.apply_arrangement(&fitting, &id); open.set(None); }>
+                                                {entry.label.clone()}
+                                                {entry.detail.clone().map(|d| view! { <small>{format!(" · {d}")}</small> })}
+                                            </button>
+                                        }
+                                    }).collect_view()}
+                                </section>
+                            }
+                        }).collect_view()}
+                    </div>
                 </div>
             }
         })}

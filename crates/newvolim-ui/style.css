@@ -1125,7 +1125,7 @@ button { cursor: pointer; }
 .fitting-controls { display:flex; flex-direction:column; gap:4px; min-width:0; flex:1; }
 .fitting-main { display:flex; align-items:stretch; }
 .fitting-controls .plain-button.active, .fitting-choice.active { background:var(--accent); color:#fff; border-color:var(--accent); }
-.fitting-title { max-width:12em; overflow:hidden; text-overflow:ellipsis; font-weight:600; color:var(--text); }
+.fitting-title { max-width:9em; overflow:hidden; text-overflow:ellipsis; font-weight:600; color:var(--text); }
 .fitting-save-name { width:7em; padding:2px 4px; background:var(--bg-deep); color:var(--text); border:1px solid var(--border); border-radius:3px; }
 /* Details: side-by-side columns over the full ribbon width, one bounded height; long lists scroll in their column. */
 .fitting-panel { display:grid; grid-auto-flow:column; grid-auto-columns:minmax(220px, 1fr); gap:0; height:150px; border-top:1px solid var(--border-soft); font-size:11px; }
@@ -1139,9 +1139,21 @@ button { cursor: pointer; }
 .fitting-controls select.compact-select { width:7.2em; }
 .fitting-controls select.fitting-layout { width:6.5em; }
 .fitting-links { display:flex; flex-wrap:wrap; align-items:center; gap:2px 6px; max-width:300px; }
-.fitting-save-name { width:5.5em !important; }
+.fitting-save-name { width:4.5em !important; }
 .fitting-controls .ribbon-number input { width:3.4em; }
 .fitting-section > .plain-button { align-self:flex-start; }
+.fitting-main-arrangement, .fitting-picker-toggle { max-width:9em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fitting-picker-toggle { max-width:12em; }
+/* All arrangements: a fixed popover over the panes, groups in columns, scrolling inside. */
+.fitting-picker { position:fixed; z-index:1000; width:min(760px, calc(100vw - 16px)); max-height:min(60vh, 520px); display:flex; flex-direction:column; background:var(--panel); border:1px solid var(--border); border-radius:6px; box-shadow:0 8px 28px rgba(0,0,0,.45); font-size:12px; }
+.fitting-picker-head { display:flex; align-items:center; gap:8px; padding:6px 8px; border-bottom:1px solid var(--border-soft); }
+.fitting-picker-head input { flex:1; padding:3px 6px; background:var(--bg-deep); color:var(--text); border:1px solid var(--border); border-radius:4px; }
+.fitting-picker-groups { overflow:auto; padding:6px 8px; column-width:220px; column-gap:14px; }
+.fitting-picker-group { break-inside:avoid; margin-bottom:8px; display:flex; flex-direction:column; }
+.fitting-picker-group h4 { margin:0 0 2px; font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:.03em; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.fitting-picker-entry { text-align:left; background:none; border:1px solid transparent; border-radius:3px; color:var(--text); padding:2px 5px; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer; }
+.fitting-picker-entry:hover { background:var(--bg-deep); }
+.fitting-picker-entry.active { background:var(--accent); color:#fff; }
 .fitting-saved { max-width:9em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .fitting-props th { text-align:left; font-weight:500; color:var(--muted); padding:0 8px 0 0; white-space:nowrap; vertical-align:top; }
 .fitting-props td { padding:0 6px 0 0; font-variant-numeric:tabular-nums; }

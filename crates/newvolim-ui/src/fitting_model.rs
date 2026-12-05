@@ -389,6 +389,147 @@ pub(crate) fn arrangement_placement(
     Some(newvolim_fitting::Placement { rotation_xyzw: pose.rotation_xyzw, translation_xyz: pose.translation_xyz })
 }
 
+/// Kinds offered as direct buttons, in this order.
+pub(crate) const MAIN_ARRANGEMENT_KINDS: [&str; 3] = ["overview", "best", "partial"];
+
+/// The arrangements shown as direct buttons: one per main kind (producer-written), in kind order.
+pub(crate) fn main_arrangements(fitting: &Fitting) -> Vec<&Arrangement> {
+    MAIN_ARRANGEMENT_KINDS
+        .iter()
+        .filter_map(|kind| fitting.arrangements.iter().find(|a| a.kind == *kind && a.author == newvolim_fitting::Author::Producer))
+        .collect()
+}
+
+/// One entry of the arrangement picker.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ArrangementEntry {
+    pub id: String,
+    /// What the user reads (never the raw id when a label exists).
+    pub label: String,
+    /// Short extra text, e.g. a score.
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ArrangementGroup {
+    pub title: String,
+    pub entries: Vec<ArrangementEntry>,
+}
+
+fn arrangement_label(a: &Arrangement) -> String {
+    if a.label.trim().is_empty() { a.id.clone() } else { a.label.clone() }
+}
+
+/// A question's display title: the search's title when known, else its id without a `Q-` prefix.
+fn question_title(question: &str, titles: &std::collections::HashMap<String, String>) -> String {
+    titles.get(question).cloned().unwrap_or_else(|| question.strip_prefix("Q-").unwrap_or(question).to_owned())
+}
+
+/// The arrangements that are not main buttons, grouped for the picker: one group per question (its alternatives,
+/// with the question's own part stripped from their labels, highest score first), then "Saved and evaluated"
+/// (user arrangements and evaluated ones, newest first), then everything else. `filter` keeps entries whose
+/// label or group title contains it (case-insensitive); empty groups are dropped.
+pub(crate) fn arrangement_groups(
+    fitting: &Fitting,
+    question_titles: &std::collections::HashMap<String, String>,
+    filter: &str,
+) -> Vec<ArrangementGroup> {
+    let main: HashSet<&str> = main_arrangements(fitting).iter().map(|a| a.id.as_str()).collect();
+    let by_id = |id: &str| fitting.arrangements.iter().find(|a| a.id == id);
+    let score = |a: &Arrangement| a.score.filter(|s| s.is_finite());
+    let mut used: HashSet<String> = HashSet::new();
+    let mut groups = Vec::new();
+    // Questions in the order the fitting lists them, then questions only named by arrangement metadata.
+    let mut questions: Vec<(String, Vec<(Option<String>, String)>)> = fitting
+        .questions
+        .iter()
+        .map(|q| {
+            let mut members: Vec<(Option<String>, String)> =
+                q.alternatives.iter().map(|alt| (Some(alt.alternative.clone()), alt.arrangement.clone())).collect();
+            if let Some(whole) = &q.arrangement {
+                members.insert(0, (None, whole.clone()));
+            }
+            (q.question.clone(), members)
+        })
+        .collect();
+    for a in &fitting.arrangements {
+        if let Some(q) = a.metadata.get("question").and_then(|q| q.as_str()) {
+            match questions.iter_mut().find(|(id, _)| id == q) {
+                Some((_, members)) if !members.iter().any(|(_, id)| *id == a.id) => members.push((None, a.id.clone())),
+                Some(_) => {}
+                None => questions.push((q.to_owned(), vec![(None, a.id.clone())])),
+            }
+        }
+    }
+    for (question, members) in questions {
+        let title = question_title(&question, question_titles);
+        let short = question.strip_prefix("Q-").unwrap_or(&question).to_owned();
+        let mut entries: Vec<(Option<f64>, ArrangementEntry)> = members
+            .iter()
+            .filter_map(|(_, id)| by_id(id))
+            .filter(|a| !main.contains(a.id.as_str()) || a.kind == "best")
+            .map(|a| {
+                let mut label = arrangement_label(a);
+                // "junction:12|13: pose X (P 0.05)" under the question "junction:12|13" reads as "pose X (P 0.05)".
+                if let Some(rest) = label.strip_prefix(&format!("{short}: ")) {
+                    label = rest.to_owned();
+                }
+                (score(a), ArrangementEntry { id: a.id.clone(), label, detail: None })
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.unwrap_or(f64::NEG_INFINITY).total_cmp(&a.0.unwrap_or(f64::NEG_INFINITY)));
+        let mut seen = HashSet::new();
+        let entries: Vec<ArrangementEntry> = entries.into_iter().map(|(_, e)| e).filter(|e| seen.insert(e.id.clone())).collect();
+        for e in &entries {
+            used.insert(e.id.clone());
+        }
+        if !entries.is_empty() {
+            groups.push(ArrangementGroup { title, entries });
+        }
+    }
+    let evaluated = |a: &Arrangement| a.author == newvolim_fitting::Author::User || a.kind.contains("eval") || a.id.starts_with("eval.");
+    let mut saved: Vec<&Arrangement> =
+        fitting.arrangements.iter().filter(|a| !used.contains(&a.id) && !main.contains(a.id.as_str()) && evaluated(a)).collect();
+    saved.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    let saved_entries: Vec<ArrangementEntry> = saved
+        .iter()
+        .map(|a| ArrangementEntry {
+            id: a.id.clone(),
+            label: arrangement_label(a),
+            detail: (a.author == newvolim_fitting::Author::User).then(|| "saved".to_owned()),
+        })
+        .collect();
+    for e in &saved_entries {
+        used.insert(e.id.clone());
+    }
+    if !saved_entries.is_empty() {
+        groups.push(ArrangementGroup { title: "Saved and evaluated".into(), entries: saved_entries });
+    }
+    let other: Vec<ArrangementEntry> = fitting
+        .arrangements
+        .iter()
+        .filter(|a| !used.contains(&a.id) && !main.contains(a.id.as_str()))
+        .map(|a| ArrangementEntry { id: a.id.clone(), label: arrangement_label(a), detail: None })
+        .collect();
+    if !other.is_empty() {
+        groups.push(ArrangementGroup { title: "Other".into(), entries: other });
+    }
+    let needle = filter.trim().to_lowercase();
+    if needle.is_empty() {
+        return groups;
+    }
+    groups
+        .into_iter()
+        .filter_map(|mut g| {
+            let title_hit = g.title.to_lowercase().contains(&needle);
+            if !title_hit {
+                g.entries.retain(|e| e.label.to_lowercase().contains(&needle));
+            }
+            (!g.entries.is_empty()).then_some(g)
+        })
+        .collect()
+}
+
 /// Natural sort key: digit runs compare by value ("2" < "10").
 pub(crate) fn natural_key(text: &str) -> Vec<(u8, u64, String)> {
     let mut out = Vec::new();
@@ -656,5 +797,47 @@ mod tests {
         assert_eq!(name_group("10b"), "10");
         assert_eq!(name_group("disk 7a"), "disk 7");
         assert!(natural_key("2") < natural_key("10"));
+    }
+
+    #[test]
+    fn arrangement_picker_groups_questions_saved_and_other() {
+        let f: Fitting = serde_json::from_value(json!({
+            "id": "f", "members": [{"id": "a", "datasetId": "A"}],
+            "arrangements": [
+                {"id": "overview", "label": "Overview", "kind": "overview"},
+                {"id": "best", "label": "Best assembly", "kind": "best", "score": 0.5},
+                {"id": "partial", "label": "As far as known", "kind": "partial"},
+                {"id": "q.j1.A", "label": "junction:1|2: pose A (P 0.10)", "kind": "alternative", "score": 0.1,
+                 "metadata": {"question": "Q-junction:1|2"}},
+                {"id": "q.j1.B", "label": "junction:1|2: pose B (P 0.60)", "kind": "alternative", "score": 0.6,
+                 "metadata": {"question": "Q-junction:1|2"}},
+                {"id": "q.siblings:disk13.alt2", "label": "siblings:disk13: swap", "kind": "alternative",
+                 "metadata": {"question": "Q-siblings:disk13"}},
+                {"id": "eval.user-1", "label": "Evaluated hand pose", "kind": "evaluated", "createdAtMs": 5},
+                {"id": "user-2", "label": "My pose", "author": "user", "createdAtMs": 9},
+                {"id": "misc", "label": "Something else", "kind": "alternative"}
+            ],
+            "questions": [{"question": "Q-junction:1|2", "alternatives": [
+                {"alternative": "none", "arrangement": "best"}, {"alternative": "A", "arrangement": "q.j1.A"},
+                {"alternative": "B", "arrangement": "q.j1.B"}]}]
+        }))
+        .unwrap();
+        assert_eq!(main_arrangements(&f).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["overview", "best", "partial"]);
+        let titles = std::collections::HashMap::from([("Q-junction:1|2".to_owned(), "Which pose joins 1 and 2?".to_owned())]);
+        let groups = arrangement_groups(&f, &titles, "");
+        let names: Vec<&str> = groups.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(names, ["Which pose joins 1 and 2?", "siblings:disk13", "Saved and evaluated", "Other"]);
+        // Alternatives by score, the question's part stripped; best stays listed as an alternative.
+        let labels: Vec<&str> = groups[0].entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["pose B (P 0.60)", "Best assembly", "pose A (P 0.10)"]);
+        assert_eq!(groups[1].entries[0].id, "q.siblings:disk13.alt2");
+        assert_eq!(groups[1].entries[0].label, "swap");
+        // Newest first.
+        assert_eq!(groups[2].entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["user-2", "eval.user-1"]);
+        assert_eq!(groups[3].entries[0].id, "misc");
+        // Search by label or by question title.
+        let hits = arrangement_groups(&f, &titles, "swap");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(arrangement_groups(&f, &titles, "joins 1")[0].entries.len(), 3);
     }
 }
