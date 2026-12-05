@@ -106,6 +106,7 @@ newvolim-portable = { path = "../newvolim-portable", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-api-contracts = { path = "../newvolim-api-contracts" }
 newvolim-search-status = { path = "../newvolim-search-status" }
+newvolim-fitting = { path = "../newvolim-fitting" }
 newvolim-residency = { path = "../newvolim-residency" }
 newvolim-cache = { path = "../newvolim-cache" }
 newvolim-scene = { path = "../newvolim-scene" }

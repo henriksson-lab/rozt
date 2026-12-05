@@ -25,6 +25,7 @@ mod dataset_version_store;
 mod deformation_store;
 mod features;
 mod filesystem_capability;
+mod fittings;
 mod http;
 mod image_placement;
 mod inspect_job;

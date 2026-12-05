@@ -738,6 +738,7 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let ra = state.sessions.revision_for("A", &a).unwrap();
     let rb = state.sessions.revision_for("B", &b).unwrap();
@@ -2912,6 +2913,7 @@ async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let app = app_router(state, Vec::new(), None);
     let call = |method: &str, uri: &str, headers: Option<&HeaderMap>| {
@@ -3062,6 +3064,7 @@ async fn segment_map_routes_split_redo_detach_and_list_fragments() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let app = app_router(state, Vec::new(), None);
     let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
@@ -3206,6 +3209,7 @@ async fn segment_map_routes_merge_refuse_stale_revisions_and_undo() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let app = app_router(state, Vec::new(), None);
     let call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
@@ -3331,6 +3335,7 @@ async fn cors_allows_only_configured_origins_on_discovery_and_chunk_routes() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let app = app_router(
         state,
@@ -3425,6 +3430,7 @@ async fn loopback_routes_expose_only_named_dataset_metadata_and_normal_assets() 
             movies: MovieStore::default(),
             views: ViewStore::default(),
             search_status: crate::search_status::SearchStatusStore::default(),
+            fittings: crate::fittings::FittingStore::default(),
         },
         vec![],
         None,
@@ -3526,6 +3532,7 @@ async fn page_dir_serves_the_built_page_beside_the_api() {
             movies: MovieStore::default(),
             views: ViewStore::default(),
             search_status: crate::search_status::SearchStatusStore::default(),
+            fittings: crate::fittings::FittingStore::default(),
         }
     };
     let get = |app: Router, uri: &str| {
@@ -3614,6 +3621,7 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let session = state.sessions.session_for("cells3d", &root).unwrap();
     let authorities = session
@@ -3837,6 +3845,7 @@ async fn trace_graph_overlay_saves_without_modifying_source() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let annotation_state = DatasetAnnotationRouteState::from_ref(&state);
     assert_eq!(
@@ -3926,6 +3935,7 @@ async fn annotation_routes_edit_geojson_and_project_into_the_3d_camera() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let app = app_router(state, vec![], None);
     let call = |app: Router, method: &str, uri: String, body: Option<String>| {
@@ -4110,6 +4120,7 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let app = app_router(state.clone(), vec![], None);
 
@@ -4312,6 +4323,7 @@ async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     };
     let app = app_router(state, vec![], None);
     let call = |app: Router, method: &str, uri: String, body: Option<serde_json::Value>| {
@@ -4550,6 +4562,7 @@ fn content_chunk_test_state(root: &std::path::Path) -> AppState {
         movies: MovieStore::default(),
         views: ViewStore::default(),
         search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
     }
 }
 
@@ -5048,6 +5061,9 @@ fn content_chunk_paths_render_and_etags_follow_the_key() {
 
 #[path = "search_status/tests/routes.rs"]
 mod search_status_route_tests;
+
+#[path = "fittings/tests/routes.rs"]
+mod fitting_route_tests;
 
 /// Read-only accounts can follow a search but not answer (AuthStore is built only here, in tests.rs).
 #[tokio::test]

@@ -56,6 +56,7 @@ pub(super) struct AppState {
     pub(super) movies: MovieStore,
     pub(super) views: ViewStore,
     pub(super) search_status: crate::search_status::SearchStatusStore,
+    pub(super) fittings: crate::fittings::FittingStore,
     pub(super) render_queue: mpsc::Sender<RenderDispatchCommand>,
     pub(super) source_chunks: SourceChunkService,
     pub(super) blocking_work: BlockingWorkLimiter,
@@ -97,6 +98,12 @@ impl AppState {
                 ),
             )
         }
+    }
+}
+
+impl axum::extract::FromRef<AppState> for crate::fittings::FittingStore {
+    fn from_ref(state: &AppState) -> Self {
+        state.fittings.clone()
     }
 }
 

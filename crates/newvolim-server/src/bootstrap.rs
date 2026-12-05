@@ -193,6 +193,8 @@ use tower_http::{
     services::ServeDir,
 };
 
+/// Request body limit of whole fittings and link sets (about 400 000 links).
+const FITTING_BODY_LIMIT: usize = 128 * 1024 * 1024;
 const REVALIDATE_CACHE_CONTROL: HeaderValue = HeaderValue::from_static("no-cache");
 const IMMUTABLE_CACHE_CONTROL: HeaderValue =
     HeaderValue::from_static("public, max-age=31536000, immutable");
@@ -662,6 +664,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         search_status_policy,
         crate::search_status::store::parse_source_args(&args.search_status)?,
     )?;
+    let fittings = crate::fittings::FittingStore::open(state_root.as_ref().map(|root| root.join("fittings")))?;
     let uploads = UploadStore::open(
         state_root
             .as_ref()
@@ -744,6 +747,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         movies,
         views,
         search_status,
+        fittings,
     };
     for root in state
         .registry_config
@@ -1321,6 +1325,20 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::SearchStatusQuestions, _, _>(get_search_status_questions)
         .bound_json_route::<endpoints::SearchStatusAnswer, _, _>(answer_search_status_question)
         .bound_json_route::<endpoints::SearchStatusWithdraw, _, _>(withdraw_search_status_decision)
+        .bound_json_route::<endpoints::FittingsList, _, _>(crate::fittings::routes::list_fittings)
+        .bound_json_route::<endpoints::FittingGet, _, _>(crate::fittings::routes::get_fitting)
+        .bound_transport_layered_route::<endpoints::FittingPut, _, _, _>(
+            crate::fittings::routes::put_fitting,
+            DefaultBodyLimit::max(FITTING_BODY_LIMIT),
+        )
+        .bound_json_route::<endpoints::FittingArrangements, _, _>(crate::fittings::routes::list_arrangements)
+        .bound_json_route::<endpoints::FittingArrangementPut, _, _>(crate::fittings::routes::put_arrangement)
+        .bound_json_route::<endpoints::FittingArrangementDelete, _, _>(crate::fittings::routes::delete_arrangement)
+        .bound_transport_layered_route::<endpoints::FittingLinkSetPut, _, _, _>(
+            crate::fittings::routes::put_link_set,
+            DefaultBodyLimit::max(FITTING_BODY_LIMIT),
+        )
+        .bound_json_route::<endpoints::FittingLinkSetDelete, _, _>(crate::fittings::routes::delete_link_set)
         // A route layer, so the gate sees the matched route pattern it looks the policy up by.
         .route_layer(middleware::from_fn_with_state(auth, auth_gate))
         .route_layer(middleware::from_fn_with_state(
