@@ -33,6 +33,13 @@ pub struct ViewerSnapshot {
     pub fittings: Vec<FittingViewState>,
 }
 
+/// A composed placement with rounding noise removed from its rotation: components below 1e-9 become zero, so
+/// an axis-aligned pose stays exactly axis-aligned (renderers treat any tilt as an oblique layer).
+fn without_rounding_noise(placement: RigidPlacement) -> RigidPlacement {
+    let rotation = placement.rotation_xyzw.map(|v| if v.abs() < 1e-9 { 0.0 } else { v });
+    RigidPlacement::new(rotation, placement.translation_xyz).unwrap_or(placement)
+}
+
 /// A fitting attached to a view, and how its link sets are shown.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -248,6 +255,52 @@ pub struct SavedChannelWindow {
 }
 
 impl ViewerSnapshot {
+    /// The same scene with an unrotated reference image. Every pane, camera and slice is expressed in the
+    /// reference image's own frame, so a rotated reference (`primary` with a rotating placement) shows
+    /// exactly what this snapshot shows: each placement composed with the inverse of the reference
+    /// placement and then the reference's translation, which the reference keeps. Snapshots without a
+    /// rotated reference, or with legacy translation-only instances, are returned unchanged.
+    pub fn with_unrotated_reference(&self) -> Self {
+        let Some(reference) = self
+            .image_instances
+            .iter()
+            .find(|instance| instance.instance_id == "primary")
+            .and_then(|instance| instance.placement)
+        else {
+            return self.clone();
+        };
+        if reference.rotation_xyzw == [0.0, 0.0, 0.0, 1.0]
+            || self.image_instances.iter().any(|instance| instance.placement.is_none())
+        {
+            return self.clone();
+        }
+        // Keep the reference's translation, so world coordinates (position readouts) stay close.
+        let (Ok(inverse), Ok(translation)) =
+            (reference.inverse(), RigidPlacement::new([0.0, 0.0, 0.0, 1.0], reference.translation_xyz))
+        else {
+            return self.clone();
+        };
+        let mut out = self.clone();
+        for instance in &mut out.image_instances {
+            instance.placement = if instance.instance_id == "primary" {
+                Some(translation)
+            } else {
+                instance
+                    .placement
+                    .and_then(|placement| placement.then(inverse).and_then(|p| p.then(translation)).ok())
+                    .map(without_rounding_noise)
+            };
+        }
+        for overlay in &mut out.instance_overlays {
+            if let Some(owner) = out.image_instances.iter().find(|i| i.instance_id == overlay.instance_id) {
+                if let Some(placement) = owner.placement {
+                    overlay.placement = placement;
+                }
+            }
+        }
+        out
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1 && self.schema_version != VIEWER_SNAPSHOT_VERSION {
             return Err(format!(
@@ -986,5 +1039,44 @@ mod tests {
         view.fittings.truncate(1);
         view.fittings[0].style.width = f32::NAN;
         assert!(view.validate().is_err());
+    }
+
+    #[test]
+    fn a_rotated_reference_is_expressed_by_its_inverse() {
+        let instance = |id: &str, placement: RigidPlacement| SavedImageInstance {
+            instance_id: id.into(),
+            dataset_id: id.into(),
+            source_revision: "r".into(),
+            visible: true,
+            translation_xyz: [0.0; 3],
+            placement: Some(placement),
+            deformation: None,
+            pick_excluded: false,
+        };
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let reference = RigidPlacement::new([0.0, 0.0, h, h], [10.0, -4.0, 2.0]).unwrap();
+        let peer = RigidPlacement::new([h, 0.0, 0.0, h], [3.0, 5.0, 7.0]).unwrap();
+        let view = snapshot(vec![instance("primary", reference), instance("peer", peer)]);
+        let unrotated = view.with_unrotated_reference();
+        let new_reference = unrotated.image_instances[0].placement.unwrap();
+        assert_eq!(new_reference.rotation_xyzw, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(new_reference.translation_xyz, reference.translation_xyz);
+        // The peer relative to the reference is unchanged.
+        let before = peer.then(reference.inverse().unwrap()).unwrap();
+        let after = unrotated.image_instances[1].placement.unwrap().then(new_reference.inverse().unwrap()).unwrap();
+        for p in [[1.0, 2.0, 3.0], [-5.0, 0.5, 9.0]] {
+            let (a, b) = (before.transform_point(p), after.transform_point(p));
+            assert!((0..3).all(|d| (a[d] - b[d]).abs() < 1e-9));
+        }
+        unrotated.validate().unwrap();
+        // Rotations about z only stay exactly about z.
+        let z_peer = RigidPlacement::new([0.0, 0.0, 0.3, 0.9539392014169457], [1.0, 2.0, 3.0]).unwrap();
+        let z_ref = RigidPlacement::new([0.0, 0.0, -0.2, 0.9797958971132712], [4.0, 0.0, 0.0]).unwrap();
+        let z_view = snapshot(vec![instance("primary", z_ref), instance("peer", z_peer)]).with_unrotated_reference();
+        let q = z_view.image_instances[1].placement.unwrap().rotation_xyzw;
+        assert_eq!((q[0], q[1]), (0.0, 0.0));
+        // An unrotated reference keeps the snapshot as it is.
+        let plain = snapshot(vec![instance("primary", RigidPlacement::new([0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 3.0]).unwrap()), instance("peer", peer)]);
+        assert_eq!(plain.with_unrotated_reference(), plain);
     }
 }

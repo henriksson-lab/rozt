@@ -144,6 +144,8 @@ impl ImageGroupApplication {
         sources: HashMap<String, PathBuf>,
     ) -> Result<Vec<LayerChannelSummary>, ImageGroupError> {
         let application = self.clone();
+        // A rotated reference is restored as the same scene with an unrotated reference.
+        let snapshot = snapshot.with_unrotated_reference();
         self.run("comparison restore", move || {
             application.restore_comparison(&dataset, &root, &snapshot, &sources)
         })

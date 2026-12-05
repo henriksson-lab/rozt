@@ -122,7 +122,16 @@ The image instances of the view must show the members (by `instanceId`, else `da
 ### Links into a view
 
 `/?sharedView=TOKEN&fitting=ID&arrangement=ARR` opens the view, attaches the fitting and applies the arrangement
-once the view is ready. The Searches page uses this for a question's alternatives when a fitting of that search
+once the view is ready (its images and placements restored and the fitting loaded). Encode the values as URL
+query values (`:` as `%3A`; `.` needs no encoding); both forms are accepted.
+
+### Rotated reference image
+
+The panes, the camera and the slices of a view are expressed in the reference (`primary`) image's own frame. A
+view whose reference has a rotating placement is therefore restored as the same scene with an unrotated
+reference: every placement is composed with the inverse of the reference placement
+(`ViewerSnapshot::with_unrotated_reference`, applied by the viewer and by `POST .../layers/restore`). Relative
+poses, and so everything shown, are unchanged. Producers may write either form. The Searches page uses this for a question's alternatives when a fitting of that search
 has `view` set and a `questions` entry for the question.
 
 ## Viewer
@@ -165,11 +174,15 @@ current arrangement.
 ### Fitting ribbon
 
 - **Fitting**: attach a fitting whose members show the open images (or detach / reload).
-- **Arrangements**: one button per producer arrangement; a click applies it. **Rows** lays all images out in rows
-  by group (member groups, else the name without its trailing letters); **Grid** lays them out in name order.
-- **Saved**: arrangements users saved; **Save** stores where the images are now as a new arrangement
-  (`author: user`, id `user-<ms>`, `metadata.basedOn` = the active arrangement), in the frame of the active
-  arrangement so the producer reads it in its own frame.
+- **Arrangements**: one button for each main kind the producer wrote (`overview`, `best`, `partial`), then one
+  button for all the others. It opens a searchable list over the panes, in columns: one group per question (the
+  search's question title; its alternatives by score, with the question's part stripped from their labels), then
+  "Saved and evaluated" (user arrangements and kinds containing `eval`, newest first), then the rest. The active
+  arrangement is highlighted: a main button, or the list button showing its label. **Lay out…** arranges all
+  images in rows by group (member groups, else the name without its trailing letters) or on a grid by name.
+- **Save**: stores where the images are now as a new arrangement (`author: user`, id `user-<ms>`,
+  `metadata.basedOn` = the active arrangement), in the frame of the active arrangement so the producer reads it
+  in its own frame.
 - **Links**: colour by and width by (dropdowns: category / score / length / link set; same for all / score / length),
   minimum score, line width, 3D on/off.
 - **Details** (hidden until **Show details**): side-by-side columns over the ribbon width at one bounded height,

@@ -562,6 +562,9 @@ impl MovieRequestController {
         let Some(context) = self.requests.context() else {
             return;
         };
+        // Views saved with a rotated reference image restore as the same scene with an unrotated
+        // reference (every placement composed with its inverse); the caller applies this snapshot.
+        let snapshot = snapshot.with_unrotated_reference();
         let token = self.comparison_restore.begin();
         self.comparison_pending.set_value(true);
         let target = dataset_route::<newvolim_api_contracts::endpoints::DisplayComparisonRestore>(
