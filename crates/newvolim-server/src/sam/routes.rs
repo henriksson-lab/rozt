@@ -270,3 +270,29 @@ pub(crate) async fn sam_accept(
         .map(Json)
         .map_err(sam_application_error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use newvolim_api_contracts::RouteContract;
+
+    fn sam_preview_response<R: RouteContract<Response = Vec<u8>>>(
+    ) -> Result<BinaryRouteResponse<R>, CanonicalApiError> {
+        BinaryRouteResponse::<R>::from_parts(
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(SAM_PREVIEW_BINARY_CONTENT_TYPE),
+            )],
+            vec![0],
+        )
+    }
+
+    /// The handlers above label SAM preview bytes with the SAM preview media type; each route's
+    /// contract must declare that type, or the response check turns every preview into a 500.
+    #[test]
+    fn sam_preview_routes_accept_the_sam_preview_media_type() {
+        assert!(sam_preview_response::<endpoints::SamPreview>().is_ok());
+        assert!(sam_preview_response::<endpoints::SamWorkAreaPreview>().is_ok());
+        assert!(sam_preview_response::<endpoints::SamPropagationSlice>().is_ok());
+    }
+}

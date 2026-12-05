@@ -371,12 +371,14 @@ impl Session {
                         .is_some_and(|id| models.iter().any(|model| &model.revision_id == id))
                     {
                         // The server catalog is sorted for stable presentation, not by runtime
-                        // cost. In particular, Base+ sorts before Small and Tiny. Pick the
-                        // responsive interactive model deliberately instead of making catalog
-                        // ordering an accidental performance policy.
-                        let default = models
+                        // cost. In particular, Base+ sorts before Small and Tiny. Pick the default
+                        // deliberately instead of making catalog ordering a policy: micro-SAM's
+                        // light-microscopy ViT-B gives the cleanest single-click lumen masks on
+                        // light-sheet data (refinement clicks reuse its embedding), then the
+                        // responsive SAM2.1 Tiny.
+                        let default = ["microsam-vit-b-lm", "sam2.1-hiera-tiny"]
                             .iter()
-                            .find(|model| model.model_id == "sam2.1-hiera-tiny")
+                            .find_map(|id| models.iter().find(|model| model.model_id == *id))
                             .or_else(|| models.first())
                             .map(|model| model.revision_id.clone());
                         self.resources
