@@ -39,8 +39,18 @@ mod search;
 pub(crate) use search::execute_external_search;
 use execution_support::{now_ms, write_json_atomic};
 
+/// Stack for the job thread. Job code recurses through deep decoder and pyramid call chains that
+/// fit Linux's 8 MiB main-thread stack but overflow the 1 MiB main thread of Windows executables.
+const RUNNER_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn main() {
-    if let Err(error) = run() {
+    let result = std::thread::Builder::new()
+        .name("rozt-job".into())
+        .stack_size(RUNNER_STACK_BYTES)
+        .spawn(run)
+        .map_err(|error| format!("start the job thread: {error}"))
+        .and_then(|job| job.join().map_err(|_| "the job thread panicked".to_owned())?);
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }

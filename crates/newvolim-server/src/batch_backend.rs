@@ -281,13 +281,13 @@ mod tests {
             input_root: None,
         };
 
-        signal_process_if_same(&handle, libc::SIGSTOP).unwrap();
+        signal_process_if_same(&handle, ProcessSignal::Stop).unwrap();
         let paused = wait_for_state(pid, |state| state == 'T' || state == 't');
-        signal_process_if_same(&handle, libc::SIGCONT).unwrap();
+        signal_process_if_same(&handle, ProcessSignal::Continue).unwrap();
         let resumed = wait_for_state(pid, |state| state != 'T' && state != 't');
         // Exercise the exact cancellation order used by LocalProcessBackend.
-        signal_process_if_same(&handle, libc::SIGCONT).unwrap();
-        signal_process_if_same(&handle, libc::SIGTERM).unwrap();
+        signal_process_if_same(&handle, ProcessSignal::Continue).unwrap();
+        signal_process_if_same(&handle, ProcessSignal::Terminate).unwrap();
         let status = child.wait().unwrap();
 
         assert!(paused, "process did not enter a stopped state");

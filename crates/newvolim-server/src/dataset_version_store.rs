@@ -110,8 +110,7 @@ impl Inner {
         drop(output);
         std::fs::rename(&temporary, file)
             .map_err(|error| format!("publish {}: {error}", file.display()))?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(parent)
             .map_err(|error| format!("sync {}: {error}", parent.display()))
     }
 }

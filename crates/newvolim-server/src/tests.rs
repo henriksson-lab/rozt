@@ -825,6 +825,7 @@ fn test_services() -> (JobStore, AuthStore) {
             registration: None,
             bead: None,
             search: None,
+            runner: None,
         },
         output_roots: Vec::new(),
     })

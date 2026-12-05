@@ -3,7 +3,7 @@
 use super::contracts::{
     executable_artifact, linux_process_start_ticks, now_ms, process_identity_alive,
     signal_process_if_same, BackendExit, BackendHandle, BackendLaunch, BackendState, BatchBackend,
-    ComputeBackendId, ComputeBackendIdentity, LaunchedJob, LocalProcessHandle,
+    ComputeBackendId, ComputeBackendIdentity, LaunchedJob, LocalProcessHandle, ProcessSignal,
 };
 use newvolim_protocol::{JobArtifact, JobManifest};
 #[cfg(unix)]
@@ -83,6 +83,20 @@ impl BatchBackend for LocalProcessBackend {
             .kill_on_drop(false);
         #[cfg(unix)]
         command.as_std_mut().process_group(0);
+        #[cfg(windows)]
+        {
+            // A Windows process without these cannot load system DLLs (GPU drivers, sockets,
+            // crypto) reliably, so the otherwise cleared environment keeps them. No console
+            // window is opened for the runner.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            for name in ["SystemRoot", "windir", "SystemDrive", "TEMP", "TMP", "LOCALAPPDATA"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            command.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = command
             .spawn()
             .map_err(|error| format!("launch {}: {error}", self.runner.display()))?;
@@ -126,8 +140,10 @@ impl BatchBackend for LocalProcessBackend {
             BackendHandle::LocalProcess(handle) => {
                 // A stopped process cannot act on SIGTERM until it continues. Continue first so
                 // cancellation of a paused job reaches the ordinary two-phase cleanup path.
-                signal_process_if_same(handle, libc::SIGCONT)?;
-                signal_process_if_same(handle, libc::SIGTERM)
+                // Windows cannot stop a job, so there is nothing to continue there.
+                #[cfg(unix)]
+                signal_process_if_same(handle, ProcessSignal::Continue)?;
+                signal_process_if_same(handle, ProcessSignal::Terminate)
             }
             BackendHandle::Slurm(_) => Err("SLURM handle belongs to another backend".into()),
         }
@@ -135,14 +151,14 @@ impl BatchBackend for LocalProcessBackend {
 
     fn pause(&self, handle: &BackendHandle) -> Result<(), String> {
         match handle {
-            BackendHandle::LocalProcess(handle) => signal_process_if_same(handle, libc::SIGSTOP),
+            BackendHandle::LocalProcess(handle) => signal_process_if_same(handle, ProcessSignal::Stop),
             BackendHandle::Slurm(_) => Err("SLURM handle belongs to another backend".into()),
         }
     }
 
     fn resume(&self, handle: &BackendHandle) -> Result<(), String> {
         match handle {
-            BackendHandle::LocalProcess(handle) => signal_process_if_same(handle, libc::SIGCONT),
+            BackendHandle::LocalProcess(handle) => signal_process_if_same(handle, ProcessSignal::Continue),
             BackendHandle::Slurm(_) => Err("SLURM handle belongs to another backend".into()),
         }
     }

@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::Write,
     path::Path,
     sync::atomic::Ordering,
@@ -42,8 +42,7 @@ pub(super) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String>
         .map_err(|error| format!("write {}: {error}", temporary.display()))?;
     drop(output);
     fs::rename(&temporary, path).map_err(|error| format!("publish {}: {error}", path.display()))?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
+    crate::durable_dir::sync_directory(parent)
         .map_err(|error| format!("sync {}: {error}", parent.display()))
 }
 

@@ -23,6 +23,7 @@ mod dataset_identity;
 mod dataset_revision;
 mod dataset_version_store;
 mod deformation_store;
+mod durable_dir;
 mod features;
 mod filesystem_capability;
 mod fittings;
@@ -50,7 +51,7 @@ mod versioned_document;
 mod vessel_tracing;
 mod views;
 
-pub use bootstrap::run;
+pub use bootstrap::{run, run_embedded};
 
 #[cfg(test)]
 #[path = "../../../test-support/rust_semantic.rs"]

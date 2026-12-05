@@ -77,6 +77,10 @@ source-local = ["newvolim-io/source-local", "newvolim-portable/source-local"]
 source-http = ["newvolim-io/source-http", "newvolim-portable/source-http"]
 source-s3 = ["newvolim-io/source-s3", "newvolim-portable/source-s3"]
 sam-cuda = ["job-sam", "blockflow/sam-cuda"]
+# Path-checked writable-directory capabilities on targets without Linux's descriptor-relative
+# APIs (macOS, Windows). Off for the standalone server, which fails closed there; the single-user
+# desktop app enables it (see src/filesystem_capability/path_checked.rs).
+desktop-path-capability = []
 # Isolated release benchmark support. This is deliberately off in ordinary servers: the global
 # allocator records allocation traffic against explicitly scoped render phases.
 allocation-profiling = []
@@ -132,6 +136,9 @@ tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd", "cors", "fs", "set-header"] }
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
 ndarray = "0.17"

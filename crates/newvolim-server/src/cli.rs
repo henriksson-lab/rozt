@@ -152,6 +152,12 @@ pub(crate) struct Args {
     pub(crate) job_local_gpu_capacity: Option<u32>,
 
     /// Execute non-embedded batch jobs locally or submit them to a configured SLURM cluster.
+    /// Local-process job runner executable. Defaults to `rozt-job-runner` beside this binary;
+    /// an embedding host (the desktop app) names an executable that dispatches to
+    /// `newvolim_server::jobs::runner::main` when `ROZT_JOB_MANIFEST` is set.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) job_runner: Option<PathBuf>,
+
     #[arg(long, value_enum, default_value_t = JobBackendChoice::LocalProcess)]
     pub(crate) job_backend: JobBackendChoice,
 

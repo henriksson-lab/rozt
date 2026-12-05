@@ -1,7 +1,7 @@
 //! Durable job-repository filesystem primitives.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -74,15 +74,14 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<(
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
+    crate::durable_dir::sync_directory(path)
         .map_err(|error| format!("sync {}: {error}", path.display()))
 }
 
 pub(crate) fn remove_file_durable(path: &Path) -> Result<(), std::io::Error> {
     fs::remove_file(path)?;
     if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+        crate::durable_dir::sync_directory(parent)?;
     }
     Ok(())
 }

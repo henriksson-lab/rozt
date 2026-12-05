@@ -180,8 +180,7 @@ impl UploadStore {
             .and_then(|_| output.write_all(bytes))
             .and_then(|_| output.sync_all())
             .map_err(|error| format!("write upload chunk: {error}"))?;
-        File::open(path.parent().expect("upload file has parent"))
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(path.parent().expect("upload file has parent"))
             .map_err(|error| format!("sync upload data directory: {error}"))?;
         file.received = end;
         manifest.updated_at_ms = now_ms();
@@ -227,8 +226,7 @@ impl UploadStore {
         let retired = retired_root.join(format!("{id}.{}", Uuid::new_v4()));
         fs::rename(self.root.join(id), &retired)
             .map_err(|error| format!("durably retire upload: {error}"))?;
-        File::open(self.root.as_ref())
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(self.root.as_ref())
             .map_err(|error| format!("sync retired upload: {error}"))?;
         if let Err(error) = fs::remove_dir_all(&retired) {
             eprintln!("retired upload {} awaits purge: {error}", retired.display());
@@ -334,11 +332,9 @@ impl UploadStore {
         fs::rename(directory, &target).map_err(|error| {
             format!("quarantine corrupt upload {}: {error}", directory.display())
         })?;
-        File::open(self.root.as_ref())
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(self.root.as_ref())
             .map_err(|error| format!("sync upload root after quarantine: {error}"))?;
-        File::open(&quarantine)
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(&quarantine)
             .map_err(|error| format!("sync upload quarantine: {error}"))?;
         eprintln!("quarantined corrupt upload {}: {reason}", target.display());
         Ok(())
@@ -361,8 +357,7 @@ impl UploadStore {
             if !leased {
                 fs::remove_dir_all(&directory)
                     .map_err(|error| format!("reap expired upload {}: {error}", manifest.id))?;
-                File::open(self.root.as_ref())
-                    .and_then(|directory| directory.sync_all())
+                crate::durable_dir::sync_directory(self.root.as_ref())
                     .map_err(|error| format!("sync upload root after reaping: {error}"))?;
             }
         }
@@ -385,8 +380,7 @@ impl UploadStore {
                     .map_err(|error| format!("purge retired upload: {error}"))?;
             }
         }
-        File::open(&retired)
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(&retired)
             .map_err(|error| format!("sync retired upload directory: {error}"))
     }
 
@@ -442,8 +436,7 @@ impl UploadStore {
                 }
             }
             if leases.is_dir() {
-                File::open(&leases)
-                    .and_then(|directory| directory.sync_all())
+                crate::durable_dir::sync_directory(&leases)
                     .map_err(|error| format!("sync upload leases: {error}"))?;
             }
         }
@@ -518,8 +511,7 @@ impl UploadStore {
         drop(output);
         fs::rename(&temporary, &path)
             .map_err(|error| format!("replace upload manifest: {error}"))?;
-        File::open(path.parent().expect("manifest has parent"))
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(path.parent().expect("manifest has parent"))
             .map_err(|error| format!("sync upload manifest directory: {error}"))?;
         private_file(&path)
     }
@@ -539,8 +531,7 @@ fn sync_directory_chain(root: &Path, leaf: &Path) -> Result<(), String> {
         return Err("upload data parent escapes its root".into());
     }
     let mut current = root.to_owned();
-    File::open(&current)
-        .and_then(|directory| directory.sync_all())
+    crate::durable_dir::sync_directory(&current)
         .map_err(|error| format!("sync upload directory {}: {error}", current.display()))?;
     let relative = leaf
         .strip_prefix(root)
@@ -550,8 +541,7 @@ fn sync_directory_chain(root: &Path, leaf: &Path) -> Result<(), String> {
             return Err("upload path contains a non-normal component".into());
         };
         current.push(name);
-        File::open(&current)
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(&current)
             .map_err(|error| format!("sync upload directory {}: {error}", current.display()))?;
     }
     Ok(())
@@ -583,6 +573,9 @@ fn private_directory(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("secure directory {}: {error}", path.display()))?;
     }
+    // Windows: the state directory lives in the per-user profile, whose ACL is already private.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -593,6 +586,9 @@ fn private_file(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|error| format!("secure file {}: {error}", path.display()))?;
     }
+    // Windows: the state directory lives in the per-user profile, whose ACL is already private.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

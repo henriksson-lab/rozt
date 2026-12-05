@@ -220,6 +220,17 @@ pub(super) fn linux_process_start_ticks(pid: u32) -> Option<u64> {
         None
     }
 }
+/// A request to a local job process tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProcessSignal {
+    /// Suspend the process group (unix `SIGSTOP`).
+    Stop,
+    /// Resume a suspended process group (unix `SIGCONT`).
+    Continue,
+    /// Ask the process group to terminate (unix `SIGTERM`; Windows terminates the process tree).
+    Terminate,
+}
+
 pub(super) fn process_identity_alive(handle: &LocalProcessHandle) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -229,21 +240,44 @@ pub(super) fn process_identity_alive(handle: &LocalProcessHandle) -> bool {
                 .is_none_or(|expected| expected == ticks)
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    // Other unix targets have no cheap start-time identity, so a recycled PID cannot be told
+    // apart from the launched runner. `kill(pid, 0)` still distinguishes a live process from an
+    // exited one, which job supervision needs to observe completion and cancellation.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(pid) = libc::pid_t::try_from(handle.pid) else {
+            return false;
+        };
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        windows_process::alive(handle.pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = handle;
         false
     }
 }
+
 pub(super) fn signal_process_if_same(
     handle: &LocalProcessHandle,
-    signal: i32,
+    signal: ProcessSignal,
 ) -> Result<(), String> {
     if !process_identity_alive(handle) {
         return Ok(());
     }
     #[cfg(unix)]
     {
+        let signal = match signal {
+            ProcessSignal::Stop => libc::SIGSTOP,
+            ProcessSignal::Continue => libc::SIGCONT,
+            ProcessSignal::Terminate => libc::SIGTERM,
+        };
         let result = unsafe { libc::kill(-(handle.pid as libc::pid_t), signal) };
         if result != 0 {
             let group_error = std::io::Error::last_os_error();
@@ -258,11 +292,63 @@ pub(super) fn signal_process_if_same(
                 }
             }
         }
+        Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match signal {
+            // Windows has no process-group stop signal. Suspending threads of a foreign process
+            // tree is not reliable, so pause/resume is reported as unavailable instead.
+            ProcessSignal::Stop | ProcessSignal::Continue => Err(
+                "pausing and resuming local jobs is not available on Windows; cancel the job instead"
+                    .into(),
+            ),
+            ProcessSignal::Terminate => windows_process::terminate_tree(handle.pid),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = signal;
-        return Err("local process cancellation is not implemented on this platform".into());
+        Err("local process control is not implemented on this platform".into())
     }
-    Ok(())
+}
+
+#[cfg(windows)]
+mod windows_process {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    pub(super) fn alive(pid: u32) -> bool {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0_u32;
+        let queried = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
+        unsafe { CloseHandle(handle) };
+        queried && code == STILL_ACTIVE as u32
+    }
+
+    /// Terminate the runner and every process it started. The runner is launched without a
+    /// console, so there is no Ctrl-Break equivalent of `SIGTERM`; `taskkill /T /F` ends the
+    /// whole tree, and the job's two-phase cleanup then reconciles its outputs.
+    pub(super) fn terminate_tree(pid: u32) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|error| format!("run taskkill for local job process {pid}: {error}"))?;
+        if output.status.success() || !alive(pid) {
+            Ok(())
+        } else {
+            Err(format!(
+                "terminate local job process {pid}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
 }

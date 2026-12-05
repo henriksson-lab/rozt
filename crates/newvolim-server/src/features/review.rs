@@ -554,8 +554,7 @@ impl ReviewFeatures {
         if backup.exists() {
             fs::remove_dir_all(backup).map_err(|error| error.to_string())?;
         }
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(parent)
             .map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -571,8 +570,7 @@ impl ReviewFeatures {
                     .map_err(|error| error.to_string())?;
             }
         }
-        File::open(path)
-            .and_then(|directory| directory.sync_all())
+        crate::durable_dir::sync_directory(path)
             .map_err(|error| error.to_string())
     }
 

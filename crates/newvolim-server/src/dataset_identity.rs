@@ -17,6 +17,7 @@ fn physical_key(path: &Path) -> Result<String, String> {
     }
     #[cfg(not(unix))]
     {
+        let _ = metadata;
         let canonical = std::fs::canonicalize(path)
             .map_err(|error| format!("canonicalize dataset identity: {error}"))?;
         Ok(format!("local-path:{}", canonical.display()))

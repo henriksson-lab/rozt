@@ -91,6 +91,7 @@ impl JobStore {
         let registration_executable = workflows.registration;
         let bead_executable = workflows.bead;
         let search_executable = workflows.search;
+        let configured_runner = workflows.runner;
         if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return Err(format!(
                 "job directory must not be a symlink: {}",
@@ -176,10 +177,12 @@ impl JobStore {
         // executables remain content-addressed below. A build/version identity is stable and
         // sufficient for the in-process implementation contract.
         let server_artifact = compiled_in_server_artifact();
-        let runner = server_executable.with_file_name(if cfg!(windows) {
-            "rozt-job-runner.exe"
-        } else {
-            "rozt-job-runner"
+        let runner = configured_runner.unwrap_or_else(|| {
+            server_executable.with_file_name(if cfg!(windows) {
+                "rozt-job-runner.exe"
+            } else {
+                "rozt-job-runner"
+            })
         });
         let advertised_backend = if slurm.is_some() {
             ComputeBackendId::SLURM

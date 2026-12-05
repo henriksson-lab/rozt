@@ -32,6 +32,8 @@ pub(crate) struct WorkflowExecutables {
     pub bead: Option<PathBuf>,
     /// Executable of the generic external search job.
     pub search: Option<PathBuf>,
+    /// The local-process job runner. `None` selects `rozt-job-runner` beside the server binary.
+    pub runner: Option<PathBuf>,
 }
 
 pub(crate) struct JobStoreConfig {

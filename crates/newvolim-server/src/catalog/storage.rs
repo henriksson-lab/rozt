@@ -141,17 +141,25 @@ fn encoded_relative_path(root: &Path, path: &Path) -> Result<Vec<Vec<u8>>, Strin
         .collect()
 }
 
-#[cfg(unix)]
-fn decoded_relative_path(root: &Path, path: &[Vec<u8>]) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    path.iter().fold(root.to_owned(), |parent, component| {
-        parent.join(std::ffi::OsString::from_vec(component.clone()))
+fn decoded_relative_path(root: &Path, path: &[Vec<u8>]) -> Result<PathBuf, String> {
+    path.iter().try_fold(root.to_owned(), |parent, component| {
+        #[cfg(unix)]
+        let component = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(component.clone())
+        };
+        // Other targets encode names as WTF-8; only the UTF-8 subset is decoded back.
+        #[cfg(not(unix))]
+        let component = std::ffi::OsString::from(
+            String::from_utf8(component.clone())
+                .map_err(|_| "catalog move journal contains a non-UTF-8 name".to_owned())?,
+        );
+        Ok(parent.join(component))
     })
 }
 
 fn sync_catalog_directory(path: &Path) -> Result<(), String> {
-    std::fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
+    crate::durable_dir::sync_directory(path)
         .map_err(|error| format!("sync catalog directory {}: {error}", path.display()))
 }
 
@@ -255,18 +263,16 @@ pub(crate) fn recover_catalog_moves(root: &Path) -> Result<(), String> {
         if journal.phase != CatalogMovePhase::Prepared {
             continue;
         }
-        #[cfg(unix)]
         let pairs = journal
             .pairs
             .iter()
             .map(|(source, target)| {
-                (
-                    decoded_relative_path(root, source),
-                    decoded_relative_path(root, target),
-                )
+                Ok((
+                    decoded_relative_path(root, source)?,
+                    decoded_relative_path(root, target)?,
+                ))
             })
-            .collect::<Vec<_>>();
-        #[cfg(unix)]
+            .collect::<Result<Vec<_>, String>>()?;
         for (source, target) in &pairs {
             match (source.exists(), target.exists()) {
                 (true, false) => {
@@ -282,7 +288,6 @@ pub(crate) fn recover_catalog_moves(root: &Path) -> Result<(), String> {
                 }
             }
         }
-        #[cfg(unix)]
         {
             let mut parents = HashSet::new();
             for (source, target) in &pairs {

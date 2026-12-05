@@ -337,7 +337,35 @@ fn sam1_vit_b_revision(
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+    serve(Args::parse(), None).await
+}
+
+/// Serve ROZT inside another process (the desktop app). `args` are the server's command-line
+/// arguments without the program name; `listener` is an already bound socket, so the host
+/// knows the address before the stores open. `--bind` is ignored in favour of `listener`.
+pub async fn run_embedded<I, T>(
+    args: I,
+    listener: std::net::TcpListener,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args = Args::try_parse_from(
+        std::iter::once(std::ffi::OsString::from("newvolim-server"))
+            .chain(args.into_iter().map(Into::into)),
+    )?;
+    if args.command.is_some() {
+        return Err("an embedded ROZT server does not run administration commands".into());
+    }
+    listener.set_nonblocking(true)?;
+    serve(args, Some(listener)).await
+}
+
+async fn serve(
+    args: Args,
+    listener: Option<std::net::TcpListener>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let auth_db = args
         .auth_db
         .clone()
@@ -624,6 +652,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             registration: args.registration_job_executable.clone(),
             bead: args.bead_job_executable.clone(),
             search: args.search_job_executable.clone(),
+            runner: args.job_runner.clone(),
         },
         output_roots,
     })?;
@@ -669,7 +698,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         state_root
             .as_ref()
             .map(|root| root.join("uploads"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/rozt-uploads")),
+            .unwrap_or_else(|| std::env::temp_dir().join("rozt-uploads")),
     )?;
     let dataset_versions = DatasetVersionStore::open(state_root.as_deref())?;
     let sessions = SessionStore::with_pixels(pixels)
@@ -810,7 +839,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Open the socket before scheduling the expensive recursive metadata scan. This makes the
     // page and health endpoints reachable while the initial registry is populated in the
     // background, even when the configured root is a high-latency network filesystem.
-    let listener = tokio::net::TcpListener::bind(args.bind).await?;
+    let listener = match listener {
+        Some(listener) => tokio::net::TcpListener::from_std(listener)?,
+        None => tokio::net::TcpListener::bind(args.bind).await?,
+    };
     let registry_state = state.clone();
     let registry_catalog_context = catalog_context;
     tokio::spawn(async move {
@@ -922,25 +954,24 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn default_state_dir() -> Option<PathBuf> {
+/// `$XDG_STATE_HOME`, else `~/.local/state`; on Windows (no `HOME`) `%LOCALAPPDATA%`.
+fn state_home() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .map(|root| root.join("rozt/reviews"))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+}
+
+fn default_state_dir() -> Option<PathBuf> {
+    state_home().map(|root| root.join("rozt/reviews"))
 }
 
 fn default_job_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .map(|root| root.join("rozt/jobs"))
+    state_home().map(|root| root.join("rozt/jobs"))
 }
 
 fn default_auth_db() -> Option<PathBuf> {
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .map(|root| root.join("rozt/auth.sqlite3"))
+    state_home().map(|root| root.join("rozt/auth.sqlite3"))
 }
 
 fn run_admin_command(

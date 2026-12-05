@@ -182,6 +182,7 @@ fn bead_store_with_validator_and_output_roots(
             registration: None,
             bead: enabled.then(|| PathBuf::from("/bin/sh")),
             search: enabled.then(|| PathBuf::from("/bin/sh")),
+            runner: None,
         },
         output_roots,
     })
