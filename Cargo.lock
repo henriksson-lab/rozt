@@ -762,6 +762,7 @@ dependencies = [
 name = "blockflow"
 version = "0.1.0"
 dependencies = [
+ "blockflow-cluster",
  "blockflow-image-dataset",
  "blockflow-label-edit",
  "blockflow-progress",
@@ -782,6 +783,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "zarrs 0.23.14",
+]
+
+[[package]]
+name = "blockflow-cluster"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
