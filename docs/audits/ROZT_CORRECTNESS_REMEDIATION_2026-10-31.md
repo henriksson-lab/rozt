@@ -132,7 +132,7 @@ underlying ownership gap is not completion.
   feature discovery/access, and UI pane/request coordination behind narrow facades with private
   storage representations.
 - [x] **E3 — Update historical audit claims.** When all items above close, update
-  `ROZT_POST_REFACTOR_AUDIT_2026-10-31.md` with evidence and remove or qualify the premature
+  `docs/audits/ROZT_POST_REFACTOR_AUDIT_2026-10-31.md` with evidence and remove or qualify the premature
   statement that all P0/P1 findings were closed.
 
 ## Verification record

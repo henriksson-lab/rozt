@@ -25,7 +25,7 @@ batches.
 
 ## A. Shared properties and querying
 
-Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
+Authoritative design: `docs/plans/PROPERTY_SYSTEM_PLAN.md`.
 
 - [x] Add canonical concrete property key/value/schema/provenance/subject/scope/patch/predicate
       contracts with validation and legacy wire fixtures.
@@ -50,7 +50,7 @@ Authoritative design: `PROPERTY_SYSTEM_PLAN.md`.
 
 ## B. Client fetch, cache and startup correctness
 
-Authoritative design: `CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`.
+Authoritative design: `docs/plans/CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`.
 
 - [x] Replace status-only retry policy with typed transport/permanent/retryable/cancelled outcomes.
 - [x] Make single-flight owners publish typed outcomes and allow exactly one waiter to take over a
@@ -64,7 +64,7 @@ Authoritative design: `CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`.
 
 ## C. 3D rendering performance and API
 
-Authoritative design: `PALACE_RENDERING_OVERHAUL.md`.
+Authoritative design: `docs/plans/PALACE_RENDERING_OVERHAUL.md`.
 
 - [x] Compare current and pre-refactor release builds with identical datasets, camera traces,
       viewport/configuration and cold/warm state.

@@ -1,6 +1,6 @@
 # newvolim — plan
 
-**Status: implementation started.** The Stage-0 evidence log is in `STAGE0.md`; code for the
+**Status: implementation started.** The Stage-0 evidence log is in `docs/audits/STAGE0.md`; code for the
 workspace, OME-NGFF metadata boundary, scene vocabulary, render contract, CSR shell, and Tauri
 host is present under `crates/`. Gates that require a representative real dataset, Palace frame
 transport, or a portable backend remain open.
@@ -33,7 +33,7 @@ dataset as a reason to stop local implementation work.
 
 ### Current implementation checkpoint
 
-`STAGE0.md` is the authoritative command-by-command evidence log. The current local delivery is
+`docs/audits/STAGE0.md` is the authoritative command-by-command evidence log. The current local delivery is
 not merely scaffolded: it has a tested OME-NGFF/scene/source-policy foundation, a Linux desktop
 viewer smoke against the committed anisotropic fixture, browser and WebSocket frame admission,
 linked orthogonal views, point/polygon annotation persistence and 2D overlay, a bounded local
@@ -108,7 +108,7 @@ tables, our GUI) stays in newvolim.
 
 Background documents in `/data/henriksson/github/claude/volim`, worth reading in this order:
 
-- `HANDOVER.md` — the architecture research: out-of-core rendering, residency, LOD, IO,
+- `docs/audits/HANDOVER.md` — the architecture research: out-of-core rendering, residency, LOD, IO,
   annotations, and measured GPU limits.
 - `forme.md` — fork-vs-reimplement analysis of palace, with module measurements.
 - `PALACE_OURVIEWER.md` — integration design against `omezarr_viewers-rs`.

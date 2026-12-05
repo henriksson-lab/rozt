@@ -2,8 +2,8 @@
 
 ## Why this handover exists
 
-The completed goal implemented `PHYSICAL_MODULE_REORGANIZATION_PLAN.md` and every tracked finding
-in `PHYSICAL_MODULE_AUDIT_ROUND1.md`. The owner asked for a modular/plugin-like codebase that is
+The completed goal implemented `docs/plans/PHYSICAL_MODULE_REORGANIZATION_PLAN.md` and every tracked finding
+in `docs/audits/PHYSICAL_MODULE_AUDIT_ROUND1.md`. The owner asked for a modular/plugin-like codebase that is
 correct by design, keeps data/operations separate from GUI plumbing, avoids forwarding facades and
 broad service locators, and uses one clear physical owner per type. Files must remain below 5,000
 lines; one struct per file is preferred when the struct is substantial.

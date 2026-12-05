@@ -1,6 +1,6 @@
 # Deform ribbon: multi-knot editing, rigid+knot transforms, 3D knots (design, 2026-11-23)
 
-Status: agreed direction with the user; not implemented. Builds on `BSPLINE_TRANSFORM_LAYERS.md`
+Status: agreed direction with the user; not implemented. Builds on `docs/design/BSPLINE_TRANSFORM_LAYERS.md`
 (bspline_displacement_v1 layers) and `docs/bspline-sampling-notes.md` (clamping, ray box).
 
 ROZT is general-purpose: nothing here assumes slabs, pancreas, two layers, a cut plane, axis
@@ -147,7 +147,7 @@ and a link "Open Deform tab".
 5. Grid: refine x2, coarsen x2, extend/crop.
 6. 3D knots: format, Add z knots, 2D shader 3D texture, XZ/YZ handles, Palace 3-axis, 3D clamp.
 7. Region refinement (levels).
-Each step: unit tests + real-browser acceptance as in `BSPLINE_TRANSFORM_LAYERS.md` (pixel oracle
+Each step: unit tests + real-browser acceptance as in `docs/design/BSPLINE_TRANSFORM_LAYERS.md` (pixel oracle
 against a numpy reference that also evaluates placement and levels, interaction latency, no
 regressions for plain layers).
 

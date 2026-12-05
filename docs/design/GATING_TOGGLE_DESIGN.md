@@ -131,7 +131,7 @@ The logical object table exposes these Boolean columns:
 | `toggled` | `true` | accepted/included object |
 | `deleted` | `false` | deletion tombstone |
 
-For the native object table described in `NEWFORMAT.md`, producers may write
+For the native object table described in `docs/design/NEWFORMAT.md`, producers may write
 `columns/toggled` directly. It should be a compressed Boolean or bit-packed array aligned with the
 other columns. A missing array is a virtual all-true column and consumes no disk space.
 
@@ -316,7 +316,7 @@ Gate tokens avoid returning or resending hundreds of thousands of IDs. They bind
 result revision and expire quickly. Applying a stale token returns a conflict and asks the client
 to evaluate again.
 
-The browser response remains separate from the on-disk format, as described in `NEWFORMAT.md`.
+The browser response remains separate from the on-disk format, as described in `docs/design/NEWFORMAT.md`.
 Histogram bins, scatter samples, density grids and viewport objects should use compact binary
 columnar responses once behavior is stable. JSON is acceptable for an initial implementation.
 

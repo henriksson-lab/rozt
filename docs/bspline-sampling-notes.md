@@ -1,7 +1,7 @@
 # B-spline displacement: sampling cost and out-of-core notes (open, revisit)
 
 Status: discussion note, 2026-11-23. Step 1 below is implemented; the rest is not. To be revisited after the user has
-checked the B-spline layers in practice (see `BSPLINE_TRANSFORM_LAYERS.md` for the feature).
+checked the B-spline layers in practice (see `docs/design/BSPLINE_TRANSFORM_LAYERS.md` for the feature).
 
 ## Current state
 
@@ -96,7 +96,7 @@ bricks are reused, and only bricks newly reached by the displaced samples are re
 
 ## Suggested order if revisited
 
-1. **Done (2026-11-23; see `BSPLINE_TRANSFORM_LAYERS.md` section 11).** Decided by the user
+1. **Done (2026-11-23; see `docs/design/BSPLINE_TRANSFORM_LAYERS.md` section 11).** Decided by the user
    on 2026-11-23: do all of step 1, with clamping, after the merged main is published on 9876.
    Implemented as specified, with one addition: knots outside the grid count as zero neighbours.
    Server PUTs clamp a single changed knot and reject other folding grids with 400.

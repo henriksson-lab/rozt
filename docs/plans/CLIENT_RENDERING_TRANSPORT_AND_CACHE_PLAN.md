@@ -1,8 +1,8 @@
 # Client rendering, transport, and cache overhaul
 
-> Corrective follow-up: `RETAINED_2D_RENDERER_REDESIGN.md` records the retained-scene,
+> Corrective follow-up: `docs/design/RETAINED_2D_RENDERER_REDESIGN.md` records the retained-scene,
 > upload-budget, shared-context, and optional typed-worker redesign which replaced the earlier
-> immediate-mode implementation. `RETAINED_2D_RENDERER_ACCEPTANCE.md` is the current evidence
+> immediate-mode implementation. `docs/audits/RETAINED_2D_RENDERER_ACCEPTANCE.md` is the current evidence
 > ledger; this document continues to own the end-to-end transport/cache architecture.
 
 ## Implementation status (2026-11-04)
@@ -34,7 +34,7 @@ for `2079_merged_registered`, and multiple datasets can report `shared source ch
 without inserting chunk …`. The startup/single-flight correction below remains open.
 
 Open 3D performance follow-up: interactive server rendering may have regressed during the module
-and ownership refactor. `PALACE_RENDERING_OVERHAUL.md` now owns the cross-check against pre-refactor
+and ownership refactor. `docs/plans/PALACE_RENDERING_OVERHAUL.md` now owns the cross-check against pre-refactor
 release builds, full phase/allocation telemetry, optimization work and a possible persistent-scene
 API redesign. This client plan retains the end-to-end transport/presentation portion of that gate.
 
@@ -249,7 +249,7 @@ old and new source values: the front remains visible until the back meets a defi
 threshold, then swaps atomically. Pyramid transitions may cross-fade only when both represent the
 same semantic plane. Stale completions may warm caches but cannot modify `back` or `front`.
 
-This state machine supersedes `TILE_RENDER_STATE_MACHINE.md` where that document treats a
+This state machine supersedes `docs/design/TILE_RENDER_STATE_MACHINE.md` where that document treats a
 previously loaded URL as decoded data.
 
 ### Startup and shared-source fetch reliability follow-up
@@ -300,7 +300,7 @@ dataset state, duplicate a source request, or leave a cache claim permanently in
 ### WebGL ownership
 
 The alternatives, costs, and reversal criteria are evaluated in
-`RETAINED_2D_RENDERER_REDESIGN.md` under “Evaluated alternatives and decision.” In particular,
+`docs/design/RETAINED_2D_RENDERER_REDESIGN.md` under “Evaluated alternatives and decision.” In particular,
 this does not mean one canvas for every renderer.
 
 Use one retained WebGL2 canvas/context for every compatible 2D pane in a viewer workspace,

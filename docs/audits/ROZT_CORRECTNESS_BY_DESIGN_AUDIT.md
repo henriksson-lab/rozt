@@ -1,7 +1,7 @@
 # ROZT correctness-by-design and reuse audit
 
 Status: architecture audit, 2026-10-30; implementation reconciliation appended 2026-10-31. This
-follows the first unification pass recorded in `ROZT_UNIFICATION_AUDIT.md`. Three parallel audits
+follows the first unification pass recorded in `docs/audits/ROZT_UNIFICATION_AUDIT.md`. Three parallel audits
 examined UI ownership, server rendering/data publication, and protocol/jobs/catalog architecture.
 
 ## Executive summary

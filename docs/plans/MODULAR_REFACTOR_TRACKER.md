@@ -1,6 +1,6 @@
 # ROZT modular refactor tracker
 
-This ledger tracks the implementation of `MODULAR_CAPABILITY_ARCHITECTURE.md`. A phase is complete
+This ledger tracks the implementation of `docs/design/MODULAR_CAPABILITY_ARCHITECTURE.md`. A phase is complete
 only after its release-profile verification gate passes. Mechanical moves and semantic changes are
 kept in separate batches wherever practical.
 
@@ -70,7 +70,7 @@ Gate:
 - [x] Split portable session ownership into source opening, chunks, layers, annotations, cache,
   renderer context.
 
-Structural baseline evidence (2026-11-02): `MODULAR_REFACTOR_METRICS.md` records the characterized
+Structural baseline evidence (2026-11-02): `docs/audits/MODULAR_REFACTOR_METRICS.md` records the characterized
 pre-migration owner sizes and repeatable size, semantic-coupling, and visibility commands. The
 current snapshot has no production source above 5,000 lines (250 checked); its 255-module semantic
 graph establishes the cleanup baseline for compatibility imports, visibility bridges, and cycles.
@@ -286,7 +286,7 @@ focused compute/overlay registry tests, and diff checks pass.
 Import/visibility closure (2026-11-02): production parent-glob imports are zero and the 2,500-line
 architecture gate is part of local verification. Stable IO/render facade exports remain public
 crate contracts. Three server types retain crate visibility only where typed callback or
-request-lifetime ownership crosses sibling modules; `PHASE_F_REMEDIATION.md` records their owners
+request-lifetime ownership crosses sibling modules; `docs/audits/PHASE_F_REMEDIATION.md` records their owners
 and precise narrowing conditions.
 
 ## Final verification
@@ -303,7 +303,7 @@ now pass typed command inputs/results rather than reconstructing Axum extractors
 Source-architecture guards follow the extracted bootstrap/recovery owners. Focused release
 verification is recorded with the final audit batch.
 
-- [x] All definition-of-done items in `MODULAR_CAPABILITY_ARCHITECTURE.md` are satisfied.
+- [x] All definition-of-done items in `docs/design/MODULAR_CAPABILITY_ARCHITECTURE.md` are satisfied.
 - [x] Full targeted invariant suite and release build matrix pass.
 - [x] Three fresh parallel audits find no actionable correctness or ownership gap.
 - [x] ROZT and `rust_refactor` worktrees are clean and checkpointed.

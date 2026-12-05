@@ -29,7 +29,7 @@ design authority for those follow-up migrations.
 7. Manifests pin logical dataset IDs and monotonic dataset versions, not absolute paths. The server
    resolves and authorizes paths at use time.
 
-These decisions implement the typed job-registry direction in `ROZT_UNIFICATION_AUDIT.md`, rather
+These decisions implement the typed job-registry direction in `docs/audits/ROZT_UNIFICATION_AUDIT.md`, rather
 than adding another special case to the current string/JSON dispatcher.
 
 ## Evidence from the current implementation

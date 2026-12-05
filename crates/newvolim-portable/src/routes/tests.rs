@@ -3591,7 +3591,7 @@ fn demand_driven_scene_renders_a_coarse_level() {
 /// shading, and level zero forced on both sides.
 ///
 /// What still differs is the compositor itself, and each difference is known and measured
-/// (report in `STAGE0.md`):
+/// (report in `docs/audits/STAGE0.md`):
 ///
 /// - **Hit set.** Identical: every ray that finds volume on one side finds it on the other.
 /// - **Depth.** Both sample the nearest voxel of the same voxel-centred grid, but from
@@ -3865,7 +3865,7 @@ fn compare_desktop_portable_and_server_renderers() {
 /// Rendering one packet both ways isolates the two things that actually differ in the
 /// compositor — the blend rule and the first-opacity rule — from residency and level choice,
 /// which are properties of the demand route rather than of the renderer. Findings are recorded
-/// in `STAGE0.md`; run with `--nocapture`.
+/// in `docs/audits/STAGE0.md`; run with `--nocapture`.
 #[test]
 #[ignore = "comparison report; requires a local WGPU adapter"]
 fn compare_portable_and_native_scene_rendering() {
@@ -3989,7 +3989,7 @@ fn measure_native_camera_ray_table_cost() {
 
 /// Interactive cost of the demand route, reported rather than asserted.
 ///
-/// Run with `--nocapture`. The numbers are recorded in `STAGE0.md`; this exists so the claim
+/// Run with `--nocapture`. The numbers are recorded in `docs/audits/STAGE0.md`; this exists so the claim
 /// "the portable route is interactive" can be checked rather than assumed, and so a regression
 /// has something to be compared against. It asserts only that a frame completes, because a
 /// timing threshold on a shared machine would be a flaky test rather than evidence.

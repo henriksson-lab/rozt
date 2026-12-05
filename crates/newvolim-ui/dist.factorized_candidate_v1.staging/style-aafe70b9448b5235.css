@@ -629,7 +629,7 @@ button { cursor: pointer; }
 .dataset-loading .build-pyramid { flex-basis: 100%; }
 .dataset-loading .refused-title { flex-basis: 100%; text-align: center; color: var(--text, #ddd); font-size: 14px; }
 
-/* Tracking and lineage (LINEAGE_PLAN.md) */
+/* Tracking and lineage (docs/plans/LINEAGE_PLAN.md) */
  .lineage-pane, .series-pane { position: relative; overflow: auto; cursor: default; background: var(--bg-deep); display: flex; flex-direction: column; }
 .pane-header { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 10px; border-bottom:1px solid var(--border-soft); }
 .pane-header h3 { margin:0; font-size:13px; color:var(--muted-light); }

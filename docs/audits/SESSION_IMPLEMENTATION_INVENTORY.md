@@ -1,6 +1,6 @@
 # Session implementation ownership inventory
 
-Status: migration input for `PHYSICAL_MODULE_REORGANIZATION_PLAN.md`.
+Status: migration input for `docs/plans/PHYSICAL_MODULE_REORGANIZATION_PLAN.md`.
 
 The 2026-11-02 inventory found 27 inherent `impl Session` blocks across 26 files,
 containing 439 methods. Multiple inherent implementation blocks are not inherently wrong; the

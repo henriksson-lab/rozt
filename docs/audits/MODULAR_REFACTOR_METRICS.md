@@ -1,13 +1,13 @@
 # Modular refactor structural metrics
 
 This report records the characterized baseline and the repeatable structural checks used by
-`MODULAR_REFACTOR_TRACKER.md`. It is an architecture signal, not a substitute for release builds
+`docs/plans/MODULAR_REFACTOR_TRACKER.md`. It is an architecture signal, not a substitute for release builds
 or invariant tests.
 
 ## Characterized baseline
 
 The baseline is the last pre-migration checkpoint described in
-`MODULAR_CAPABILITY_ARCHITECTURE.md` and the first rendering/data audit:
+`docs/design/MODULAR_CAPABILITY_ARCHITECTURE.md` and the first rendering/data audit:
 
 | owner | baseline Rust LOC | issue |
 |---|---:|---|
@@ -25,7 +25,7 @@ The baseline is the last pre-migration checkpoint described in
 The baseline additionally had duplicate string/match authorities for jobs, renderer fallback,
 source providers, and UI capability composition; Leptos-owned cache/request state; and temporary
 visibility/re-export bridges. The correctness audit that froze those contracts is tracked in
-`POST_REMEDIATION_AUDIT_2026-11-01.md`.
+`docs/audits/POST_REMEDIATION_AUDIT_2026-11-01.md`.
 
 ## Current repeatable snapshot
 
@@ -57,7 +57,7 @@ planner/registry, scene geometry, and UI API/tracking); none is an adapter-to-do
 inversion. `scripts/check_architecture_boundaries.sh` enforces zero production parent-glob imports
 and a 2,500-line ceiling. Semantic visibility review confirms that remaining crate-public registry
 and wire values are public contracts, while the narrow job callback and dataset-lease bridges are
-documented in `PHASE_F_REMEDIATION.md`.
+documented in `docs/audits/PHASE_F_REMEDIATION.md`.
 
 The hard policy is `scripts/check_module_sizes.sh 5000`. Its soft warning is intentionally lower:
 files near the hard limit require a reviewed ownership split rather than an exception. Test-only

@@ -4,7 +4,7 @@
 
 All P0 and P1 findings recorded below, plus the follow-up parallel audit findings, are closed in
 the current tree. The authoritative checklist and evidence are in
-`ROZT_CORRECTNESS_REMEDIATION_2026-10-31.md`. The original findings and line references below are
+`docs/audits/ROZT_CORRECTNESS_REMEDIATION_2026-10-31.md`. The original findings and line references below are
 retained as audit history; they describe the pre-refactor implementation and are superseded by
 that checklist and this checkpoint.
 
@@ -38,7 +38,7 @@ correctness-oriented lint baseline, `git diff --check`, formatting, and the modu
 This deliberately avoids an exhaustive test run, per the requested batched workflow.
 
 Status: fresh audit of the 2026-10-31 tree. This document is additive to
-`ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` and `ROZT_UNIFICATION_AUDIT.md`. It records current bypasses
+`docs/audits/ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` and `docs/audits/ROZT_UNIFICATION_AUDIT.md`. It records current bypasses
 found after the first implementation pass. The earlier status appendix overstates completion of
 workspace isolation, atomic catalogue publication, endpoint enforcement, job-definition
 unification, and render-planner ownership.

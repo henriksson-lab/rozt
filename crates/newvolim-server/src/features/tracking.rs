@@ -1,5 +1,5 @@
 //! Cell tracking results: the lineage index behind track selection, trails, the lineage panel,
-//! time series and track-level gates (`LINEAGE_PLAN.md`, items 7–11).
+//! time series and track-level gates (`docs/plans/LINEAGE_PLAN.md`, items 7–11).
 //!
 //! A tracker publishes three tables beside its labels (Blockflow's `plate-timelapse-tracking`
 //! writes them): **detections** (one row per cell per timepoint, with its track), **tracks**

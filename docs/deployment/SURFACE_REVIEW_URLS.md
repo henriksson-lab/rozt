@@ -16,4 +16,4 @@ For corrections, select **Labels → New layer**, then **Paint 3D**. Set the AF 
 
 Live review data and history persist in `/home/mahogny/.local/state/rozt/teresa-review-state` on local ext4; `/tmp/rozt-state` is a compatibility symlink. Source frame and creation revision are recorded in authored-layer metadata. Cold verified backups and deployment receipts remain under `/husky/henriksson/for_imaging_ulf_stitch/rozt/deployment_backups/`.
 
-Old shared views retain their source-revision guards. The fresh views above explicitly admit the current publication epoch after verifying unchanged source metadata fingerprints and calibration. `SURFACE_REVIEW_PLAN.json` and the prepare/verify scripts reproduce this delivery process.
+Old shared views retain their source-revision guards. The fresh views above explicitly admit the current publication epoch after verifying unchanged source metadata fingerprints and calibration. `docs/deployment/SURFACE_REVIEW_PLAN.json` and the prepare/verify scripts reproduce this delivery process.

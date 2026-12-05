@@ -1,6 +1,6 @@
 # Retained 2D renderer acceptance ledger
 
-This ledger turns the gates in `RETAINED_2D_RENDERER_REDESIGN.md` into evidence requirements. A
+This ledger turns the gates in `docs/design/RETAINED_2D_RENDERER_REDESIGN.md` into evidence requirements. A
 gate is complete only when the named artifact exists and its assertions pass against a release UI
 build in a hardware-accelerated browser. Unit tests prove reducer invariants; they do not substitute
 for browser evidence.

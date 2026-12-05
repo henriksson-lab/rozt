@@ -4,7 +4,7 @@
 //! conventions so that the same JSON is written by the stitching pipeline, stored beside a
 //! dataset, carried in layer summaries, saved in shared views and read back by Python.
 //!
-//! Semantics (see `BSPLINE_TRANSFORM_LAYERS.md`): the content shown at layer-physical point `p`
+//! Semantics (see `docs/design/BSPLINE_TRANSFORM_LAYERS.md`): the content shown at layer-physical point `p`
 //! is sampled from the layer at `p + D(p)`, where
 //!
 //! ```text

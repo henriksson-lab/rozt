@@ -1,4 +1,4 @@
-//! Tracking and lineage feature (`LINEAGE_PLAN.md`, items 4 and 6–11): the selected
+//! Tracking and lineage feature (`docs/plans/LINEAGE_PLAN.md`, items 4 and 6–11): the selected
 //! track and how it follows the timepoint, trails, the lineage and time-series panes, the
 //! gate's time and track scopes, whole-track review, and the plate grid.
 //!

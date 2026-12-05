@@ -2,7 +2,7 @@
 
 Port 9876 runs the release backend with the versioned UI selected by `target/teresa-ui-current`. Port 9877 keeps its existing process, backend, configuration and `crates/newvolim-ui/dist` assets. Source AF and existing label payloads were not changed by this deployment. New weak-label publication was a separate coordinated operation.
 
-The deployed backend SHA-256 is `96928e299613e9d93d7f58b2636780854e65f4482c6640c3cac454c340ae6029`. The complete executable/UI/configuration identities, state manifests and recovery checks are in `SURFACE_PAINTING_DEPLOYMENT.json`; exact receipt hashes are indexed in `SURFACE_PAINTING_EVIDENCE_INDEX.json`. These identify a dirty development checkout, not merely its base Git commit.
+The deployed backend SHA-256 is `96928e299613e9d93d7f58b2636780854e65f4482c6640c3cac454c340ae6029`. The complete executable/UI/configuration identities, state manifests and recovery checks are in `docs/deployment/SURFACE_PAINTING_DEPLOYMENT.json`; exact receipt hashes are indexed in `docs/deployment/SURFACE_PAINTING_EVIDENCE_INDEX.json`. These identify a dirty development checkout, not merely its base Git commit.
 
 ## Persistence
 
@@ -20,4 +20,4 @@ The initial backup includes `server-previous`, its hash, and the exact previous 
 
 ## Verified delivery
 
-All eight fresh review links in `SURFACE_REVIEW_URLS.md` passed actual served scientific-pixel toggles and exact AF-only restoration. The three 2D views issued no volume requests; 3D checks waited for finalized frames. Standard sparse absent chunks returned ID0 in all three weak layers. Test annotations were confined to disposable isolated-server state; published images received none.
+All eight fresh review links in `docs/deployment/SURFACE_REVIEW_URLS.md` passed actual served scientific-pixel toggles and exact AF-only restoration. The three 2D views issued no volume requests; 3D checks waited for finalized frames. Standard sparse absent chunks returned ID0 in all three weak layers. Test annotations were confined to disposable isolated-server state; published images received none.

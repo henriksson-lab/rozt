@@ -3,7 +3,7 @@
 Status: implementation plan; active thread goal set 2026-11-03.
 
 This document is the corrective implementation plan for the WebGL2 part of
-`CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`. It does not replace that document's typed-source,
+`docs/plans/CLIENT_RENDERING_TRANSPORT_AND_CACHE_PLAN.md`. It does not replace that document's typed-source,
 revision-authority, or cache-correctness requirements. It corrects assumptions which the current
 implementation does not yet satisfy.
 

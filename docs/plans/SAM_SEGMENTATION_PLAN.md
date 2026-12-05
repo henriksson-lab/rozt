@@ -786,7 +786,7 @@ discarded and recomputed. A commit is a dataset mutation and follows these rules
 
 The target is an OME-Zarr `labels/<name>` `uint64` multiscale label image plus a native ROZT object
 table under `tables/<name>`. Attach explicit `segmentation_result` metadata as described in
-`GATING_TOGGLE_DESIGN.md`; `label_id` is both the label pixel value and stable object identity.
+`docs/design/GATING_TOGGLE_DESIGN.md`; `label_id` is both the label pixel value and stable object identity.
 Background remains label zero.
 
 If the target does not exist, create it through Blockflow's segmentation publisher. Interactive

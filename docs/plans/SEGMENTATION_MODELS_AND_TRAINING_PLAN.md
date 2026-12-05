@@ -14,7 +14,7 @@ Repositories in scope:
 - `micro-sam`: a research and regression reference for SAM1 microscopy behavior and checkpoint
   compatibility. Production ROZT and Blockflow code do not execute it.
 
-This plan extends [SAM_SEGMENTATION_PLAN.md](SAM_SEGMENTATION_PLAN.md). That document remains the
+This plan extends [docs/plans/SAM_SEGMENTATION_PLAN.md](SAM_SEGMENTATION_PLAN.md). That document remains the
 source for SAM work areas, prompt storage, z propagation, and whole-image execution. This document
 generalizes the model boundary, adds direct correction and multiple classes, and defines how new
 model revisions are trained and stored.
@@ -451,7 +451,7 @@ The catalog API returns typed descriptors. It does not reveal filesystem paths.
 ## Direct mask correction
 
 The general pick-and-paint implementation and storage contract is recorded in
-`PICK_PAINT_SEGMENTATION_DESIGN.md`. Its Blockflow brush engine is shared by direct SAM correction,
+`docs/design/PICK_PAINT_SEGMENTATION_DESIGN.md`. Its Blockflow brush engine is shared by direct SAM correction,
 dense label sidecars, and fragment relation editing.
 
 ### Four distinct mask states

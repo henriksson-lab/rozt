@@ -1,6 +1,6 @@
 # Stage-0 execution record
 
-This file records evidence for the implementation gates in `PLAN.md`. A passing synthetic
+This file records evidence for the implementation gates in `docs/plans/PLAN.md`. A passing synthetic
 test is not evidence that `palace-zarr` supports a representative production OME-Zarr.
 
 ## 2026-09-13: revised delivery scope and Linux regression baseline
@@ -2931,7 +2931,7 @@ the first sample with **any strictly positive** opacity, which is the rule
 `PortableDvrSceneFrameInput::render_cpu` defines and the shader is parity-tested against. Those
 are different surfaces, so routing the picker changes the occlusion boundary rather than merely
 changing which crate computes the same number. One renderer owning depth is the ownership
-property PLAN.md §9.3.1 asks for; volume-only is what makes an annotation unable to occlude
+property docs/plans/PLAN.md §9.3.1 asks for; volume-only is what makes an annotation unable to occlude
 itself.
 
 Reaching this exposed the actual reason the Palace scene route was almost never taken. The
@@ -2982,7 +2982,7 @@ Two consequences are recorded rather than claimed as resolved:
 
 1. Palace is now genuinely authoritative for annotation-free scene frames on this host. Any
    visible difference from the native compositor's older ad-hoc blend semantics will now appear in
-   the desktop scene view. PLAN.md is explicit that the Palace oracle is the correct authority, so
+   the desktop scene view. docs/plans/PLAN.md is explicit that the Palace oracle is the correct authority, so
    this is intended, but it has had no side-by-side visual comparison yet.
 2. Each scene render and each pick acquires a fresh `wgpu::Instance`/adapter/device (three call
    sites in `crates/newvolim-desktop/src/main.rs`), and a pick renders the whole frame to read one
@@ -2991,7 +2991,7 @@ Two consequences are recorded rather than claimed as resolved:
 
 ## Palace-owned projected annotation compositing (2026-09-18)
 
-This completes PLAN.md §9.3.1 item 3. Palace now owns **both** passes of an ordered scene frame:
+This completes docs/plans/PLAN.md §9.3.1 item 3. Palace now owns **both** passes of an ordered scene frame:
 the volume raymarch and the depth-tested projected-annotation composite over its own first-opacity
 attachment. An annotation-bearing packet is no longer a reason to leave the portable route.
 
@@ -3074,7 +3074,7 @@ rather than a cleanup.
 
 ## Portable chunk-request translation and bounded residency plan (2026-09-18)
 
-This is the **translation stage** of PLAN.md §9.3.1 item 4, not item 4 as a whole. Read the
+This is the **translation stage** of docs/plans/PLAN.md §9.3.1 item 4, not item 4 as a whole. Read the
 "still open" list at the end before claiming otherwise.
 
 Reading the normal planning seam first: `palace-core::operators::imageviewer::view_image` selects
@@ -3150,7 +3150,7 @@ Still open in item 4, and deliberately not claimed:
 
 ## Shader-visible portable page table (2026-09-18)
 
-Step 1 of the three-step demand-generation plan for PLAN.md §9.3.1 item 4. Item 4 remains open.
+Step 1 of the three-step demand-generation plan for docs/plans/PLAN.md §9.3.1 item 4. Item 4 remains open.
 
 Palace's Vulkan page table resolves through 64-bit buffer addresses, which WebGPU does not
 expose, so the portable path needs its own shader-readable residency map.
@@ -3213,7 +3213,7 @@ webview-supplied chunk region.
 
 ## Portable request emission from the shader (2026-09-18)
 
-Step 2a of the three-step demand-generation plan for PLAN.md §9.3.1 item 4. Item 4 remains open,
+Step 2a of the three-step demand-generation plan for docs/plans/PLAN.md §9.3.1 item 4. Item 4 remains open,
 and this primitive is **not yet wired into the scene shader**.
 
 `WgpuOperatorRecorder::record_feedback_inserts` is the shader half of Palace's request table,
@@ -3275,7 +3275,7 @@ and the desktop's webview-supplied chunk region.
 
 ## Demand-resident scalar fetch, oracle and shader (2026-09-18)
 
-The addressing half of step 2b for PLAN.md §9.3.1 item 4. Item 4 remains open, and this is **not
+The addressing half of step 2b for docs/plans/PLAN.md §9.3.1 item 4. Item 4 remains open, and this is **not
 yet wired into `SCENE_DVR_SHADER`** — that plumbing is the remainder of 2b.
 
 `palace-core::gpu::PortableChunkedChannel` is the piece that lets a portable raymarcher stop
@@ -3333,7 +3333,7 @@ camera-driven level selection, and the desktop's webview-supplied chunk region.
 
 ## The portable demand loop closes on a real GPU pass (2026-09-18)
 
-Step 3 of the demand-generation plan for PLAN.md §9.3.1 item 4. This retires the item's central
+Step 3 of the demand-generation plan for docs/plans/PLAN.md §9.3.1 item 4. This retires the item's central
 risk — whether a feedback-driven residency loop converges on the portable backend — but item 4
 is still not complete; see the end of this entry.
 
@@ -3402,7 +3402,7 @@ Still open in item 4:
 
 ## Demand-resident channels in the scene pass (2026-09-18)
 
-The scene-shader half of step 2b for PLAN.md §9.3.1 item 4. `SCENE_DVR_SHADER` can now resolve a
+The scene-shader half of step 2b for docs/plans/PLAN.md §9.3.1 item 4. `SCENE_DVR_SHADER` can now resolve a
 channel's scalars through a residency map and record a request for every chunk it misses, while a
 statically paged channel renders exactly as before.
 
@@ -3464,7 +3464,7 @@ route still taking its chunk region from the webview rather than from the demand
 
 ## Camera-driven level selection for the portable route (2026-09-18)
 
-The last mechanism gap in PLAN.md §9.3.1 item 4. What remains after this is desktop wiring only.
+The last mechanism gap in docs/plans/PLAN.md §9.3.1 item 4. What remains after this is desktop wiring only.
 
 `select_portable_level` deliberately **mirrors** `sliceviewer::select_level` rather than
 introducing a second level policy: walking from the finest level, a level is acceptable while its
@@ -3519,7 +3519,7 @@ with level selection plus a `PortableResidencyLoop` driving
 
 ## The session can plan an explicit chunk set (2026-09-18)
 
-The first half of the desktop wiring for PLAN.md §9.3.1 item 4. Item 4 remains open.
+The first half of the desktop wiring for docs/plans/PLAN.md §9.3.1 item 4. Item 4 remains open.
 
 `LocalSession::local_layer_chunk_plan` can only describe a **box**, which is why the desktop scene
 route had to be told by its caller which chunks to render. Demand-driven planning produces
@@ -3574,7 +3574,7 @@ template for that sequence.
 
 ## Plan-ordered page assembly, and the pyramid becomes addressable (2026-09-18)
 
-More of the desktop wiring for PLAN.md §9.3.1 item 4, plus a finding that changes what the rest of
+More of the desktop wiring for docs/plans/PLAN.md §9.3.1 item 4, plus a finding that changes what the rest of
 that wiring costs. Item 4 remains open.
 
 `LocalSession::portable_chunk_plan_pages` assembles one channel's demanded chunks into the layout
@@ -3637,7 +3637,7 @@ geometry the session does not yet produce:
 
 ## Per-level NGFF geometry on the desktop (2026-09-18)
 
-The two pieces of per-level geometry the previous entry identified as missing. PLAN.md §9.3.1
+The two pieces of per-level geometry the previous entry identified as missing. docs/plans/PLAN.md §9.3.1
 item 4 remains open; what is left is the demand route itself.
 
 Both turned out contained, because `newvolim_io::level_transform(multiscale, level)` already
@@ -3690,7 +3690,7 @@ working template for the sequence.
 ## A scene frame that bootstraps from nothing resident (2026-09-18)
 
 The last mechanism needed before the desktop demand route, plus an observed behaviour worth
-recording. PLAN.md §9.3.1 item 4 remains open.
+recording. docs/plans/PLAN.md §9.3.1 item 4 remains open.
 
 `PortableDvrVolumeLevel::new` requires its statically bound pages to cover every voxel, which is
 correct there: without it a ray could read past the admitted scalars. That requirement is wrong for
@@ -3747,7 +3747,7 @@ residency map, records every chunk it misses, and the host plans, reads and uplo
 chunks until the frame reports no misses. `render_native_portable_scene_camera_draw` tries this
 route first and falls back to the established region-based routes for anything it refuses.
 
-This is the core of PLAN.md §9.3.1 item 4 for the single-layer case. The restrictions below are
+This is the core of docs/plans/PLAN.md §9.3.1 item 4 for the single-layer case. The restrictions below are
 real and are not claimed away.
 
 The decisive evidence is `demand_driven_scene_ignores_the_webview_chunk_region`: three requests
@@ -4187,7 +4187,7 @@ Both are wrong, in opposite directions, and for different reasons.
 `SCENE_SHADER` multiplies every sample by a fixed `0.06` regardless of step size, so its image is
 nearly transparent — alpha 2/255 at a pixel Palace renders opaque. Its first-opacity threshold of
 `0.01` accumulated opacity is then never reached either, which is why it reports `+infinity` depth
-at pixels that do have colour. PLAN.md already says not to carry those "older ad-hoc blend
+at pixels that do have colour. docs/plans/PLAN.md already says not to carry those "older ad-hoc blend
 semantics" over to Palace, so this half is expected.
 
 ### Palace corrects opacity in the wrong units
@@ -4232,7 +4232,7 @@ character as the native compositor's `[24, 1, 3, 2]` rather than a saturated blo
 delta 104.9 to 89.6.
 
 The residual difference is the native compositor's fixed `0.06` factor and its `0.01` first-opacity
-threshold, both of which PLAN.md already designates as legacy behaviour not to be copied. So the
+threshold, both of which docs/plans/PLAN.md already designates as legacy behaviour not to be copied. So the
 comparison's verdict is: **the remaining differences are intended and Palace is the correct side;
 the saturation was not, and is fixed.**
 
@@ -4263,7 +4263,7 @@ passed **81/81**, **16/16**, **24/24**, **10/10** and **54/54**.
 
 ## Route-selection audit, and an empty first-opacity surface for every real dataset (2026-09-19)
 
-Item 3 of the day plan — PLAN.md §9.3.1 item 6. The audit found the routes consistent with the
+Item 3 of the day plan — docs/plans/PLAN.md §9.3.1 item 6. The audit found the routes consistent with the
 rule and one serious pre-existing defect underneath them.
 
 ### The route table, as actually wired
@@ -4334,7 +4334,7 @@ reports **1 failure**, which is the documented defect above and is expected unti
 
 ## Rechunk grows past the single-page bound (2026-09-19)
 
-Item 4 of the day plan — the rechunk half of PLAN.md §9.3.1 item 5.
+Item 4 of the day plan — the rechunk half of docs/plans/PLAN.md §9.3.1 item 5.
 
 `PortableRechunkLayout` requires the **whole** input to fit one 4 MiB page
 (`element_count(&input_dimensions) > PortableTensorPage::MAX_WORDS` is rejected), which caps a

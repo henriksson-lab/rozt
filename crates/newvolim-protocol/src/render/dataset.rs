@@ -168,7 +168,7 @@ pub struct LayerChannelSummary {
     #[serde(default)]
     pub storage: Option<StorageBudget>,
     /// Optional non-rigid B-spline displacement in the layer's own physical frame, applied
-    /// before `transform.placement` (see `BSPLINE_TRANSFORM_LAYERS.md`).
+    /// before `transform.placement` (see `docs/design/BSPLINE_TRANSFORM_LAYERS.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deformation: Option<crate::coordinates::bspline::LayerDeformation>,
 }

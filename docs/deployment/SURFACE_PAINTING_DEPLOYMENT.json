@@ -1652,7 +1652,7 @@
   "servedReviewAcceptance": {
     "summary": "/husky/henriksson/for_imaging_ulf_stitch/rozt/acceptance/published-surface-views-20261108/summary.json",
     "passedCases": 8,
-    "reviewViews": "SURFACE_REVIEW_URLS.json",
+    "reviewViews": "docs/deployment/SURFACE_REVIEW_URLS.json",
     "missingFill0Probes": [
       {
         "sample": "5a",

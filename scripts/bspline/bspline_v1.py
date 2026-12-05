@@ -1,6 +1,6 @@
 """Reference implementation of the ROZT ``bspline_displacement_v1`` layer transform.
 
-This module is the executable specification used by BSPLINE_TRANSFORM_LAYERS.md. It has no
+This module is the executable specification used by docs/design/BSPLINE_TRANSFORM_LAYERS.md. It has no
 dependency beyond numpy so that the stitching pipeline can vendor or import it directly.
 
 Convention (pull-back, micrometres):
@@ -223,7 +223,7 @@ def add_axis(document, axis, low, high, spacing):
 
 
 def _self_test():
-    # Worked example from BSPLINE_TRANSFORM_LAYERS.md.
+    # Worked example from docs/design/BSPLINE_TRANSFORM_LAYERS.md.
     ctrl = np.zeros((2, 3, 4))
     ctrl[0, 1, 2] = 100.0  # dx at knot (i=1, j=2)
     ctrl[1, 1, 1] = -60.0  # dy at knot (i=1, j=1)

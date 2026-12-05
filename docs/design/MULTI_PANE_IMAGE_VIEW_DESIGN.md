@@ -6,8 +6,8 @@ ROZT needs a navigable source-image pane in the cross-dataset Analysis workspace
 architecture must also allow several XY panes of one dataset in the regular viewer without losing
 metadata, decoded tiles, browser chunks, or server-side chunk-cache reuse.
 
-This document refines Stage 3 of `CROSS_DATASET_ANALYSIS_PLAN.md` and the pane work in
-`ORTHOGONAL_VIEW_PARITY_PLAN.md`. The current Analysis source pane is a bounded server-rendered
+This document refines Stage 3 of `docs/plans/CROSS_DATASET_ANALYSIS_PLAN.md` and the pane work in
+`docs/plans/ORTHOGONAL_VIEW_PARITY_PLAN.md`. The current Analysis source pane is a bounded server-rendered
 PNG. It remains useful for galleries and thumbnails, but it is not the primary interactive image
 view described here.
 
@@ -23,7 +23,7 @@ view described here.
 5. Keep tile requests immutable and complete: source revision and the full display recipe identity
    participate in every rendered-tile cache key.
 6. Preserve the existing transactional tile-rendering invariants in
-   `TILE_RENDER_STATE_MACHINE.md`.
+   `docs/design/TILE_RENDER_STATE_MACHINE.md`.
 
 ## Ownership model
 

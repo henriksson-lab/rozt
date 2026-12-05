@@ -297,7 +297,7 @@ splat path:
   card shows when the summary lacks drift offsets.
 - **Rendering.** Polylines join the annotation compositor as non-editable
   primitives, with a separate budget so they do not displace annotations
-  (this is the 4,096-primitive issue in `HANDOVER.md`). Alternatively they get
+  (this is the 4,096-primitive issue in `docs/audits/HANDOVER.md`). Alternatively they get
   a dedicated CPU line splat like the markers. Decide after measuring with
   2,000 tracks × 6 points.
 
@@ -413,7 +413,7 @@ Tests:
 4. **Then 10, 9, 8, 11**, in the order that pays off soonest for the calcium
    assay: plots of green over time come before the tree view.
 
-Each item lands with its tests and a `HANDOVER.md` entry, in the house style.
+Each item lands with its tests and a `docs/audits/HANDOVER.md` entry, in the house style.
 
 ## Blockflow-side tasks implied by this plan
 
@@ -442,7 +442,7 @@ Each item lands with its tests and a `HANDOVER.md` entry, in the house style.
 ## Implementation status (2026-10-04)
 
 Items 1–11 are implemented and not committed. Server routes, the UI and the
-tests are described in `HANDOVER.md` (2026-10-04 entry). These were verified on
+tests are described in `docs/audits/HANDOVER.md` (2026-10-04 entry). These were verified on
 the Tecan ROW1 tracking output, both through the server and through a
 Playwright walkthrough of the UI:
 
@@ -485,7 +485,7 @@ Status: version-1 implementation deployed and browser-verified on 2026-10-28.
 Contract and usage are documented in `docs/feature-tables-v1.md`. The design
 below records the intended behaviour; see that contract for the supported subset.
 Cross-domain typed properties, including track, lineage, division and link
-subjects, are designed in `PROPERTY_SYSTEM_PLAN.md`. That plan deliberately
+subjects, are designed in `docs/plans/PROPERTY_SYSTEM_PLAN.md`. That plan deliberately
 keeps measured feature columns distinct from sparse editable assertions while
 sharing schemas, predicates and presentation components.
 

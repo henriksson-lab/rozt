@@ -1,8 +1,8 @@
 # Phase F remediation ledger
 
 This ledger turns the 2026-11-02 post-extraction inventory into bounded completion work for
-`MODULAR_CAPABILITY_ARCHITECTURE.md`. An item is closed only when its canonical owner, focused
-invariant, and release verification are recorded here or in `MODULAR_REFACTOR_TRACKER.md`.
+`docs/design/MODULAR_CAPABILITY_ARCHITECTURE.md`. An item is closed only when its canonical owner, focused
+invariant, and release verification are recorded here or in `docs/plans/MODULAR_REFACTOR_TRACKER.md`.
 
 ## Canonical execution authorities
 

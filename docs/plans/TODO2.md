@@ -4,14 +4,14 @@ The aim: a visualizer for volume images stored as OME-Zarr on disk or S3, with a
 runs both server-side and client-side, where the client is either a Tauri app or a WebAssembly
 web interface.
 
-Measured against that, the renderer itself is in good shape (see HANDOVER.md); the gaps are at
+Measured against that, the renderer itself is in good shape (see docs/audits/HANDOVER.md); the gaps are at
 the edges. This list comes from what was actually seen in the code during the 2026-09-19
 session, not from a full audit.
 
 ## Not built
 
 1. **S3 sources.** Everything opens a local path (`open_local_omezarr`, `LocalOmeZarrSource`,
-   `load_local_zarr_volume`). PLAN.md lists "authenticated S3/SSH" as a deferred acceptance
+   `load_local_zarr_volume`). docs/plans/PLAN.md lists "authenticated S3/SSH" as a deferred acceptance
    gate, and nothing in the session, server or UI takes a remote URL. For a viewer whose data
    lives on S3 this is the biggest hole. *2026-09-19 evening:* chunk decoding now goes through
    `zarrs` (compressed v2/v3 stores, NGFF 0.5 roots, nested paths — STAGE0 "Compressed and

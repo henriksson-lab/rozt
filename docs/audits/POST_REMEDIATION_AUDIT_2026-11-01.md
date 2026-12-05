@@ -1,7 +1,7 @@
 # Post-remediation parallel audit — 2026-11-01
 
 This is a read-only audit of the tree after the three correctness-remediation rounds recorded in
-`ROZT_THREE_ROUND_CORRECTNESS_2026-11-01.md`. Three independent passes covered UI lifecycle,
+`docs/audits/ROZT_THREE_ROUND_CORRECTNESS_2026-11-01.md`. Three independent passes covered UI lifecycle,
 server durability/security, and rendering/data contracts. Per-finding status paragraphs record the
 subsequent remediation work and its evidence.
 
@@ -243,7 +243,7 @@ check. All passed.
 
 ## Modular capability architecture
 
-The target design and migration sequence are in `MODULAR_CAPABILITY_ARCHITECTURE.md`.
+The target design and migration sequence are in `docs/design/MODULAR_CAPABILITY_ARCHITECTURE.md`.
 
 Core rules:
 

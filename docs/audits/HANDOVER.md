@@ -13,7 +13,7 @@ the toolbar.
 
 ## 2026-10-31 — correctness-by-design architecture
 
-The implementation status of every item in `ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` is now recorded in
+The implementation status of every item in `docs/audits/ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` is now recorded in
 that document's appendix. The architecture to preserve is:
 
 - **Catalog/publication:** one immutable `LiveCatalogSnapshot` is the read authority. Jobs create a
@@ -39,7 +39,7 @@ that document's appendix. The architecture to preserve is:
   plane, and coordinate identity rather than consulting mutable session defaults.
 
 All numbered audit findings and P2 hardening items are now closed; the appendix in
-`ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` records the final authorities and focused evidence. In
+`docs/audits/ROZT_CORRECTNESS_BY_DESIGN_AUDIT.md` records the final authorities and focused evidence. In
 particular, batch admission is journaled before launch, publication gates success on catalogue
 acknowledgement, catalogue readers hold one immutable snapshot, persistence is lock/sync/rename
 durable, routes and render backends are concrete contracts, and cache waiters use notification plus
@@ -58,7 +58,7 @@ rendering, or NGFF-classification authorities.
 
 ## 2026-10-30 — ownership, contracts, and cache correctness
 
-The eight-part unification pass in `ROZT_UNIFICATION_AUDIT.md` is implemented. The important
+The eight-part unification pass in `docs/audits/ROZT_UNIFICATION_AUDIT.md` is implemented. The important
 operational invariant is that a displayed frame is accepted only for its current dataset version,
 semantic render key, and request generation. Main/Analysis 2-D rendering now shares one plane
 surface and resource cache; 3-D server/WebGPU rendering has the same typed lifecycle. Catalog,
@@ -73,7 +73,7 @@ Rust types rather than parallel JSON/string conventions.
 
 ## 2026-10-27 — graph-heavy Palace rotation path
 
-All six graph-rendering optimizations in `PALACE_RENDERING_OVERHAUL.md` are implemented. A socket
+All six graph-rendering optimizations in `docs/plans/PALACE_RENDERING_OVERHAUL.md` are implemented. A socket
 scene revision prepares annotation bindings and markers once; Palace retains a stable immutable
 graph buffer; camera projection/clipping and hybrid direct/16x16-tiled raster run on Vulkan; hidden
 volume-refinement passes do not redraw the graph; and binary render protocol v5 reports separate
@@ -90,7 +90,7 @@ holding protocol v3 must hard-refresh once.
 
 ## 2026-10-17 — scoped identity graphs and durable tracking edits
 
-`IDENTITY_MAPPING_DESIGN.md` is implemented in ROZT and Blockflow. The shared
+`docs/design/IDENTITY_MAPPING_DESIGN.md` is implemented in ROZT and Blockflow. The shared
 `ngff-label-map` crate defines typed identity domains, explicit scopes, relation
 descriptors, compound `(timepoint, id)` keys, exact relation generations, unique-path
 validation and one resolver API. The independent on-disk contract is documented in
@@ -340,9 +340,9 @@ adapter.
 - `newvolim-portable` lib 51 passing, with the same 29 fixture failures.
 - protocol 8/8 and UI 18/18.
 
-## 2026-10-04 — time-lapse tracking and lineage views (`LINEAGE_PLAN.md` items 1–11)
+## 2026-10-04 — time-lapse tracking and lineage views (`docs/plans/LINEAGE_PLAN.md` items 1–11)
 
-Not committed. The plan, with its status and known gaps, is in `LINEAGE_PLAN.md`.
+Not committed. The plan, with its status and known gaps, is in `docs/plans/LINEAGE_PLAN.md`.
 
 **Time.** `ObjectsQuery.t`, `LabelTileQuery.t` and `ObjectOverlayRequest.t` select a
 timepoint. Label tiles and inspection read plane `t` of a `[t,(z,)y,x]` label
@@ -618,7 +618,7 @@ persisted state under `/tmp/rozt-state`, and the SAM2.1 Hiera Tiny checkpoint.
 
 ## 2026-09-30 — toggle review, exact gating, and pane layouts
 
-`GATING_TOGGLE_DESIGN.md` is implemented. Segmentations are first-class label/table pairings;
+`docs/design/GATING_TOGGLE_DESIGN.md` is implemented. Segmentations are first-class label/table pairings;
 object IDs remain exact `u64`; source `toggled`/`deleted` columns and a Zarr v3 review overlay form
 durable logical state. The server uses a writable user-state sidecar by default, so read-only
 datasets work. Mutations reload under an OS file lock, compare revisions, fsync their replacement,
@@ -1051,7 +1051,7 @@ do not commit unless asked.
 ## 2026-09-18 continuation update
 
 **Milestone complete: the Palace WGPU ordered-scene DVR pass has local-adapter parity with the
-CPU oracle.** The per-frame CPU comparison guard has been removed. `STAGE0.md` carries the full
+CPU oracle.** The per-frame CPU comparison guard has been removed. `docs/audits/STAGE0.md` carries the full
 evidence block; the short version follows.
 
 The blocking divergence was not the metadata/LUT layout. `SCENE_DVR_SHADER` now writes a bounded
@@ -1271,7 +1271,7 @@ Not worth doing: multi-layer demand. The desktop session cannot hold more than o
 
 ### The 2026-09-18/19 four-item list, as completed
 
-PLAN.md §9.3.1 items 1–4 are done. What follows is ordered by value, not by plan number; each is
+docs/plans/PLAN.md §9.3.1 items 1–4 are done. What follows is ordered by value, not by plan number; each is
 independent, so a blocked item should be skipped rather than worked around.
 
 1. ~~Kill the per-pixel dataset reopen.~~ **Done, and it was the biggest defect in this work.**
@@ -1304,7 +1304,7 @@ independent, so a blocked item should be skipped rather than worked around.
    reference and pins the exponent arithmetic.
 
    Remaining portable-vs-native differences are the native compositor's fixed `0.06` blend factor
-   and its `0.01` first-opacity threshold, both designated legacy behaviour by PLAN.md. Palace is
+   and its `0.01` first-opacity threshold, both designated legacy behaviour by docs/plans/PLAN.md. Palace is
    the correct side. `compare_portable_and_native_scene_rendering` is kept as a reporting test.
 
 3. ~~§9.3.1 item 6 — desktop/server selection.~~ **Audited. Routes are consistent with the rule;
@@ -1354,7 +1354,7 @@ independent, so a blocked item should be skipped rather than worked around.
 
 Palace is now authoritative for all admissible scene frames on this host — volume blend,
 annotation ordering, and which chunks are resident all differ from the native compositor. That is
-intended per PLAN.md, but **no side-by-side visual comparison has been done**, and it is worth
+intended per docs/plans/PLAN.md, but **no side-by-side visual comparison has been done**, and it is worth
 doing before calling the route finished.
 
 ### Run adapter suites serially
@@ -1418,7 +1418,7 @@ annotations in the 3D pane. The model and GeoJSON codec were ported from
 `omezarr_viewers-rs`; the server keeps dataset-scoped layers in memory and
 saves them explicitly under `annotations/<layer>/annotations.geojson`. ROI CSV,
 JSON, Parquet and AnnData v1 tables can be imported; CSV ROI boxes can be
-exported. See `STAGE0.md` under “Editable annotations” for behavior and tests.
+exported. See `docs/audits/STAGE0.md` under “Editable annotations” for behavior and tests.
 The source parity follow-up adds target-aware Save, per-layer view settings,
 hierarchy list, 3D Z spans and one-basis projection. The page and server release
 builds are running together on `0.0.0.0:9876`; a live point round trip and a
@@ -1491,7 +1491,7 @@ evidence.
 
 ## Files to read first
 
-- `PLAN.md`, section 9.3.1
+- `docs/plans/PLAN.md`, section 9.3.1
 - `palace-dev/palace-core/src/gpu.rs`
 - `palace-dev/palace-wgpu/src/lib.rs`
 - `crates/newvolim-desktop/src/main.rs`
@@ -1499,7 +1499,7 @@ evidence.
   not copy its older ad-hoc blend semantics over the Palace CPU oracle.
 ## 2026-10-12 — orthogonal view parity
 
-`ORTHOGONAL_VIEW_PARITY_PLAN.md` is implemented. `OrthogonalPlane`, `PlaneFrame`, and
+`docs/plans/ORTHOGONAL_VIEW_PARITY_PLAN.md` is implemented. `OrthogonalPlane`, `PlaneFrame`, and
 `PerPlane<T>` are the shared coordinate/state contract. Progressive intensity and label tiles,
 staged job previews, object queries, profiles, annotation tools, and supported SAM prompts now use
 the same XY/XZ/YZ path. Side panes preserve anisotropic NGFF spacing. ROZT annotation schema 2
