@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/rozt-logo.svg" alt="ROZT logo" width="144"></p>
+
 # ROZT
 
 **Rusty OmeZarr Tiles** is a browser-based viewer and workbench for large OME-Zarr images, volumes and their

@@ -538,7 +538,7 @@ pub fn App() -> impl IntoView {
             <nav class="workspace-tabs">
                 <button class="brand" title="Show datasets" on:click=move |_| {
                     session.show_datasets();
-                }>"ROZT"</button>
+                }><img class="brand-logo" src="/rozt-logo.svg" alt=""/>"ROZT"</button>
                 <Show when=move || page_is_compiled(WorkspacePage::Plates)>
                     <button class="tab" class:active=move || session.route.page.get() == WorkspacePage::Plates on:click=move |_| session.plate_actions.show_plates()>
                         {move || format!("{} ({})", capability(UiCapability::WorkspacePage(WorkspacePage::Plates)).label, session.identity.catalog().get().plates.len())}
