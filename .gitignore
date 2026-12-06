@@ -5,3 +5,4 @@
 __pycache__/
 # Nested repository (henriksson-lab/palace-dev); referenced by path, versioned separately.
 /palace-dev/
+/crates/newvolim-ui/wasm-symbols.txt

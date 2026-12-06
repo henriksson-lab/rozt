@@ -1,3 +1,11 @@
 [build]
 target = "index.html"
 dist = "dist"
+
+[watch]
+# Written by wasm-opt in release builds (the function-index name map; see docs/wasm-symbols.md).
+ignore = ["wasm-symbols.txt"]
+
+[tools]
+# Release builds run wasm-opt -O1, which also drops the name section (~64 MB of symbol names).
+wasm_opt = "version_123"
