@@ -1918,6 +1918,12 @@ def run_case(
             if spec.browser_webgpu
             else None
         )
+        if browser_webgpu is not None:
+            # Switching the 3D renderer re-lays out the workspace; the 2D panes settle on it
+            # (a re-plan without source traffic) before the warm-camera baseline is taken.
+            settled = wait_for_renderer_quiescence(
+                client, required_panes, min(timeout_seconds, 30.0)
+            )
         initial_pixels = capture_pane_pixels(client)
         before = settled
         source_before = len(client.source_requests)

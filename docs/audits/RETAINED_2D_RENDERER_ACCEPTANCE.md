@@ -149,3 +149,28 @@ etc.), the fixed and previous UI bundles produce identical problem lists on 2079
 the Aftab track case and the browser-WebGPU case (the track case passes; the pyramid, fault and WebGPU
 drivers fail identically on both because the harness still watches `/portable/source-chunks` while
 the client reads content-addressed `source-chunks` GETs, and finds no public WebGPU control).
+
+## Rotated-pane fill and the pyramid, fault and WebGPU drivers (2026-12-06)
+
+Rotated (resliced) layers fetched at most 16 source blocks per acquisition pass. On the h2760 view
+`sv_48702b884dac4820ae6a082c5e8776b0` (41 placed instances) the XZ and YZ panes needed about 60
+sequential passes: last pixel change at 27–31 s (old UI, three runs). A pass now fetches up to the
+controller's bulk batch, bounded by a quarter of the shared block cache, and `/portable/chunks`
+requests are split under the server's 64 MiB per-request budget (a count-only split was answered
+with 400). Same server, warm source cache, release build, Chrome 104 with ANGLE/Vulkan on an NVIDIA
+Quadro RTX 5000: last change 14–16 s, 95 % of final pane pixels at ~12 s, 2198 blocks fetched as
+before, final canvas identical to the old UI (0 px), `first_open_check.cjs` 0 px in all three
+comparisons. The remaining time is server throughput (~4.4 GB of level-0 blocks); a half-cache share
+gave ~12 s but saturated the server's 512 MiB concurrent source admission (429s).
+
+The pyramid and fault drivers now recognise both source-plane routes (the content-addressed
+`GET .../content/{revision}/source-chunks/...` and the session `POST .../portable/source-chunks`),
+read plane, cut, level and timepoint from the GET path, and compare the content revision instead of
+publication/source revision. The WebGPU driver selects WebGPU in the View ribbon's "3D renderer"
+select and re-baselines the warm-camera counters after the switch. With Chrome for Testing 147
+(`--use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist --enable-unsafe-webgpu
+--disable-vulkan-surface --enable-gpu`, which grants the NVIDIA WebGPU adapter in headless mode),
+`single-xy` (pyramid crossed level 7→5), `orthogonal-server-3d` (503 injected and retried) and
+`browser-webgpu-3d` (Presented) pass at DPR 1. The WebGPU case also needed a palace-dev shader fix:
+current Tint rejects `bitcast<f32>(0x7f800000u)` as a constant-evaluated infinity. Chrome 104
+(`/usr/bin/google-chrome`) has no usable WebGPU.
