@@ -295,10 +295,35 @@ impl ImageGroupApplication {
     ) -> Result<Vec<LayerChannelSummary>, String> {
         let session_key = self.sessions.stable_session_key(root)?;
         let mut prepared = self.sessions.session_for(dataset, root)?;
+        // Instances already present with the same source keep their layer: restoring the same view
+        // again (a reload, the same view in another tab of this browser's view scope) must not
+        // renumber layers, or chunk plans the browser made against the current stack meet absent
+        // layers ("chunk source instance is absent") while the restore is in flight.
+        let mut reused: HashMap<String, newvolim_scene::LayerId> = HashMap::new();
+        for image in snapshot.image_instances.iter().filter(|image| image.instance_id != "primary") {
+            let source_root = &sources[&image.dataset_id];
+            let stable_source = dataset_identity::stable_dataset_id(source_root)?;
+            let publication: newvolim_protocol::PinnedDatasetVersion = self
+                .sessions
+                .dataset_versions
+                .version(stable_source.as_str())?
+                .try_into()
+                .map_err(|message: &'static str| message.to_owned())?;
+            if let Some(layer) = prepared.layer_channels().into_iter().find(|layer| {
+                layer.layer_id != 0
+                    && layer.instance_id == image.instance_id
+                    && layer.dataset_id == stable_source.as_str()
+                    && layer.source_revision == image.source_revision
+                    && layer.publication == publication
+            }) {
+                reused.insert(image.instance_id.clone(), newvolim_scene::LayerId(layer.layer_id));
+            }
+        }
         for image in prepared
             .layer_channels()
             .into_iter()
             .filter(|layer| layer.layer_id != 0)
+            .filter(|layer| !reused.values().any(|id| id.0 == layer.layer_id))
         {
             prepared
                 .remove_image_layer(newvolim_scene::LayerId(image.layer_id))
@@ -307,6 +332,15 @@ impl ImageGroupApplication {
         for image in &snapshot.image_instances {
             let id = if image.instance_id == "primary" {
                 newvolim_scene::LayerId(0)
+            } else if let Some(id) = reused.get(&image.instance_id) {
+                // A reused layer starts like a freshly added one: its dataset sidecar field, unless
+                // the view carries its own (applied below).
+                if image.deformation.is_none() {
+                    prepared
+                        .reload_image_layer_deformation(*id)
+                        .map_err(|error| error.to_string())?;
+                }
+                *id
             } else {
                 let source_root = &sources[&image.dataset_id];
                 let stable_source = dataset_identity::stable_dataset_id(source_root)?;

@@ -791,6 +791,87 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
     );
 }
 
+/// Restoring the same view again (a reload or another tab of this browser's view scope) keeps every
+/// unchanged instance's layer, so chunk requests planned against the stack before the restore stay valid.
+/// Before the fix every restore renumbered the layers and such requests failed with
+/// "chunk source instance is absent".
+#[tokio::test]
+async fn restoring_the_same_view_again_keeps_layer_ids_and_chunk_plans_valid() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = temp.path().join("a.zarr");
+    let b = temp.path().join("b.zarr");
+    let c = temp.path().join("c.zarr");
+    write_placement_test_store(&a, 1, 1, [1., 2., 3.]);
+    write_placement_test_store(&b, 1, 1, [2., 3., 4.]);
+    write_placement_test_store(&c, 1, 1, [2., 3., 4.]);
+    let mut state = content_chunk_test_state(temp.path());
+    state.catalog = test_catalog(
+        HashMap::from([("A".into(), a.clone()), ("B".into(), b.clone()), ("C".into(), c.clone())]),
+        HashMap::new(),
+    );
+    state.sessions = SessionStore::default();
+    let ra = state.sessions.revision_for("A", &a).unwrap();
+    let rb = state.sessions.revision_for("B", &b).unwrap();
+    let rc = state.sessions.revision_for("C", &c).unwrap();
+    let pose = newvolim_protocol::RigidPlacement::new([0.0, 0.0, 0.0, 1.0], [7., 8., 9.]).unwrap();
+    let mut snapshot: newvolim_protocol::ViewerSnapshot = serde_json::from_value(serde_json::json!({"schemaVersion":2,
+        "scene":{"camera":{"orientation":[0,0,0,1],"focusXyz":[4,4,2],"zoom":1,"projection":"orthographic"},"timepoint":0,"channels":[],"layers":[]},
+        "imageInstances":[
+            {"instanceId":"primary","datasetId":"A","sourceRevision":ra,"visible":true,"translationXyz":[0,0,0],"placement":newvolim_protocol::RigidPlacement::IDENTITY},
+            {"instanceId":"p_b","datasetId":"B","sourceRevision":rb,"visible":true,"translationXyz":[0,0,0],"placement":pose},
+            {"instanceId":"p_c","datasetId":"C","sourceRevision":rc,"visible":true,"translationXyz":[0,0,0],"placement":pose}]})).unwrap();
+    snapshot.image_instances[0].dataset_id = dataset_identity::stable_dataset_id(&a).unwrap().to_string();
+    let restore = |snapshot: newvolim_protocol::ViewerSnapshot| {
+        let state = DatasetImageGroupRouteState::from_ref(&state);
+        async move {
+            restore_image_comparison(State(state), AxumPath(endpoints::DatasetPath { dataset: "A".into() }), Json(snapshot))
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    let ids = |layers: &[newvolim_protocol::LayerChannelSummary]| layers.iter().map(|l| (l.instance_id.clone(), l.layer_id)).collect::<Vec<_>>();
+    let first = restore(snapshot.clone()).await;
+    // A chunk plan made against the first stack.
+    let b_layer = first.iter().find(|l| l.instance_id == "p_b").unwrap().layer_id;
+    let session = state.sessions.session_for("A", &a).unwrap();
+    let selector = crate::render::source_chunks::SourceSelector {
+        layer_id: b_layer,
+        source: session.source_identity(newvolim_scene::LayerId(b_layer), 0).unwrap(),
+        level: 0,
+        source_index: 0,
+    };
+    // The same view again: the same layers, and the old plan still resolves.
+    let second = restore(snapshot.clone()).await;
+    assert_eq!(ids(&second), ids(&first));
+    let mut session = state.sessions.session_for("A", &a).unwrap();
+    crate::render::source_chunks::prepare(&mut session, &selector).unwrap();
+    // A moved instance keeps its layer and takes the new placement.
+    let moved = newvolim_protocol::RigidPlacement::new([0.0, 0.0, 0.0, 1.0], [1., 2., 3.]).unwrap();
+    snapshot.image_instances[1].placement = Some(moved);
+    let third = restore(snapshot.clone()).await;
+    assert_eq!(ids(&third), ids(&first));
+    assert_eq!(third.iter().find(|l| l.instance_id == "p_b").unwrap().transform.placement, moved);
+    // An instance the view no longer has is removed; the remaining ones keep their layers and order.
+    let without_c = {
+        let mut s = snapshot.clone();
+        s.image_instances.truncate(2);
+        s
+    };
+    let fourth = restore(without_c).await;
+    assert_eq!(ids(&fourth), ids(&first)[..2].to_vec());
+    let mut session = state.sessions.session_for("A", &a).unwrap();
+    crate::render::source_chunks::prepare(&mut session, &selector).unwrap();
+    // Instances in a different order keep their layers and take the new order.
+    let mut reordered = snapshot.clone();
+    reordered.image_instances.swap(1, 2);
+    let fifth = restore(reordered).await;
+    let c_layer = fifth.iter().find(|l| l.instance_id == "p_c").unwrap().layer_id;
+    assert_eq!(fifth.iter().map(|l| l.instance_id.as_str()).collect::<Vec<_>>(), ["primary", "p_c", "p_b"]);
+    assert_eq!(fifth.iter().find(|l| l.instance_id == "p_b").unwrap().layer_id, b_layer);
+    assert_ne!(c_layer, first.iter().find(|l| l.instance_id == "p_c").unwrap().layer_id, "p_c was removed before, so it is new");
+}
+
 fn test_services() -> (JobStore, AuthStore) {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
