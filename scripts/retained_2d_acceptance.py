@@ -432,22 +432,29 @@ def capture_pane_pixels(client: browser.DevTools) -> dict[str, Any]:
 def enable_browser_webgpu_volume(
     client: browser.DevTools, timeout_seconds: float
 ) -> dict[str, Any]:
-    """Select the public WebGPU renderer and prove its mixed-layout surface is live."""
+    """Select the public WebGPU renderer and prove its mixed-layout surface is live.
+
+    The renderer is chosen in the View ribbon's "3D renderer" select (Server / WebGPU), the
+    control a user operates; the driver picks its WebGPU option and sends the change event.
+    """
+    find_control = r"""(()=>[...document.querySelectorAll('select[aria-label="3D renderer"]')]
+          .find(node=>{const r=node.getBoundingClientRect();return node.isConnected&&!node.disabled&&r.width>0&&r.height>0;}))()"""
     preflight = evaluate(
         client,
         r"""(async () => {
           const view=[...document.querySelectorAll('button.ribbon-tab')]
             .find(node=>(node.textContent||'').trim()==='View');
           if(view) view.click();
-          const candidates=[...document.querySelectorAll('button.tool-button')]
-            .filter(node=>(node.textContent||'').trim()==='WebGPU');
+          await new Promise(resolve=>requestAnimationFrame(()=>resolve()));
+          const candidates=[...document.querySelectorAll('select[aria-label="3D renderer"]')];
           const summary=candidates.map(node=>{const r=node.getBoundingClientRect();return {
             connected:node.isConnected,disabled:node.disabled,left:r.left,top:r.top,width:r.width,
-            height:r.height,group:node.closest('.ribbon-group')?.textContent?.trim()||''};});
-          const button=candidates.find(node=>{const r=node.getBoundingClientRect();return node.isConnected&&!node.disabled&&r.width>0&&r.height>0;});
-          if(!button) return {error:'no visible public WebGPU renderer control',candidates:summary};
-          const rect=button.getBoundingClientRect();
-          const point=[rect.left+rect.width/2,rect.top+rect.height/2];
+            height:r.height,value:node.value,
+            options:[...node.options].map(option=>[option.value,(option.textContent||'').trim()]),
+            group:node.closest('.ribbon-group')?.textContent?.trim()||''};});
+          const control=FIND_CONTROL();
+          const option=control&&[...control.options].find(node=>(node.textContent||'').trim()==='WebGPU');
+          if(!control||!option) return {error:'no visible public WebGPU renderer control',candidates:summary};
           globalThis.__roztWebgpuErrors=[];
           if(!globalThis.__roztWebgpuConsoleWrapped){
             const original=console.error.bind(console);
@@ -461,35 +468,35 @@ def enable_browser_webgpu_volume(
           try { adapterGranted=!!(await navigator.gpu?.requestAdapter()); }
           catch(error) { adapterError=String(error); }
           return {candidates:summary,webgpuApi:!!navigator.gpu,adapterGranted,adapterError,
-            point};
-        })()""",
+            optionValue:option.value};
+        })()""".replace("FIND_CONTROL()", find_control),
         await_promise=True,
     )
     action = dict(preflight) if isinstance(preflight, dict) else {"error": "invalid preflight"}
-    point = action.get("point")
+    option_value = action.get("optionValue")
     click_attempts = 0
-    if isinstance(point, list) and len(point) == 2:
+    if isinstance(option_value, str) and option_value:
         for _ in range(5):
             click_attempts += 1
-            for event_type in ("mousePressed", "mouseReleased"):
-                client.command(
-                    "Input.dispatchMouseEvent",
-                    {
-                        "type": event_type,
-                        "x": float(point[0]),
-                        "y": float(point[1]),
-                        "button": "left",
-                        "clickCount": 1,
-                    },
-                )
+            state = evaluate(
+                client,
+                r"""(() => {const control=FIND_CONTROL();
+                  if(control&&control.value!==OPTION){control.value=OPTION;
+                    control.dispatchEvent(new Event('change',{bubbles:true}));}
+                  return {};})()""".replace("FIND_CONTROL()", find_control).replace(
+                    "OPTION", json.dumps(option_value)
+                ),
+            )
             time.sleep(0.1)
             state = evaluate(
                 client,
-                r"""(() => {const button=[...document.querySelectorAll('button.tool-button')].find(node=>(node.textContent||'').trim()==='WebGPU'&&node.getBoundingClientRect().width>0);return {
-                  activeAfterClick:!!button?.classList.contains('active'),
+                r"""(() => {const control=FIND_CONTROL();return {
+                  activeAfterClick:control?.value===OPTION,
                   backendAfterClick:document.querySelector('.pane.volume')?.dataset.surfaceBackend||'',
                   browserRenderStatus:document.querySelector('.pane.volume')?.dataset.browserRenderStatus||'',
-                  statusAfterClick:document.querySelector('.status-bar')?.textContent?.trim()||''};})()""",
+                  statusAfterClick:document.querySelector('.status-bar')?.textContent?.trim()||''};})()""".replace(
+                    "FIND_CONTROL()", find_control
+                ).replace("OPTION", json.dumps(option_value)),
             )
             if isinstance(state, dict):
                 action.update(state)
@@ -575,28 +582,33 @@ def enable_browser_webgpu_volume(
 
 
 def source_semantics(request: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Semantic fields of a source-plane chunk request (content GET or session POST)."""
     if not request:
         return None
-    try:
-        body = json.loads(str(request.get("postData", "")))
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(body, dict):
+    body = browser.source_chunk_request(request)
+    if not body:
         return None
     return {
         name: body.get(name)
         for name in (
+            "route",
             "batchGeneration",
             "renderClient",
             "renderStream",
             "layerId",
             "source",
+            "contentRevision",
             "level",
             "sourceIndex",
             "plane",
             "cut",
         )
     }
+
+
+def content_revision(source_revision: Any) -> str:
+    """`newvolim_protocol::source_content_revision`: the URL form of a source revision."""
+    return str(source_revision).replace(";", ".")
 
 
 def latest_presented_scene(
@@ -623,11 +635,20 @@ def semantic_matches_request(
     if not presented or not requested:
         return False
     source = requested.get("source") or {}
+    # A content GET names the content revision instead of the publication and source revision.
+    if requested.get("route") == "content":
+        revision_matches = (
+            content_revision(presented.get("sourceRevision")) == requested.get("contentRevision")
+        )
+    else:
+        revision_matches = (
+            presented.get("publication") == source.get("publication")
+            and presented.get("sourceRevision") == source.get("sourceRevision")
+        )
     return all(
         (
             presented.get("datasetId") == source.get("datasetId"),
-            presented.get("publication") == source.get("publication"),
-            presented.get("sourceRevision") == source.get("sourceRevision"),
+            revision_matches,
             presented.get("plane") == requested.get("plane"),
             presented.get("timepoint") == source.get("timepoint"),
             presented.get("cut") == requested.get("cut"),
@@ -735,7 +756,7 @@ def run_pyramid_transition(
     pump_until(
         client,
         lambda: any(
-            browser.SOURCE_CHUNK_ROUTE in str(response.get("url", ""))
+            browser.is_source_chunk_url(str(response.get("url", "")))
             and int(response.get("status", 0)) == 200
             for response in client.api_responses[response_start:]
         ),
@@ -799,7 +820,7 @@ def run_faulted_slice_refinement(
         {
             "patterns": [
                 {
-                    "urlPattern": f"*{browser.SOURCE_CHUNK_ROUTE}*",
+                    "urlPattern": browser.SOURCE_CHUNK_URL_PATTERN,
                     "requestStage": "Request",
                 }
             ]
@@ -816,7 +837,7 @@ def run_faulted_slice_refinement(
     pump_until(
         client,
         lambda: any(
-            browser.SOURCE_CHUNK_ROUTE in str(response.get("url", ""))
+            browser.is_source_chunk_url(str(response.get("url", "")))
             and int(response.get("status", 0)) == 200
             for response in client.api_responses[response_start:]
         ),

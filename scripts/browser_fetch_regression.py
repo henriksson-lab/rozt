@@ -2,8 +2,9 @@
 """Exercise cache-cold raw-plane retry recovery in a real Chromium tab.
 
 The default run first opens each dataset normally, then uses Chrome DevTools Protocol
-request interception to return one transient 503 for exactly the first
-``portable/source-chunks`` request.  ``--fault reset`` is an optional diagnostic: old
+request interception to return one transient 503 for exactly the first source-plane chunk
+request: a content-addressed ``GET .../content/{revision}/source-chunks/...`` or, for sources
+without a content revision, a session ``POST .../portable/source-chunks``.  ``--fault reset`` is an optional diagnostic: old
 Chrome versions can poison their origin pool after a synthetic CDP connection reset,
 so it is not the default recovery oracle.  An injected mutation observer records pane
 state transitions, making success event-based rather than dependent on a fixed sleep.
@@ -40,7 +41,60 @@ DEFAULT_DATASETS = (
     "2079_R1",
     "bjorn-2466-center",
 )
+# Source-plane chunks travel on two routes: the stateless content-addressed GET
+# `/v1/datasets/{dataset}/content/{revision}/source-chunks/{level}/{channel}/{timepoint}/{plane}/{cut}`
+# (the normal case) and the session POST `/v1/datasets/{dataset}/portable/source-chunks`.
 SOURCE_CHUNK_ROUTE = "/portable/source-chunks"
+CONTENT_SOURCE_CHUNK_SEGMENT = "/source-chunks/"
+# CDP Fetch pattern covering both routes.
+SOURCE_CHUNK_URL_PATTERN = "*/source-chunks*"
+
+
+def is_source_chunk_url(url: str) -> bool:
+    path = urllib.parse.urlsplit(url).path
+    return path.endswith(SOURCE_CHUNK_ROUTE) or (
+        "/content/" in path and CONTENT_SOURCE_CHUNK_SEGMENT in path
+    )
+
+
+def source_chunk_request(request: dict[str, object]) -> dict[str, object]:
+    """The semantic fields of one source-plane chunk request, from either route.
+
+    A session POST carries them in its JSON body. A content GET names the dataset, content
+    revision, level, channel, array timepoint, plane and cut in its path, and the chunks in its
+    query; it names no view session, layer instance or publication.
+    """
+    url = str(request.get("url", ""))
+    parts = urllib.parse.urlsplit(url)
+    segments = [urllib.parse.unquote(part) for part in parts.path.split("/")]
+    if "content" in segments and "source-chunks" in segments:
+        try:
+            dataset = segments[segments.index("datasets") + 1]
+            revision = segments[segments.index("content") + 1]
+            level, channel, timepoint, plane, cut = segments[
+                segments.index("source-chunks") + 1 : segments.index("source-chunks") + 6
+            ]
+            query = urllib.parse.parse_qs(parts.query)
+            return {
+                "route": "content",
+                "source": {"datasetId": dataset, "timepoint": int(timepoint)},
+                "contentRevision": revision,
+                "level": int(level),
+                "sourceIndex": int(channel),
+                "plane": plane,
+                "cut": int(cut),
+                "chunks": (query.get("chunks") or query.get("regions") or [None])[0],
+                "slab": (query.get("slab") or [None])[0],
+            }
+        except (ValueError, IndexError):
+            return {}
+    try:
+        body = json.loads(str(request.get("postData", "")))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    return {"route": "session", **body}
 FORBIDDEN_SECONDARY_ERROR = "shared source chunk fetch ended"
 
 
@@ -122,7 +176,7 @@ class DevTools:
                         "atMs": (time.monotonic() - self.started_at) * 1000,
                     }
                 )
-            if SOURCE_CHUNK_ROUTE in url:
+            if is_source_chunk_url(url):
                 headers = request.get("headers", {})
                 assert isinstance(headers, dict)
                 self.source_requests.append(
@@ -156,7 +210,7 @@ class DevTools:
             request = params.get("request", {})
             assert isinstance(request, dict)
             url = str(request.get("url", ""))
-            if SOURCE_CHUNK_ROUTE in url:
+            if is_source_chunk_url(url):
                 headers = request.get("headers", {})
                 assert isinstance(headers, dict)
                 recorded = {
@@ -378,7 +432,7 @@ def run_case(
                 {
                     "patterns": [
                         {
-                            "urlPattern": f"*{SOURCE_CHUNK_ROUTE}*",
+                            "urlPattern": SOURCE_CHUNK_URL_PATTERN,
                             "requestStage": "Request",
                         }
                     ]
@@ -418,10 +472,7 @@ def run_case(
             >= 2
         )
         if failed:
-            try:
-                body = json.loads(str(failed.get("postData", "")))
-            except json.JSONDecodeError:
-                body = {}
+            body = source_chunk_request(failed)
             retry_status = next(
                 (
                     status
