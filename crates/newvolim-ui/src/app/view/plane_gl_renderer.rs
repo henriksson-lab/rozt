@@ -565,6 +565,8 @@ struct MountedCanvas {
 
 #[derive(Clone)]
 struct RetainedPaneInput {
+    /// The surface token that installed this input (see `PlaneGlSurface::install_scene`).
+    owner: u64,
     extent: [u32; 2],
     tiles: Vec<RawPlaneTile>,
     camera: Option<[f32; 6]>,
@@ -940,6 +942,7 @@ impl PlaneGlWorkspace {
                     &recovered,
                     &retained.semantic,
                     true,
+                    false,
                 )?;
                 if let Some(camera) = retained.camera {
                     renderer.camera(*surface, retained.extent, camera)?;
@@ -1009,8 +1012,11 @@ impl PlaneGlWorkspace {
                 return;
             };
             let canvas = mounted.canvas.clone();
-            if state.layout_dirty {
-                let canvas_rect = canvas.get_bounding_client_rect();
+            let canvas_rect = canvas.get_bounding_client_rect();
+            // A workspace collapsed to no area (relayout during a window resize or tab restore)
+            // has no layout to publish: keep the current one and its backing store, and measure
+            // again once it has an extent, instead of reallocating a 1×1 drawing buffer and back.
+            if state.layout_dirty && canvas_rect.width() >= 1.0 && canvas_rect.height() >= 1.0 {
                 let dpr = web_sys::window()
                     .map_or(1.0, |window| window.device_pixel_ratio())
                     .max(1.0);
@@ -1316,11 +1322,19 @@ impl PlaneGlSurface {
         semantic: &RawPlaneSceneTag,
         upload: bool,
     ) -> Result<(), String> {
+        let first_from_owner;
         {
             let mut state = self.workspace.state.borrow_mut();
             if !self.owns_surface(&state) {
                 return Ok(());
             }
+            // A replacement component takes over a stable pane ID while the previous one's scene
+            // stays drawn until this first install; that scene's camera belongs to the previous
+            // content (another plane, cut or focus) and must not frame this one.
+            first_from_owner = state
+                .retained
+                .get(&self.id)
+                .is_none_or(|retained| retained.owner != self.token);
             for tile in tiles {
                 if !matches!(tile.values, RawTextureValues::Label(None)) {
                     state.cpu_tiles.insert(tile.key.clone(), tile.clone());
@@ -1329,6 +1343,7 @@ impl PlaneGlSurface {
             state.retained.insert(
                 self.id,
                 RetainedPaneInput {
+                    owner: self.token,
                     extent: [width, height],
                     tiles: tiles.to_vec(),
                     camera: None,
@@ -1358,7 +1373,7 @@ impl PlaneGlSurface {
             return Ok(());
         }
         self.workspace.with_renderer(|renderer| {
-            renderer.install_scene(self.id, [width, height], tiles, semantic, upload)?;
+            renderer.install_scene(self.id, [width, height], tiles, semantic, upload, first_from_owner)?;
             for (channel, scene) in &overlays {
                 if renderer
                     .panes
@@ -1459,6 +1474,9 @@ struct StagedScene {
     extent: [u32; 2],
     scene: Vec<RetainedTile>,
     semantic: RawPlaneSceneTag,
+    /// The camera the staged scene is framed with when it replaces the front of another owner
+    /// (`None`: keep the pane camera, which its own controller keeps current).
+    camera: Option<[f32; 6]>,
 }
 
 impl PaneRenderState {
@@ -1789,7 +1807,15 @@ impl PlaneGlRenderer {
         tiles: &[RawPlaneTile],
         semantic: &RawPlaneSceneTag,
         upload: bool,
+        first_from_owner: bool,
     ) -> Result<bool, String> {
+        // A first scene from a new owner is framed by its own tiles' camera, never by the camera
+        // left in the pane by the previous owner's content.
+        let owner_camera = if first_from_owner {
+            tiles.iter().find_map(camera_from_tile)
+        } else {
+            None
+        };
         for presentation in tiles
             .iter()
             .filter_map(|tile| tile.label_presentation.as_ref())
@@ -1814,6 +1840,9 @@ impl PlaneGlRenderer {
                 if staged.semantic == *semantic && same_geometry(&staged.scene, &next_scene) {
                     // The pending replacement only changed presentation; it stays staged.
                     staged.extent = pane_extent;
+                    if owner_camera.is_some() {
+                        staged.camera = owner_camera;
+                    }
                     for (current, next) in staged.scene.iter_mut().zip(next_scene) {
                         current.apply_display(next);
                     }
@@ -1834,6 +1863,9 @@ impl PlaneGlRenderer {
                     .all(|(current, next)| current.same_resource_geometry(next));
             if same_retained_scene {
                 pane.extent = pane_extent;
+                if owner_camera.is_some() {
+                    pane.camera = owner_camera;
+                }
                 for (current, next) in pane.scene.iter_mut().zip(next_scene) {
                     current.apply_display(next);
                 }
@@ -1861,6 +1893,7 @@ impl PlaneGlRenderer {
                 extent: pane_extent,
                 scene: next_scene,
                 semantic: semantic.clone(),
+                camera: owner_camera,
             });
             self.queue_uploads(tiles);
             TELEMETRY.with(|value| value.borrow_mut().staged_scene_installs += 1);
@@ -1871,10 +1904,12 @@ impl PlaneGlRenderer {
         }
         let mut previous = self.panes.remove(&surface);
         let old_rect = previous.as_ref().map_or([0, 0, 0, 0], |pane| pane.rect);
-        let camera = previous
-            .as_ref()
-            .and_then(|pane| pane.camera)
-            .or_else(|| tiles.iter().find_map(camera_from_tile));
+        let camera = owner_camera.or_else(|| {
+            previous
+                .as_ref()
+                .and_then(|pane| pane.camera)
+                .or_else(|| tiles.iter().find_map(camera_from_tile))
+        });
         if let Some(pane) = previous.as_mut() {
             for batch in pane.draw_batches.drain(..) {
                 self.gl.delete_buffer(Some(&batch.buffer));
@@ -1973,6 +2008,10 @@ impl PlaneGlRenderer {
         };
         pane.extent = pane_extent;
         pane.camera = Some(frame);
+        if let Some(staged) = pane.staged.as_mut() {
+            // The owner's newest camera supersedes the one its staged first scene was built with.
+            staged.camera = None;
+        }
         self.dirty_panes.insert(surface);
         TELEMETRY.with(|value| value.borrow_mut().camera_updates += 1);
         Ok(true)
@@ -2099,6 +2138,9 @@ impl PlaneGlRenderer {
             }
             pane.scene = staged.scene;
             pane.semantic = staged.semantic;
+            if let Some(camera) = staged.camera {
+                pane.camera = Some(camera);
+            }
             pane.install_seq = next_install_seq();
             pane.extent = staged.extent;
             pane.draw_plan_dirty = true;
@@ -2928,6 +2970,17 @@ impl PlaneGlRenderer {
             .flatten();
         if let Some(query) = gpu_query.as_ref() {
             self.gl.begin_query(0x88bf, query);
+        }
+        // The published layout is the drawing extent of every laid-out pane. Scene installs,
+        // staged-scene promotions and camera updates carry the controller's measured pane size,
+        // which can differ from the layout rectangle by a pixel; a frame drawn right after such an
+        // update (a promotion happens after this frame's layout) was scaled differently from every
+        // later frame, so the same scene changed when merely redrawn (e.g. after a relayout).
+        for pane in self.panes.values_mut() {
+            let [_, _, pane_width, pane_height] = pane.rect;
+            if pane_width > 0 && pane_height > 0 {
+                pane.extent = [pane_width as u32, pane_height as u32];
+            }
         }
         let [width, height] = self.extent;
         self.gl.viewport(0, 0, width as i32, height as i32);

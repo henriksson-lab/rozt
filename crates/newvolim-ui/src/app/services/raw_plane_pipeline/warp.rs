@@ -234,14 +234,13 @@ pub(super) async fn build(
         let mut diagnostics = diagnostics.borrow_mut();
         diagnostics.warp_seen_layers = seen;
         match &result {
-            Ok((tiles, complete, layers, boxes)) => diagnostics.record_warp(
-                *layers,
-                *boxes,
-                tiles.len(),
-                *complete,
-                elapsed,
-                None,
-            ),
+            Ok((tiles, complete, layers, boxes)) => {
+                if *layers == 0 {
+                    // No warped layer: nothing is pending (`last_warp_missing` is per pass).
+                    diagnostics.warp_pass = [0; 5];
+                }
+                diagnostics.record_warp(*layers, *boxes, tiles.len(), *complete, elapsed, None)
+            }
             Err(error) => diagnostics.record_warp(0, 0, 0, false, elapsed, Some(error.clone())),
         }
     });

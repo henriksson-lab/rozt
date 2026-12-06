@@ -190,7 +190,7 @@ fn next_decode_authority_nonce() -> u64 {
 }
 
 /// Warped boxes the latest warp pass could not draw yet (progress signal for fetch loops).
-pub(in crate::app) fn last_warp_missing() -> u64 {
+fn last_warp_missing() -> u64 {
     TRANSPORT_DIAGNOSTICS.with(|diagnostics| diagnostics.borrow().warp_pass[2])
 }
 
@@ -554,7 +554,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
     transport_generation: u64,
     cancellation: &CancellationToken,
     on_retry: &dyn Fn(),
-) -> Result<(u32, u32, Vec<RawPlaneTile>, Vec<RawChunkRequest>, bool), String> {
+) -> Result<RawPlaneBuild, String> {
     TRANSPORT_DIAGNOSTICS.with(|diagnostics| diagnostics.borrow_mut().record_plan());
     cancellation.check()?;
     if let Some(owner) = state.owner_token.as_ref() {
@@ -575,7 +575,14 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         .filter(|layer| layer.visible)
         .collect::<Vec<_>>();
     if visible.is_empty() {
-        return Ok((width, height, Vec::new(), Vec::new(), true));
+        return Ok(RawPlaneBuild {
+            width,
+            height,
+            tiles: Vec::new(),
+            desired: Vec::new(),
+            complete: true,
+            pending: 0,
+        });
     }
     let levels = visible
         .iter()
@@ -1055,8 +1062,9 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         }
     }
     let mut oblique_complete = true;
+    let mut oblique_missing = 0;
     if !oblique.is_empty() {
-        let (tiles, complete) = reslice::build(
+        let (tiles, complete, missing) = reslice::build(
             &state,
             &plan,
             &oblique,
@@ -1071,6 +1079,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         )
         .await?;
         oblique_complete = complete;
+        oblique_missing = missing;
         output.extend(tiles);
     }
     let (warped_tiles, warped_complete) = warp::build(
@@ -1085,6 +1094,8 @@ pub(in crate::app) async fn build_raw_plane_tiles(
         cancellation,
     )
     .await?;
+    // Read right after this pane's warp pass, before another pane's pass can run.
+    let warp_missing = last_warp_missing();
     output.extend(warped_tiles);
     let (label_tiles, labels_complete) = build_raw_label_tiles(
         &state,
@@ -1106,13 +1117,27 @@ pub(in crate::app) async fn build_raw_plane_tiles(
             .record_tile_descriptors(output.len());
     });
     let intensity_complete = desired.iter().all(|request| cache.contains(request));
-    Ok((
+    Ok(RawPlaneBuild {
         width,
         height,
-        output,
+        tiles: output,
         desired,
-        intensity_complete && labels_complete && warped_complete && oblique_complete,
-    ))
+        complete: intensity_complete && labels_complete && warped_complete && oblique_complete,
+        pending: warp_missing + oblique_missing,
+    })
+}
+
+/// One raw-plane acquisition pass.
+pub(in crate::app) struct RawPlaneBuild {
+    pub(in crate::app) width: u32,
+    pub(in crate::app) height: u32,
+    pub(in crate::app) tiles: Vec<RawPlaneTile>,
+    pub(in crate::app) desired: Vec<RawChunkRequest>,
+    pub(in crate::app) complete: bool,
+    /// Warped boxes and rotated-layer tiles this pass could not draw yet: the fetch loop's
+    /// progress signal besides the drawn tile count (a pass that loads blocks for a layer that is
+    /// not complete yet adds no tile).
+    pub(in crate::app) pending: u64,
 }
 
 async fn build_raw_label_tiles(

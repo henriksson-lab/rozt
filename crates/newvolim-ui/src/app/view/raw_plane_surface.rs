@@ -46,6 +46,13 @@ pub(in crate::app) fn RawPlaneSurface(
         // WebGL canvas reallocates its drawing buffer and can perturb level selection. Camera
         // motion must only change camera state; the retained renderer migration makes that path
         // cheap without changing this extent.
+        // A pane collapsed to no area (the workspace is relaid out, e.g. during a window resize or
+        // while a tab is restored) has no meaningful pyramid level or viewport: keep its current
+        // scene instead of planning — and fetching — the coarsest level for a 1×1 pane. The next
+        // layout revision re-runs this effect with the real extent.
+        if anchor_element.client_width() <= 0 || anchor_element.client_height() <= 0 {
+            return;
+        }
         let (width, height) = physical_size(&anchor_element.clone().into());
         let retained = renderer.get_value().unwrap_or_else(|| {
             let retained = Rc::new(PlaneGlSurface::new(

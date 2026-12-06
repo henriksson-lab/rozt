@@ -6,7 +6,7 @@ use crate::app::services::plane_viewport::PlaneViewport;
 use crate::app::services::raw_plane_pipeline::{
     build_raw_plane_tiles, progressive_raw_plane_tiles, raw_plane_camera_frame,
     raw_plane_display_key, reproject_raw_plane_tiles, restyle_raw_plane_label_tiles,
-    PlaneDisplayKey, RawPlaneSceneTag, RawPlaneState, RawPlaneTile, RawTextureKey,
+    PlaneDisplayKey, RawPlaneBuild, RawPlaneSceneTag, RawPlaneState, RawPlaneTile, RawTextureKey,
     RawTextureValues,
 };
 use crate::app::services::render_store::PaneRenderSession;
@@ -736,6 +736,13 @@ impl RawPlaneController {
                 holding_front = false;
             }
             if retained_covers_pane {
+                // The retained front already is the desired scene, so no acquisition is needed —
+                // and none may still be running: an older request (e.g. one planned while the pane
+                // was momentarily collapsed, at the coarsest level) would otherwise complete later,
+                // replace this front and become `last_exact`, while `last_input` already equals
+                // the desired identity and no further render starts. The pane then kept the stale
+                // picture until the next relayout.
+                self.pane_session.cancel();
                 self.last_exact.set_value(Some(PresentedRawPlane {
                     identity,
                     tiles: fallback.tiles,
@@ -854,8 +861,8 @@ impl RawPlaneController {
             )
             .await
             {
-                Ok((width, height, tiles, desired, complete))
-                    if self.pane_session.accepts(token, &identity) && complete =>
+                Ok(RawPlaneBuild { width, height, tiles, desired, complete: true, .. })
+                    if self.pane_session.accepts(token, &identity) =>
                 {
                     match presentation.present(width, height, &tiles, &desired_scene_tag, true) {
                         Ok(_) => {
@@ -873,11 +880,11 @@ impl RawPlaneController {
                     hand_off();
                     return;
                 }
-                Ok((_, _, _, _, true)) => {
+                Ok(RawPlaneBuild { complete: true, .. }) => {
                     hand_off();
                     return;
                 }
-                Ok((width, height, tiles, desired, false)) => {
+                Ok(RawPlaneBuild { width, height, tiles, desired, .. }) => {
                     let draw_tiles =
                         progressive_raw_plane_tiles(progressive_fallback.as_deref(), &tiles, false);
                     let replacement_admitted =
@@ -952,7 +959,7 @@ impl RawPlaneController {
                     hand_off();
                     return;
                 }
-                let (width, height, tiles, desired, complete) = match result {
+                let RawPlaneBuild { width, height, tiles, desired, complete, pending } = match result {
                     Ok(value) => value,
                     Err(message) => {
                         self.fail(token, &identity, message);
@@ -962,7 +969,9 @@ impl RawPlaneController {
                 };
                 // A newer scrub cut is waiting: hand over once this acquisition stops making
                 // progress (its working set does not fit), rather than retrying indefinitely.
-                let missing = crate::app::services::raw_plane_pipeline::last_warp_missing();
+                // Warped boxes and rotated-layer tiles still waiting for blocks: loading those adds
+                // no drawn tile until a layer is complete, but is progress.
+                let missing = pending;
                 let progressed = tiles.len() > best_tiles || missing < fewest_missing;
                 if progressed {
                     best_tiles = best_tiles.max(tiles.len());

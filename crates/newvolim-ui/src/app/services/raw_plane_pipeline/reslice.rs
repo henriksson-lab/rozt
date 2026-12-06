@@ -103,7 +103,7 @@ pub(super) async fn build(
     fetch_limit: Option<usize>,
     transport_generation: u64,
     cancellation: &CancellationToken,
-) -> Result<(Vec<RawPlaneTile>, bool), String> {
+) -> Result<(Vec<RawPlaneTile>, bool, u64), String> {
     let blocks = state
         .cache
         .full_block_cache()
@@ -303,7 +303,8 @@ pub(super) async fn build(
         .await?;
     }
     let mut output = Vec::new();
-    let mut complete = true;
+    let mut incomplete_layers = HashSet::new();
+    let mut missing = 0u64;
     for (i, work) in works.into_iter().enumerate() {
         if i % 16 == 15 {
             gloo_timers::future::TimeoutFuture::new(0).await;
@@ -317,7 +318,8 @@ pub(super) async fn build(
             values
         } else {
             let Some(words) = cached_words(&blocks, &work) else {
-                complete = false;
+                incomplete_layers.insert(work.layer_id);
+                missing += 1;
                 continue;
             };
             let values = Arc::new(newvolim_protocol::SourceChunkValues::F32(sample(
@@ -351,10 +353,10 @@ pub(super) async fn build(
             warp: None,
         });
     }
-    // Retain the prior semantic front until the replacement is complete; never show holes
-    // caused by partially decoded interpolation neighborhoods.
-    if !complete {
-        output.clear();
-    }
-    Ok((output, complete))
+    // Never show holes caused by partially decoded interpolation neighborhoods: a layer is drawn
+    // once all of its tiles are ready. Layers are independent, as in the warp pass: with many
+    // rotated instances, holding every layer back until the last one is complete left the
+    // finished ones undrawn for tens of seconds.
+    output.retain(|tile| !incomplete_layers.contains(&tile.layer_id));
+    Ok((output, incomplete_layers.is_empty(), missing))
 }
