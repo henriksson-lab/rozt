@@ -5,11 +5,24 @@
 # in-process and doubles as the local job runner. The unpublished bead-job adapter is excluded.
 # Each bundle's binary is also run headless (`--smoke-server`): it starts the embedded server on
 # a generated dataset, creates a catalog directory and runs an out-of-process inspection job.
+#
+# Build time (see the comments at the steps):
+# - Every cargo invocation uses the environment `cargo tauri build` uses (MACOSX_DEPLOYMENT_TARGET
+#   on macOS), so the UI build, the bundle build and the unit tests share one set of artifacts.
+# - The target directory is cached per commit, including workspace members and path
+#   dependencies (palace-dev and the sibling repositories); source modification times are reset
+#   from a manifest of Git blob ids so Cargo reuses the outputs of unchanged local crates.
+# - shaderc's C++ library is cached on its own and linked statically, so a pruned or cold
+#   target cache does not rebuild it with CMake.
+#
+# Branch pushes and pull requests are compile-checked by build.yml; bundles are built for main,
+# tags and on demand.
 name: desktop
 
 on:
   push:
-  pull_request:
+    branches: [main]
+    tags: ["*"]
   workflow_dispatch:
 
 concurrency:
@@ -40,6 +53,9 @@ jobs:
             artifact: rozt-desktop-windows-x86_64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: write # delete superseded target caches
     steps:
       - uses: actions/checkout@v4
         with:
@@ -92,11 +108,65 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+
+      - name: Build environment of the bundle
+        shell: bash
+        # `cargo tauri build` sets MACOSX_DEPLOYMENT_TARGET from bundle.macOS.minimumSystemVersion.
+        # C/C++ build scripts (cc, cmake) track that variable, so setting it for every step keeps
+        # the UI build, the bundle build and the unit tests on one set of artifacts.
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            target=$(jq -r '.bundle.macOS.minimumSystemVersion' rozt/crates/newvolim-desktop/tauri.conf.json)
+            echo "MACOSX_DEPLOYMENT_TARGET=$target" >> "$GITHUB_ENV"
+            echo "MACOSX_DEPLOYMENT_TARGET=$target"
+          fi
+          # rust-cache hashes every `.cargo/config.toml` below the workspace root into the cache
+          # key. This one (outside every cargo search path) makes the key change per commit, so
+          # each successful run saves its target directory and the next run restores the newest.
+          mkdir -p rozt/crates/ci-cache-key/.cargo
+          echo "# $GITHUB_SHA" > rozt/crates/ci-cache-key/.cargo/config.toml
+
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
-          workspaces: rozt
-          key: desktop
-          cache-on-failure: true
+          # The root is crates/, so palace-dev (nested in the repository, not a workspace member)
+          # counts as outside the workspace and its artifacts are kept like the siblings'.
+          workspaces: rozt/crates -> ../target
+          key: desktop-v2
+          cache-workspace-crates: true
+          cache-directories: ${{ github.workspace }}/ci-state
+          # The source manifest must match the cached outputs: save only after a successful run.
+          cache-on-failure: false
+
+      - name: Reuse outputs of unchanged local crates
+        shell: bash
+        run: |
+          py=python3; [ "$RUNNER_OS" = Windows ] && py=python
+          $py rozt/.github/scripts/source_mtimes.py apply ci-state/source-manifest.json \
+            rozt rozt/palace-dev blockflow img2omezarr bioformats-rs
+
+      - name: Prebuilt shaderc
+        id: shaderc
+        shell: bash
+        run: |
+          version=$(grep -A1 '^name = "shaderc-sys"$' rozt/Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          echo "key=shaderc-combined-$version-$RUNNER_OS-$RUNNER_ARCH-${MACOSX_DEPLOYMENT_TARGET:-none}-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: shaderc-restore
+        with:
+          path: ci-shaderc
+          key: ${{ steps.shaderc.outputs.key }}
+      - name: Link the prebuilt shaderc statically
+        if: steps.shaderc-restore.outputs.cache-hit == 'true'
+        shell: bash
+        # shaderc-sys links statically when SHADERC_LIB_DIR holds only shaderc_combined (no
+        # shared library), instead of building it from source with CMake. The library is the
+        # one shaderc-sys built from source in an earlier run, with the same toolchain and
+        # deployment target.
+        run: |
+          ls -l ci-shaderc
+          echo "SHADERC_LIB_DIR=$GITHUB_WORKSPACE/ci-shaderc" >> "$GITHUB_ENV"
+
       - uses: cargo-bins/cargo-binstall@main
       - name: Install trunk and the Tauri CLI
         shell: bash
@@ -124,8 +194,54 @@ jobs:
       - name: Desktop unit tests
         working-directory: rozt
         shell: bash
+        # Same profile, features and environment as the bundle build: only the test harness of
+        # the desktop crate is compiled here.
         # The synthetic Palace render test needs a Vulkan device; hosted runners have none.
         run: cargo test --release -p newvolim-desktop --bins -- --skip synthetic_orthogonal_payload
+
+      - name: Linked libraries
+        working-directory: rozt
+        shell: bash
+        # The bundle must not load libraries from a package manager prefix (Homebrew) or a
+        # shared shaderc at run time.
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L target/release/rozt
+            otool -l target/release/rozt | grep -A4 LC_BUILD_VERSION
+            if otool -L target/release/rozt | tail -n +2 | grep -E '/opt/homebrew|/usr/local|shaderc'; then
+              echo "::error::the macOS binary links a non-system library"; exit 1
+            fi
+          elif [ "$RUNNER_OS" = Linux ]; then
+            readelf -d target/release/rozt | grep NEEDED
+            if readelf -d target/release/rozt | grep NEEDED | grep -i shaderc; then
+              echo "::error::the Linux binary links a shared shaderc"; exit 1
+            fi
+          fi
+
+      - name: Keep the shaderc library
+        if: steps.shaderc-restore.outputs.cache-hit != 'true'
+        id: shaderc-keep
+        shell: bash
+        run: |
+          lib=$(find rozt/target/release/build -path '*shaderc-sys*' \( -name libshaderc_combined.a -o -name shaderc_combined.lib \) | head -n 1)
+          if [ -z "$lib" ]; then echo "no shaderc_combined in the target directory"; exit 0; fi
+          mkdir -p ci-shaderc && cp "$lib" ci-shaderc/ && ls -l ci-shaderc
+          echo "found=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v4
+        if: steps.shaderc-keep.outputs.found == 'true'
+        with:
+          path: ci-shaderc
+          key: ${{ steps.shaderc.outputs.key }}
+
+      - name: Record the sources of the cached build
+        shell: bash
+        run: |
+          # Tracked files changed by the build (`cargo tauri build` may update manifests) are
+          # recorded as changed, so the next run rebuilds what depends on them.
+          git -C rozt status --short
+          py=python3; [ "$RUNNER_OS" = Windows ] && py=python
+          $py rozt/.github/scripts/source_mtimes.py save ci-state/source-manifest.json \
+            rozt rozt/palace-dev blockflow img2omezarr bioformats-rs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -136,3 +252,21 @@ jobs:
             rozt/target/release/bundle/deb/*.deb
             rozt/target/release/bundle/dmg/*.dmg
             rozt/target/release/bundle/nsis/*-setup.exe
+
+      - name: Delete superseded target caches
+        # An exact cache hit (a re-run of the same commit) saves no new cache: keep it.
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        # Each successful run saves a new target cache (about 1.5-2 GB per OS) in its post step.
+        # Older ones of this OS and ref are not restored again; delete them so the repository
+        # stays under its 10 GB cache limit without evicting build.yml's caches.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$RUNNER_OS" in macOS) os=Darwin ;; Windows) os=Windows_NT ;; *) os=Linux ;; esac
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=$GITHUB_REF&per_page=100" \
+            --jq ".actions_caches[] | select(.key | startswith(\"v0-rust-desktop-\")) | select(.key | contains(\"-$os-\")) | \"\\(.id) \\(.key) \\(.size_in_bytes)\"" |
+          while read -r id key size; do
+            echo "deleting $key ($((size / 1000000)) MB)"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || true
+          done
