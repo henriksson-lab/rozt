@@ -168,14 +168,36 @@ jobs:
           echo "SHADERC_LIB_DIR=$GITHUB_WORKSPACE/ci-shaderc" >> "$GITHUB_ENV"
 
       - uses: cargo-bins/cargo-binstall@main
-      - name: Install trunk and the Tauri CLI
+      - name: Install trunk
         shell: bash
-        # Install for the host triple. Left to itself, binstall picked the x86_64 tauri-cli on the
-        # arm64 macOS runner (it ran under Rosetta), and the bundler names the .dmg after its own
-        # architecture: an arm64 build came out as ROZT_*_x64.dmg.
+        # Only from the crate's own release assets (or a source build), never the third-party
+        # QuickInstall mirror.
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p')
-          cargo binstall -y --force --targets "$host" trunk@0.21.14 tauri-cli@2.11.4
+          cargo binstall -y --force --disable-strategies quick-install --targets "$host" trunk@0.21.14
+
+      - name: Install the Tauri CLI (official release asset)
+        shell: bash
+        # The official tauri-cli release for the host triple. The bundler names the .dmg after its
+        # own architecture, so an x86_64 CLI running under Rosetta on the arm64 runner gave
+        # ROZT_*_x64.dmg for an arm64 build.
+        env:
+          TAURI_CLI_VERSION: 2.11.4
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          case "$host" in
+            *-linux-*) ext=tgz ;;
+            *) ext=zip ;;
+          esac
+          url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-${host}.${ext}"
+          tmp="$RUNNER_TEMP/tauri-cli"
+          mkdir -p "$tmp"
+          curl -fsSL --retry 3 -o "$tmp/cli.$ext" "$url"
+          if [ "$ext" = tgz ]; then tar -xzf "$tmp/cli.$ext" -C "$tmp"; else unzip -o -q "$tmp/cli.$ext" -d "$tmp"; fi
+          bin="$HOME/.cargo/bin"
+          mkdir -p "$bin"
+          if [ -f "$tmp/cargo-tauri.exe" ]; then cp "$tmp/cargo-tauri.exe" "$bin/"; else install -m 755 "$tmp/cargo-tauri" "$bin/"; fi
+          cargo tauri --version
           file "$(command -v cargo-tauri)" || true
 
       - name: Build the browser UI
