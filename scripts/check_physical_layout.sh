@@ -36,18 +36,18 @@ while IFS= read -r directory; do
 done < <(find crates -type d -empty -print | sort)
 
 # One-child directories are normally a sign that a token namespace was created instead of an
-# owner. These exceptions are deliberate: crate roots/assets, Cargo's conventional integration
-# `tests/` roots (which must remain outside `src` even with one suite), a test module beside its
+# owner. These exceptions are deliberate: the top-level directories of a crate (`src`, Cargo's
+# conventional integration `tests/` roots, and asset roots named by the manifest, build or tests
+# such as `schema/`, `icons/` or a bundled frontend), a binary root, a test module beside its
 # owner, or one small implementation family whose parent owns the public contract.
 while IFS= read -r -d '' directory; do
     entries="$(find "$directory" -mindepth 1 -maxdepth 1 -print | wc -l)"
     (( entries == 1 )) || continue
+    # A crate's own top-level directory: its manifest or tooling owns it by path.
+    [[ "$directory" =~ ^crates/[^/]+/[^/]+$ ]] && continue
     case "$directory" in
-        crates/*/src | \
         crates/*/src/bin | \
-        crates/*/tests | \
-        crates/newvolim-desktop/gen | \
-        crates/newvolim-desktop/icons | \
+        crates/*/src/*/tests | \
         crates/newvolim-io/src/source/plugin | \
         crates/newvolim-io/src/source/registry | \
         crates/newvolim-portable/src/comparison_slice | \
