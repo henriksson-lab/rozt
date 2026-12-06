@@ -123,3 +123,29 @@ source requests, uploads, plan builds and descriptor allocations, with 0.6 ms ca
 disabled run (`/tmp/retained-2d-hardware-final-worker-off.json`) have identical initial and recovered
 pixel hashes and identical semantic tags; the enabled track case sends three large replies to the
 worker and the disabled case sends none.
+
+## First open versus relayout (2026-12-06)
+
+`scripts/first_open_check.cjs VIEW_URL OUT_DIR` opens a view and captures the shared 2D canvas once
+neither it nor the page's source requests have changed for six seconds. It then compares that first
+picture with the picture after (1) a momentary collapse of the pane area plus a window `resize`
+event, (2) a real window resize and back, and (3) a return to the tab after the same view was opened
+in a second tab. Any differing pixel (channel difference above 12) or failed source request fails.
+On the h2760 views `sv_48702b884dac4820ae6a082c5e8776b0` (41 placed instances, two XY panes, XZ/YZ)
+and `sv_9d6da78e4220455a887ebb75db111055` (XZ/YZ mean slabs), the earlier build differed by
+39k–118k pixels in every comparison; the fixed build differs by none. The causes were:
+
+- an acquisition planned while a pane was collapsed to 1x1 (coarsest level) completed after the
+  next render had already found the retained front sufficient, replaced that front and stayed;
+- a replacement pane component inherited the previous component's camera in the stable pane;
+- a frame drawn right after a staged-scene promotion used the controller's measured pane size
+  instead of the layout rectangle (one pixel apart), so a mere redraw changed the pixels;
+- rotated (resliced) instances were drawn all-or-nothing and their block loading was counted as a
+  stall, so XZ/YZ panes stayed without them for about 30 s.
+
+The matrix harness now keeps the `debug` URL flag (the diagnostics pane command is a debug tool and
+the viewer rewrites its URL while loading). With hardware Chrome (`--chromium-arg=--use-angle=vulkan`
+etc.), the fixed and previous UI bundles produce identical problem lists on 2079_R1, bjorn-2466-center,
+the Aftab track case and the browser-WebGPU case (the track case passes; the pyramid, fault and WebGPU
+drivers fail identically on both because the harness still watches `/portable/source-chunks` while
+the client reads content-addressed `source-chunks` GETs, and finds no public WebGPU control).

@@ -54,6 +54,21 @@ DEFAULT_TRACK_DATASET = (
 )
 DEFAULT_ANALYSIS_COLLECTION = "nedal-all-features-pca"
 SOFTWARE_RENDERER_MARKERS = ("swiftshader", "llvmpipe", "software", "lavapipe")
+# The renderer-diagnostics pane command is a debug tool (`debug` in the page URL). The viewer
+# rewrites its URL while it loads (e.g. a shared view or dataset becomes `?dataset=...`), so keep
+# the flag on every history update.
+KEEP_DEBUG_FLAG = r"""(() => {
+  for (const name of ['replaceState', 'pushState']) {
+    const original = history[name].bind(history);
+    history[name] = (state, title, url) => {
+      if (url != null) {
+        url = String(url);
+        if (!/[?&]debug(=|&|$)/.test(url)) url += (url.includes('?') ? '&' : '?') + 'debug';
+      }
+      return original(state, title, url);
+    };
+  }
+})();"""
 
 
 @dataclass(frozen=True)
@@ -64,8 +79,8 @@ class CaseSpec:
 
     def navigation_url(self, origin: str) -> str:
         if self.shared_view is not None:
-            return f"{origin}/?sharedView={urllib.parse.quote(self.shared_view)}"
-        return f"{origin}/?dataset={urllib.parse.quote(self.dataset)}"
+            return f"{origin}/?sharedView={urllib.parse.quote(self.shared_view)}&debug"
+        return f"{origin}/?dataset={urllib.parse.quote(self.dataset)}&debug"
 
     @property
     def browser_webgpu(self) -> bool:
@@ -1288,7 +1303,7 @@ def run_analysis_case(
         client.command(
             "Page.addScriptToEvaluateOnNewDocument",
             {
-                "source": r"""(() => {
+                "source": KEEP_DEBUG_FLAG + r"""(() => {
                   const clipboard={writeText:async text=>{globalThis.__roztAcceptanceClipboard=text;}};
                   try {Object.defineProperty(navigator,'clipboard',{configurable:true,value:clipboard});}
                   catch(_error){globalThis.__roztClipboardInstallFailed=true;}
@@ -1298,7 +1313,7 @@ def run_analysis_case(
         )
         url = (
             f"{origin}/?page=analysis&collection="
-            f"{urllib.parse.quote(collection)}"
+            f"{urllib.parse.quote(collection)}&debug"
         )
         client.command("Page.navigate", {"url": url})
         deadline = time.monotonic() + timeout_seconds
@@ -1818,6 +1833,7 @@ def run_case(
             {
                 "source": (
                     f"globalThis.__ROZT_DISABLE_DECODE_WORKER={str(disable_decode_worker).lower()};"
+                    + KEEP_DEBUG_FLAG
                     + r"""(() => {
                   const clipboard={writeText:async text=>{globalThis.__roztAcceptanceClipboard=text;}};
                   try {Object.defineProperty(navigator,'clipboard',{configurable:true,value:clipboard});}

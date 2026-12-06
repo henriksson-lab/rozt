@@ -6,8 +6,8 @@
 // Every /portable/* or /chunks request that fails is recorded with the server's reason. The 2D pane region
 // of each later open is compared with the first open (pixels differing by more than 12 in a channel), once
 // the panes stop showing "Updating…". Writes OUT_DIR/report.json and screenshots; exits 1 on a failed
-// request. Pane differences are reported, not gated: views with many layers can show an incomplete first
-// picture in some 2D panes until the next relayout, independently of these requests (see the report).
+// request. Pane differences are reported, not gated (a reopened view can still be refining when captured);
+// scripts/first_open_check.cjs gates first-open vs relayout consistency of the 2D panes.
 const fs = require('fs'), path = require('path');
 const puppeteer = require(process.env.PUPPETEER_MODULE || '/home/mahogny/.npm/_npx/668c188756b835f3/node_modules/puppeteer');
 const [url, out, settleArg] = process.argv.slice(2);
