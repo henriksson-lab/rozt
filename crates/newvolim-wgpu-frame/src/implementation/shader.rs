@@ -17,7 +17,14 @@ struct Channel {
   red: f32, green: f32, blue: f32, inverted: u32,
 }
 @group(0) @binding(6) var<uniform> frame: Frame;
-@group(0) @binding(7) var<storage, read_write> ray_distance: array<f32>;
+@group(0) @binding(7) var<storage, read_write> ray_distance: array<u32>;
+// First-opacity ray distance as f32 bits; a ray with no opaque sample writes NO_HIT_BITS, the
+// f32::INFINITY pattern the host reads as "no hit". The shader itself never forms a float
+// infinity: Tint rejects a constant-evaluated one and WGSL lets implementations assume none at
+// runtime. Inside the shader a miss is the finite NO_HIT distance; covering annotations always
+// draw over a miss.
+const NO_HIT_BITS: u32 = 0x7f800000u;
+const NO_HIT: f32 = 3.0e38;
 // Thirteen u32 words per projected primitive: kind, stable ID, packed sRGB colour, radius,
 // then three screen-space XY/ray-distance vertices. This exporter preserves the stable ID in
 // the common packet even though it has no picking attachment of its own.
@@ -116,7 +123,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       ray_length = 0u;
     }
   }
-  ray_distance[output_index] = bitcast<f32>(0x7f800000u);
+  var first_distance = NO_HIT;
   for (var ray = 0u; ray < ray_length; ray = ray + 1u) {
     var x = 0u; var y = 0u; var z = 0u;
     var travelled = (f32(ray) + 0.5) * bitcast<f32>(frame.ray_step_bits);
@@ -156,20 +163,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let alpha = sample_opacity * 0.06;
     colour = colour + (1.0 - opacity) * sample_colour * 0.06;
     opacity = opacity + (1.0 - opacity) * alpha;
-    if (opacity >= 0.01 && ray_distance[output_index] == bitcast<f32>(0x7f800000u)) {
-      ray_distance[output_index] = travelled;
+    if (opacity >= 0.01 && first_distance == NO_HIT) {
+      first_distance = travelled;
     }
   }
   // The first-opacity attachment carries physical ray units, so this comparison remains valid
   // for anisotropic datasets and projected slanted primitives.
   for (var primitive = 0u; primitive < frame.annotation_count; primitive = primitive + 1u) {
     let hit = annotation_hit(primitive * 13u, vec2f(f32(gid.x), f32(gid.y)));
-    if (hit.covered && hit.ray_distance <= ray_distance[output_index]) {
+    if (hit.covered && (first_distance == NO_HIT || hit.ray_distance <= first_distance)) {
       let alpha = 1.0 - f32(packet[primitive * 13u + 2u] >> 24u) / 255.0;
       colour = hit.colour * alpha + colour * (1.0-alpha);
       opacity = alpha + opacity * (1.0-alpha);
     }
   }
+  ray_distance[output_index] = select(bitcast<u32>(first_distance), NO_HIT_BITS, first_distance == NO_HIT);
   let packed_index = output_index * 2u;
   output[packed_index] = pack2x16float(colour.rg);
   output[packed_index + 1u] = pack2x16float(vec2f(colour.b, opacity));
@@ -204,7 +212,14 @@ struct Scene {
   layers: array<Layer, 4>, channels: array<Channel, 16>,
 }
 @group(0) @binding(6) var<uniform> scene: Scene;
-@group(0) @binding(7) var<storage, read_write> ray_distance: array<f32>;
+@group(0) @binding(7) var<storage, read_write> ray_distance: array<u32>;
+// First-opacity ray distance as f32 bits; a ray with no opaque sample writes NO_HIT_BITS, the
+// f32::INFINITY pattern the host reads as "no hit". The shader itself never forms a float
+// infinity: Tint rejects a constant-evaluated one and WGSL lets implementations assume none at
+// runtime. Inside the shader a miss is the finite NO_HIT distance; covering annotations always
+// draw over a miss.
+const NO_HIT_BITS: u32 = 0x7f800000u;
+const NO_HIT: f32 = 3.0e38;
 @group(0) @binding(8) var<storage, read> rays: array<u32>;
 fn sample(location: u32) -> u32 {
   let page = location >> 20u; let offset = location & 0x000fffffu;
@@ -237,7 +252,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let ray_start = bitcast<f32>(rays[ray_base + 6u]);
   let ray_end = bitcast<f32>(rays[ray_base + 7u]);
   var colour = vec3f(0.0); var opacity = 0.0;
-  ray_distance[pixel] = bitcast<f32>(0x7f800000u);
+  var first_distance = NO_HIT;
   if (ray_end > ray_start) {
     let steps = min(4096u, u32(ceil((ray_end - ray_start) / scene.ray_step)));
     for (var step = 0u; step < steps; step = step + 1u) {
@@ -272,13 +287,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let alpha = sample_opacity * 0.06;
       colour = colour + (1.0 - opacity) * sample_colour * 0.06;
       opacity = opacity + (1.0 - opacity) * alpha;
-      if (opacity >= 0.01 && ray_distance[pixel] == bitcast<f32>(0x7f800000u)) { ray_distance[pixel] = travelled; }
+      if (opacity >= 0.01 && first_distance == NO_HIT) { first_distance = travelled; }
     }
   }
   for (var primitive = 0u; primitive < scene.annotation_count; primitive = primitive + 1u) {
     let hit = annotation_hit(primitive * 13u, vec2f(f32(gid.x), f32(gid.y)));
-    if (hit.covered && hit.ray_distance <= ray_distance[pixel]) { let alpha = 1.0 - f32(rays[primitive * 13u + 2u] >> 24u) / 255.0; colour = hit.colour * alpha + colour * (1.0-alpha); opacity = alpha + opacity * (1.0-alpha); }
+    if (hit.covered && (first_distance == NO_HIT || hit.ray_distance <= first_distance)) { let alpha = 1.0 - f32(rays[primitive * 13u + 2u] >> 24u) / 255.0; colour = hit.colour * alpha + colour * (1.0-alpha); opacity = alpha + opacity * (1.0-alpha); }
   }
+  ray_distance[pixel] = select(bitcast<u32>(first_distance), NO_HIT_BITS, first_distance == NO_HIT);
   output[pixel * 2u] = pack2x16float(colour.rg);
   output[pixel * 2u + 1u] = pack2x16float(vec2f(colour.b, opacity));
 }
