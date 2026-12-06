@@ -114,6 +114,7 @@ pub(in crate::app) async fn fetch_chunks(
         dataset,
         cache,
         missing,
+        None,
         batch_generation,
         render_client,
         render_stream,
@@ -122,13 +123,28 @@ pub(in crate::app) async fn fetch_chunks(
     .await
 }
 
+/// Storage chunk shape of every layer of a source plan, for [`fetch_cached_chunks`].
+pub(in crate::app) fn chunk_shapes(
+    plan: &newvolim_residency::SourcePlan,
+) -> HashMap<u64, [u32; 3]> {
+    plan.layers
+        .iter()
+        .map(|layer| (layer.layer_id, layer.chunk_shape_xyz))
+        .collect()
+}
+
 /// Source transport shared by browser 3D and oblique 2D reslicing. The caller supplies the
 /// existing authority-bound cache; no pane allocates its own store or in-flight registry.
+///
+/// `chunk_shapes` (storage chunk shape per layer id) splits each layer's requests under the
+/// server's per-request byte budget as well as its chunk count; without it (or for a layer it
+/// does not name) only the count bounds a request.
 pub(in crate::app) async fn fetch_cached_chunks(
     origin: &str,
     dataset: &str,
     cache: &newvolim_residency::ChunkCache,
     missing: &[ChunkRequest],
+    chunk_shapes: Option<&HashMap<u64, [u32; 3]>>,
     batch_generation: u64,
     render_client: newvolim_protocol::RenderClientId,
     render_stream: newvolim_protocol::RenderStreamId,
@@ -171,14 +187,20 @@ pub(in crate::app) async fn fetch_cached_chunks(
         .into_iter()
         .map(|((layer_id, level, source_index, source), requests)| {
             let target = target.clone();
+            let sizes = match chunk_shapes.and_then(|shapes| shapes.get(&layer_id)) {
+                Some(&shape) => crate::source_batching::source_batch_ranges(
+                    std::iter::repeat_n(shape, requests.len()),
+                )
+                .map(|ranges| ranges.into_iter().map(|range| range.len()).collect::<Vec<_>>()),
+                None => Ok((0..requests.len())
+                    .step_by(CHUNKS_PER_REQUEST)
+                    .map(|start| CHUNKS_PER_REQUEST.min(requests.len() - start))
+                    .collect()),
+            };
             async move {
                 let mut pending = requests;
-                while !pending.is_empty() {
-                    let rest = if pending.len() > CHUNKS_PER_REQUEST {
-                        pending.split_off(CHUNKS_PER_REQUEST)
-                    } else {
-                        Vec::new()
-                    };
+                for size in sizes? {
+                    let rest = pending.split_off(size);
                     let batch = std::mem::replace(&mut pending, rest);
                     debug_assert!(batch.iter().all(|(request, _)| request.layer_id == layer_id
                         && request.level == level

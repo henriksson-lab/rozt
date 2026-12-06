@@ -13,7 +13,16 @@ const EDGE: u32 = 64;
 const MAX_TILES: usize = 4096;
 /// Floor of one layer-channel's share, so a crowded view still shows the focus region.
 const MIN_TILES_PER_SOURCE: usize = 16;
-const FETCH_BATCH: usize = 16;
+/// Source blocks fetched per pass when the caller sets no limit. The controller's limit (a small
+/// first batch, then a bulk one) and a share of the block cache govern otherwise: a fixed cap of
+/// 16 made a view with 41 rotated instances take ~60 sequential passes (25-30 s) to fill its
+/// XZ/YZ panes. Blocks are requested layer by layer, so whole layers complete (and are drawn) in
+/// order.
+const FETCH_BATCH: usize = newvolim_protocol::MAX_SOURCE_CHUNKS_PER_REQUEST;
+/// A pass fetches at most this fraction of the shared block cache. With XZ and YZ filling
+/// together, a half share also kept the server's concurrent source-byte admission (512 MiB)
+/// saturated and answered some requests with 429; a quarter did not, and fills nearly as fast.
+const PASS_CACHE_SHARE: usize = 4;
 
 struct TileWork {
     layer_id: u64,
@@ -286,15 +295,30 @@ pub(super) async fn build(
         }
     }
     if fetch_missing && !needed.is_empty() {
+        // Bound a pass by bytes as well: blocks fetched for a layer must still be resident when
+        // its tiles are sampled, and another pane fills from the same cache at the same time.
+        let shapes = crate::app::services::chunk_transport::chunk_shapes(plan);
+        let pass_words = crate::app::services::render_store::chunk_cache_words() / PASS_CACHE_SHARE;
+        let mut words = 0usize;
+        let affordable = needed
+            .iter()
+            .take_while(|request| {
+                let shape = shapes.get(&request.layer_id).copied().unwrap_or([1; 3]);
+                words += shape.iter().map(|&n| n as usize).product::<usize>();
+                words <= pass_words
+            })
+            .count()
+            .max(1);
         let count = fetch_limit
             .unwrap_or(FETCH_BATCH)
-            .min(FETCH_BATCH)
+            .min(affordable)
             .min(needed.len());
         crate::app::services::chunk_transport::fetch_cached_chunks(
             &state.origin,
             &state.dataset,
             &blocks,
             &needed[..count],
+            Some(&crate::app::services::chunk_transport::chunk_shapes(plan)),
             transport_generation,
             state.render_client,
             state.render_stream,

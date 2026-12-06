@@ -453,6 +453,7 @@ async fn build_inner(
             &state.dataset,
             &blocks,
             &needed[..count],
+            Some(&crate::app::services::chunk_transport::chunk_shapes(plan)),
             transport_generation,
             state.render_client,
             state.render_stream,
