@@ -32,7 +32,15 @@ use rayon::prelude::*;
 pub const MAX_CHUNKS_PER_REQUEST: usize = newvolim_protocol::MAX_SOURCE_CHUNKS_PER_REQUEST;
 const MAX_DECODED_BYTES_PER_REQUEST: usize = newvolim_protocol::MAX_SOURCE_CHUNK_BYTES_PER_REQUEST;
 const MAX_RESPONSE_BYTES_PER_REQUEST: usize = newvolim_protocol::MAX_SOURCE_CHUNK_BYTES_PER_REQUEST;
-const MAX_CONCURRENT_SOURCE_BYTES: usize = 512 * 1024 * 1024;
+/// Admission charge of one maximum-size request: the decoded batch plus two response buffers
+/// (see `admit_bytes`), 192 MiB.
+pub(crate) const MAX_CHARGE_PER_REQUEST: usize =
+    MAX_DECODED_BYTES_PER_REQUEST + 2 * MAX_RESPONSE_BYTES_PER_REQUEST;
+/// Default process-wide source byte admission (`--source-chunk-concurrent-bytes`): 4 GiB admits
+/// 21 maximum-size requests (most requests are far smaller) so a browser's parallel pane, plane
+/// and brick requests queue on the decode pool instead of being refused while slow network
+/// storage holds earlier leases. The former 512 MiB admitted only two maximum-size requests.
+pub(crate) const DEFAULT_CONCURRENT_SOURCE_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const SUPERSEDED_BATCH: &str = "superseded source chunk batch";
 const LATEST_BATCH_LIMIT: usize = 4_096;
 const LATEST_BATCH_TTL: Duration = Duration::from_secs(5 * 60);
@@ -142,7 +150,7 @@ pub(crate) struct SourceChunkServiceConfig {
 impl Default for SourceChunkServiceConfig {
     fn default() -> Self {
         Self {
-            maximum_concurrent_bytes: MAX_CONCURRENT_SOURCE_BYTES,
+            maximum_concurrent_bytes: DEFAULT_CONCURRENT_SOURCE_BYTES,
             decode_threads: 8,
         }
     }
@@ -1078,6 +1086,39 @@ mod tests {
         )
         .err()
         .expect("oversized encoded source batch must be rejected");
+        assert!(error.message().contains("per-request limit"));
+    }
+
+    #[test]
+    fn default_admission_holds_many_maximum_size_requests_and_keeps_per_request_cap() {
+        let config = super::SourceChunkServiceConfig::default();
+        assert_eq!(config.maximum_concurrent_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(super::MAX_CHARGE_PER_REQUEST, 192 * 1024 * 1024);
+        let service = SourceChunkService::new(config).unwrap();
+        let full = ChunkTransportBudget {
+            decoded_bytes: crate::render::source_chunks::MAX_DECODED_BYTES_PER_REQUEST,
+            response_bytes: crate::render::source_chunks::MAX_RESPONSE_BYTES_PER_REQUEST,
+        };
+        let admitted = config.maximum_concurrent_bytes / super::MAX_CHARGE_PER_REQUEST;
+        assert!(admitted >= 16, "only {admitted} maximum-size requests fit");
+        let leases = (0..admitted)
+            .map(|_| super::admit_bytes(&service.state.admission, full).unwrap())
+            .collect::<Vec<_>>();
+        let error = super::admit_bytes(&service.state.admission, full)
+            .err()
+            .expect("the byte authority stays bounded");
+        assert!(matches!(error, super::SourceChunkError::Overloaded(_)));
+        drop(leases);
+        super::admit_bytes(&service.state.admission, full).unwrap();
+        let error = super::admit_bytes(
+            &service.state.admission,
+            ChunkTransportBudget {
+                decoded_bytes: full.decoded_bytes + 1,
+                response_bytes: 0,
+            },
+        )
+        .err()
+        .expect("the per-request cap is independent of the concurrent limit");
         assert!(error.message().contains("per-request limit"));
     }
 

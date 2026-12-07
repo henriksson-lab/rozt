@@ -646,7 +646,7 @@ pub(in crate::app) async fn build_raw_plane_tiles(
                     Ok(fetched) => break fetched,
                     Err(error) => {
                         let failure = error.fetch_failure();
-                        if let Some(delay) = retry.retry_delay(failure.kind) {
+                        if let Some(delay) = error.retry_delay(&mut retry) {
                             on_retry();
                             gloo_timers::future::TimeoutFuture::new(delay).await;
                             cancellation.check()?;
@@ -1321,7 +1321,7 @@ async fn build_raw_label_tiles(
                                 Ok(bytes) => break bytes,
                                 Err(error) => {
                                     let failure = error.fetch_failure();
-                                    if let Some(delay) = retry.retry_delay(failure.kind) {
+                                    if let Some(delay) = error.retry_delay(&mut retry) {
                                         on_retry();
                                         gloo_timers::future::TimeoutFuture::new(delay).await;
                                         cancellation.check()?;
@@ -1527,17 +1527,18 @@ async fn fetch_wire_batch(
         ^ first.source.chunk_index;
     let mut retry = TransportRetryState::with_jitter_seed(seed);
     let buffer = loop {
+        // Each failure keeps its class so server overload (429) backs off on the long budget.
         let result = match &batch.wire {
             WireRequest::Session(body) => post_route_array_buffer(session_target, body)
                 .await
-                .map_err(|error| error.fetch_failure()),
+                .map_err(|error| (error.fetch_failure(), error.failure_class())),
             WireRequest::Content(target) => get_content_route_array_buffer(target)
                 .await
-                .map_err(|error| error.fetch_failure()),
+                .map_err(|error| (error.fetch_failure(), error.failure_class())),
         };
         match result {
             Ok(buffer) => break buffer,
-            Err(failure) => match retry.retry_delay(failure.kind) {
+            Err((failure, class)) => match retry.retry_delay_for(class) {
                 Some(delay) => {
                     on_retry();
                     gloo_timers::future::TimeoutFuture::new(delay).await;

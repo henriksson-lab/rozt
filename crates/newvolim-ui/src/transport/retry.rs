@@ -22,6 +22,12 @@ impl TransportFailureClass {
         }
     }
 
+    /// The server refused work it is momentarily too busy for (source byte admission 429, a
+    /// saturated read gate 503). The request itself is fine; it only has to wait its turn.
+    pub(crate) const fn is_overload(self) -> bool {
+        matches!(self, Self::HttpStatus(429 | 503))
+    }
+
     pub(crate) const fn fetch_failure_kind(self) -> FetchFailureKind {
         match self {
             Self::Network => FetchFailureKind::Retryable,
@@ -39,6 +45,9 @@ impl TransportFailureClass {
 pub(crate) struct TransportRetryState {
     attempts: u32,
     maximum_attempts: u32,
+    overload_attempts: u32,
+    maximum_overload_attempts: u32,
+    maximum_overload_delay_ms: u32,
     base_delay_ms: u32,
     jitter_seed: u32,
 }
@@ -51,6 +60,13 @@ impl Default for TransportRetryState {
             // sub-200 ms budget. Five retries retain a hard bound while spanning a useful
             // approximately three-second transient-failure window.
             maximum_attempts: 5,
+            // Server overload (429/503) is not a failure of the request: on slow network storage
+            // earlier requests may hold the server's byte admission for many seconds. Keep backing
+            // off (capped at 2 s) for about two minutes before surfacing it; cancellation still
+            // ends the loop at once.
+            overload_attempts: 0,
+            maximum_overload_attempts: 60,
+            maximum_overload_delay_ms: 2_000,
             base_delay_ms: 100,
             jitter_seed: 0,
         }
@@ -65,24 +81,49 @@ impl TransportRetryState {
         }
     }
 
+    /// Delay before retrying a failure of `class`, or `None` when it must surface. Overload
+    /// statuses use their own long budget; other transient failures the short one.
+    pub(crate) fn retry_delay_for(&mut self, class: TransportFailureClass) -> Option<u32> {
+        if !class.is_overload() {
+            return self.retry_delay(class.fetch_failure_kind());
+        }
+        if self.overload_attempts >= self.maximum_overload_attempts {
+            return None;
+        }
+        let exponent = 1_u32
+            .checked_shl(self.overload_attempts.min(8))
+            .unwrap_or(256);
+        let base = self
+            .base_delay_ms
+            .saturating_mul(exponent)
+            .min(self.maximum_overload_delay_ms);
+        let jitter = self.jitter(self.overload_attempts);
+        self.overload_attempts += 1;
+        Some(base.saturating_add(jitter))
+    }
+
+    fn jitter(&self, attempt: u32) -> u32 {
+        let jitter_bound = self.base_delay_ms / 2 + 1;
+        self.jitter_seed
+            .rotate_left(attempt)
+            .wrapping_add(attempt.wrapping_mul(7))
+            % jitter_bound
+    }
+
     pub(crate) fn retry_delay(&mut self, failure: FetchFailureKind) -> Option<u32> {
         if failure != FetchFailureKind::Retryable || self.attempts >= self.maximum_attempts {
             return None;
         }
         let exponent = 1_u32.checked_shl(self.attempts.min(8)).unwrap_or(256);
         let base = self.base_delay_ms.saturating_mul(exponent);
-        let jitter_bound = self.base_delay_ms / 2 + 1;
-        let jitter = self
-            .jitter_seed
-            .rotate_left(self.attempts)
-            .wrapping_add(self.attempts.wrapping_mul(7))
-            % jitter_bound;
+        let jitter = self.jitter(self.attempts);
         self.attempts += 1;
         Some(base.saturating_add(jitter))
     }
 
+    /// Retries taken so far, overload and other transient failures together.
     pub(crate) const fn attempts(self) -> u32 {
-        self.attempts
+        self.attempts + self.overload_attempts
     }
 }
 
@@ -146,5 +187,49 @@ mod tests {
             TransportRetryState::default().retry_delay(FetchFailureKind::Permanent),
             None
         );
+    }
+
+    #[test]
+    fn overload_statuses_back_off_for_minutes_not_seconds() {
+        assert!(TransportFailureClass::HttpStatus(429).is_overload());
+        assert!(TransportFailureClass::HttpStatus(503).is_overload());
+        for class in [
+            TransportFailureClass::Network,
+            TransportFailureClass::HttpStatus(502),
+            TransportFailureClass::HttpStatus(504),
+            TransportFailureClass::HttpStatus(400),
+        ] {
+            assert!(!class.is_overload());
+        }
+
+        let mut retry = TransportRetryState::with_jitter_seed(17);
+        let overload = TransportFailureClass::HttpStatus(429);
+        let mut delays = Vec::new();
+        while let Some(delay) = retry.retry_delay_for(overload) {
+            delays.push(delay);
+        }
+        // Far beyond the five-retry, ~3 s budget that surfaced a busy server as an error.
+        assert_eq!(delays.len(), 60);
+        assert!(delays.iter().all(|&delay| (100..=2_050).contains(&delay)));
+        assert!(delays.windows(2).take(4).all(|pair| pair[1] > pair[0]));
+        let total: u32 = delays.iter().sum();
+        assert!((100_000..=130_000).contains(&total), "{total} ms");
+        assert_eq!(retry.attempts(), 60);
+
+        // The overload budget is separate: other transient failures keep their short budget.
+        let mut retry = TransportRetryState::with_jitter_seed(17);
+        for _ in 0..10 {
+            assert!(retry.retry_delay_for(overload).is_some());
+        }
+        for _ in 0..5 {
+            assert!(retry
+                .retry_delay_for(TransportFailureClass::Network)
+                .is_some());
+        }
+        assert!(retry.retry_delay_for(TransportFailureClass::Network).is_none());
+        assert!(retry.retry_delay_for(overload).is_some());
+        assert!(retry
+            .retry_delay_for(TransportFailureClass::HttpStatus(404))
+            .is_none());
     }
 }

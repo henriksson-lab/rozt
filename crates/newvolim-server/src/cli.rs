@@ -33,6 +33,14 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = 0_u64)]
     pub(crate) source_cache_bytes: u64,
 
+    /// Process-wide bytes that concurrent browser source-chunk requests (2D planes, warp boxes,
+    /// 3D bricks) may hold at once. Each request is charged its decoded batch plus twice its
+    /// response (at most 192 MiB; the 64 MiB per-request cap is fixed); a request that does not
+    /// fit is answered 429 and retried by the browser. Must admit at least one maximum-size
+    /// request.
+    #[arg(long, default_value_t = crate::render::source_chunks::DEFAULT_CONCURRENT_SOURCE_BYTES)]
+    pub(crate) source_chunk_concurrent_bytes: usize,
+
     /// Maximum number of Palace dataset operator graphs retained by the render worker.
     #[arg(long, default_value_t = 32)]
     pub(crate) palace_cached_datasets: usize,

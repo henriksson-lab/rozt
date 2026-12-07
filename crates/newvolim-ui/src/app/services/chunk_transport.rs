@@ -54,7 +54,7 @@ async fn fetch_claimed_chunks(
             Ok(bytes) => break bytes,
             Err(error) => {
                 let failure = error.fetch_failure();
-                if let Some(delay) = retry.retry_delay(failure.kind) {
+                if let Some(delay) = error.retry_delay(&mut retry) {
                     cancellation.check()?;
                     gloo_timers::future::TimeoutFuture::new(delay).await;
                     cancellation.check()?;

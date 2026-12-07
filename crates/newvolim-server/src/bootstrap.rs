@@ -723,7 +723,9 @@ async fn serve(
         scientific_sessions.revisions(),
         render_extensions,
     );
-    let source_chunks = SourceChunkService::new(SourceChunkServiceConfig::default())?;
+    let source_chunks = SourceChunkService::new(source_chunk_service_config(
+        args.source_chunk_concurrent_bytes,
+    )?)?;
     let blocking_work = BlockingWorkLimiter::new(8)?;
     let catalog = Arc::new(RwLock::new(Arc::new(LiveCatalogSnapshot {
         identity: catalog_identity,
@@ -960,6 +962,23 @@ fn state_home() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+}
+
+/// `--source-chunk-concurrent-bytes` must admit at least one maximum-size request, or such a
+/// request would be refused forever.
+fn source_chunk_service_config(
+    maximum_concurrent_bytes: usize,
+) -> Result<SourceChunkServiceConfig, String> {
+    let minimum = crate::render::source_chunks::MAX_CHARGE_PER_REQUEST;
+    if maximum_concurrent_bytes < minimum {
+        return Err(format!(
+            "--source-chunk-concurrent-bytes {maximum_concurrent_bytes} is below one maximum-size source request ({minimum} bytes)"
+        ));
+    }
+    Ok(SourceChunkServiceConfig {
+        maximum_concurrent_bytes,
+        ..SourceChunkServiceConfig::default()
+    })
 }
 
 fn default_state_dir() -> Option<PathBuf> {
@@ -1428,5 +1447,28 @@ mod bandwidth_tests {
             "/v1/models/checkpoint-0123456789abcdef.bin"
         ));
         assert!(!fingerprinted_asset_path("/image-deadbeef.png"));
+    }
+
+    #[test]
+    fn source_chunk_concurrent_bytes_flag_defaults_to_4_gib_and_is_validated() {
+        use clap::Parser;
+        let args = super::Args::try_parse_from(["newvolim-server"]).unwrap();
+        assert_eq!(args.source_chunk_concurrent_bytes, 4 << 30);
+        let config = super::source_chunk_service_config(args.source_chunk_concurrent_bytes).unwrap();
+        assert_eq!(config.maximum_concurrent_bytes, 4 << 30);
+
+        let args = super::Args::try_parse_from([
+            "newvolim-server",
+            "--source-chunk-concurrent-bytes",
+            "8589934592",
+        ])
+        .unwrap();
+        assert_eq!(args.source_chunk_concurrent_bytes, 8 << 30);
+        assert!(super::source_chunk_service_config(8 << 30).is_ok());
+
+        let below = crate::render::source_chunks::MAX_CHARGE_PER_REQUEST - 1;
+        assert!(super::source_chunk_service_config(below)
+            .unwrap_err()
+            .contains("--source-chunk-concurrent-bytes"));
     }
 }

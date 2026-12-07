@@ -6,7 +6,7 @@
 
 use crate::app::core::browser_error::js_error;
 use crate::transport::render::view_scope;
-use crate::transport::retry::TransportFailureClass;
+use crate::transport::retry::{TransportFailureClass, TransportRetryState};
 use leptos::prelude::window;
 use newvolim_cache::{FetchFailure, FetchFailureKind};
 use wasm_bindgen::JsCast;
@@ -43,16 +43,25 @@ impl<E> RouteClientError<E> {
     /// Classify transport retry without flattening typed route failures into strings.  Contract,
     /// decode and ordinary 4xx failures are deterministic for this request and must surface
     /// immediately; network failures and explicitly transient HTTP statuses may be retried.
-    pub(in crate::app) const fn fetch_failure_kind(&self) -> FetchFailureKind {
-        let class = match self {
+    pub(in crate::app) const fn failure_class(&self) -> TransportFailureClass {
+        match self {
             Self::Transport { .. } => TransportFailureClass::Network,
             Self::Status { status, .. } => TransportFailureClass::HttpStatus(*status),
             Self::Contract(_) => TransportFailureClass::Contract,
             // A malformed successful response is permanent, while an explicitly transient HTTP
             // status remains retryable even when its problem body could not be decoded.
             Self::Decode { status, .. } => TransportFailureClass::response_decode(*status),
-        };
-        class.fetch_failure_kind()
+        }
+    }
+
+    pub(in crate::app) const fn fetch_failure_kind(&self) -> FetchFailureKind {
+        self.failure_class().fetch_failure_kind()
+    }
+
+    /// Delay before retrying this failure, or `None` when it must surface: server overload
+    /// (429/503) backs off on its own long budget, other transient failures on the short one.
+    pub(in crate::app) fn retry_delay(&self, retry: &mut TransportRetryState) -> Option<u32> {
+        retry.retry_delay_for(self.failure_class())
     }
 }
 
