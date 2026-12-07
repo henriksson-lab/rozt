@@ -544,7 +544,8 @@ impl JobExecution {
         let report = tokio::task::spawn_blocking(move || {
             use img2omezarr::convert::config::{
                 CompressionCodec, CompressionSettings, ConversionSettings, ConvertJob,
-                Downsampling, NgffVersion, OutputTarget, ResolutionPolicy, SeriesSelection,
+                Downsampling, NgffVersion, OutputTarget, ReaderChoice, ResolutionPolicy,
+                SeriesSelection,
             };
             let compression = match payload.compression {
                 newvolim_protocol::ConversionCompression::Zstd => CompressionCodec::Zstd,
@@ -591,6 +592,11 @@ impl JobExecution {
                 write_ome_xml: true,
                 max_workers: maximum_workers,
                 positions: Default::default(),
+                // The job's requested chunk shape is authoritative; source-native chunking
+                // and per-chunk readback stay off so ROZT conversions behave as before.
+                source_chunks: false,
+                verify: false,
+                reader: ReaderChoice::Auto,
             };
             let progress = ExecutionConversionProgress {
                 store: worker_store,
