@@ -455,6 +455,11 @@ struct ActiveSourceStream {
 pub(in crate::app) struct RawPlaneController {
     pane_session: PaneRenderSession<RawPlaneIdentity>,
     pinned: StoredValue<Vec<PinGuard<RawChunkKey, Arc<SourceChunkValues>>>, LocalStorage>,
+    /// Tiles of complete overview scenes (zoom at or below fit), kept pinned after the view moves
+    /// on, oldest first, within `OVERVIEW_PIN_SHARE` of the decoded-tile budget. The overview of
+    /// every layer at each visited cut then survives cache pressure from detailed views, so
+    /// zooming back out never goes blank or refetches.
+    overview_pins: StoredValue<OverviewPins, LocalStorage>,
     /// Exact source tiles only. A progressive composition may also contain a visual fallback
     /// from another viewport or cut, but that fallback must never be relabelled as exact data for
     /// the new request. Keeping this authority separate prevents a later request from treating a
@@ -474,6 +479,39 @@ pub(in crate::app) struct RawPlaneController {
     scrub_inflight: StoredValue<Option<RawPlaneIdentity>, LocalStorage>,
     scrub_pending: StoredValue<Option<PendingRawPlaneRender>, LocalStorage>,
     status: RwSignal<Option<RawPlaneLoadStatus>>,
+}
+
+/// Overview tiles stay pinned in the decoded-tile cache up to this fraction of its budget.
+const OVERVIEW_PIN_SHARE: usize = 4;
+
+/// Pinned overview tiles, oldest first, bounded by bytes.
+#[derive(Default)]
+struct OverviewPins {
+    order: std::collections::VecDeque<(RawChunkKey, usize)>,
+    guards: std::collections::HashMap<RawChunkKey, PinGuard<RawChunkKey, Arc<SourceChunkValues>>>,
+    bytes: usize,
+}
+
+impl OverviewPins {
+    fn insert(
+        &mut self,
+        key: &RawChunkKey,
+        bytes: usize,
+        pin: impl FnOnce() -> PinGuard<RawChunkKey, Arc<SourceChunkValues>>,
+        budget: usize,
+    ) {
+        if self.guards.contains_key(key) || bytes > budget {
+            return;
+        }
+        while self.bytes + bytes > budget {
+            let Some((oldest, size)) = self.order.pop_front() else { break };
+            self.guards.remove(&oldest);
+            self.bytes -= size;
+        }
+        self.guards.insert(key.clone(), pin());
+        self.order.push_back((key.clone(), bytes));
+        self.bytes += bytes;
+    }
 }
 
 /// The newest cut that arrived while a scrub acquisition was in flight.
@@ -506,6 +544,7 @@ impl RawPlaneController {
         Self {
             pane_session: PaneRenderSession::new(),
             pinned: StoredValue::new_local(Vec::new()),
+            overview_pins: StoredValue::new_local(OverviewPins::default()),
             last_exact: StoredValue::new_local(None),
             last_input: StoredValue::new_local(None),
             semantic_scene: StoredValue::new_local(SemanticFrontBuilding::default()),
@@ -1066,6 +1105,22 @@ impl RawPlaneController {
                 .unwrap_or_default()
         });
         let _ = self.pinned.try_update_value(|current| *current = next_pins);
+        if f64::from_bits(identity.zoom) <= 1.0 + 1e-9 {
+            let budget = crate::client_cache_budget::initial_client_cache_budgets().decoded_bytes
+                / OVERVIEW_PIN_SHARE;
+            self.last_exact.with_value(|scene| {
+                let Some(scene) = scene.as_ref() else { return };
+                let _ = self.overview_pins.try_update_value(|pins| {
+                    for tile in scene.tiles.iter() {
+                        if let (RawTextureKey::Source { chunk, .. }, RawTextureValues::Source(values)) =
+                            (&tile.key, &tile.values)
+                        {
+                            pins.insert(chunk, values.byte_len(), || cache.pin_key(chunk), budget);
+                        }
+                    }
+                });
+            });
+        }
         self.status.set(None);
         self.pane_session.presenting(token, &identity);
     }
@@ -1178,6 +1233,7 @@ impl RawPlaneController {
     fn retire(self) {
         self.suspend();
         self.pinned.update_value(Vec::clear);
+        self.overview_pins.update_value(|pins| *pins = OverviewPins::default());
         self.last_exact.set_value(None);
         self.semantic_scene
             .update_value(SemanticFrontBuilding::clear);

@@ -290,10 +290,24 @@ pub(in crate::app) fn PaneSlotControls(
     }
 }
 
-/// Developer-only controls (renderer diagnostics) appear with `?debug` in the page URL.
+/// Developer-only controls (renderer diagnostics) appear with `?debug` in the page URL or with
+/// `localStorage["rozt.debug"]` set (the workspace route rewrites the URL and drops `?debug`).
+/// Either also installs `window.__roztRendererDiagnostics()`, which returns the same JSON as the
+/// pane menu's "Copy renderer diagnostics" (for browser tests).
 pub(in crate::app) fn debug_tools_enabled() -> bool {
-    window()
+    let in_url = window()
         .location()
         .search()
-        .is_ok_and(|search| search.split(['?', '&']).any(|part| part == "debug" || part.starts_with("debug=")))
+        .is_ok_and(|search| search.split(['?', '&']).any(|part| part == "debug" || part.starts_with("debug=")));
+    let stored = window()
+        .local_storage()
+        .ok()
+        .flatten()
+        .and_then(|storage| storage.get_item("rozt.debug").ok().flatten())
+        .is_some_and(|value| !value.is_empty() && value != "0" && value != "off");
+    let enabled = in_url || stored;
+    if enabled {
+        super::raw_plane_components::install_diagnostics_hook();
+    }
+    enabled
 }

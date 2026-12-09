@@ -21,6 +21,29 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// `window.__roztRendererDiagnostics()` for browser tests; installed once when debug tools are on.
+pub(super) fn install_diagnostics_hook() {
+    use wasm_bindgen::JsCast;
+    thread_local! {
+        static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if INSTALLED.with(|installed| installed.replace(true)) {
+        return;
+    }
+    let hook = wasm_bindgen::closure::Closure::<dyn Fn() -> wasm_bindgen::JsValue>::new(|| {
+        match renderer_diagnostics_json() {
+            Ok(text) => wasm_bindgen::JsValue::from_str(&text),
+            Err(message) => wasm_bindgen::JsValue::from_str(&format!("{{\"error\":{message:?}}}")),
+        }
+    });
+    let _ = js_sys::Reflect::set(
+        &web_sys::window().expect("browser window").into(),
+        &"__roztRendererDiagnostics".into(),
+        hook.as_ref().unchecked_ref(),
+    );
+    hook.forget();
+}
+
 pub(super) fn renderer_diagnostics_json() -> Result<String, String> {
     let renderer = super::plane_gl_renderer::diagnostics_json()?;
     let mut diagnostics = serde_json::from_str::<serde_json::Value>(&renderer)
