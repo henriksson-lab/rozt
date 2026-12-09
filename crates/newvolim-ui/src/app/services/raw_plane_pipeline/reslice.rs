@@ -2,7 +2,7 @@
 //! This service owns no stores or presentation. The ordinary thin-plane path is unchanged.
 use super::*;
 use crate::plane_loading::{PlaneSampleId, ResliceSampleId};
-use crate::plane_reslice::ResliceGrid;
+use crate::plane_reslice::{voxel, ChunkWords, ResliceGrid, TileChunks};
 use newvolim_residency::{ChunkCache, ChunkRequest};
 use std::collections::HashSet;
 
@@ -33,6 +33,11 @@ struct TileWork {
     chunk: [u32; 3],
     encoding: u32,
     requests: Vec<ChunkRequest>,
+    /// Touched chunks that the source plan's occupancy reports absent on disk. They are zero fill:
+    /// sampled as 0 without a fetch. A sparse canvas (e.g. one disc in a whole-organ volume) is
+    /// mostly such chunks; fetching them made every rotated layer cost one request per chunk
+    /// along the cut line and many sequential passes per pane update.
+    absent: Vec<[u32; 3]>,
     world_frame: [f64; 6],
     window: [f32; 2],
     color: [f32; 3],
@@ -40,64 +45,42 @@ struct TileWork {
     inverted: bool,
 }
 
-/// The resident source chunks one tile samples, in a dense table over the chunk-index box they
-/// span (a tile touches a handful of chunks; a hashed lookup per trilinear corner made sampling
-/// dominate every plane step of a tilted layer).
-struct TileChunks {
-    start: [u32; 3],
-    dims: [u32; 3],
-    words: Vec<Option<Arc<[u32]>>>,
-}
-
 fn cached_words(cache: &ChunkCache, work: &TileWork) -> Option<TileChunks> {
     let mut start = [u32::MAX; 3];
     let mut end = [0u32; 3];
-    for request in &work.requests {
-        let xyz = request.chunk_xyz.0;
+    let touched = work
+        .requests
+        .iter()
+        .map(|request| request.chunk_xyz.0)
+        .chain(work.absent.iter().copied());
+    for xyz in touched {
         for d in 0..3 {
             start[d] = start[d].min(xyz[d]);
             end[d] = end[d].max(xyz[d]);
         }
     }
-    if work.requests.is_empty() {
+    if work.requests.is_empty() && work.absent.is_empty() {
         return Some(TileChunks { start: [0; 3], dims: [0; 3], words: Vec::new() });
     }
     let dims = std::array::from_fn::<_, 3, _>(|d| end[d] - start[d] + 1);
-    let mut words = vec![None; dims.iter().map(|&n| n as usize).product()];
-    for request in &work.requests {
-        let xyz = request.chunk_xyz.0;
-        let index = (xyz[0] - start[0]) as usize
+    let slot = |xyz: [u32; 3]| {
+        (xyz[0] - start[0]) as usize
             + dims[0] as usize
-                * ((xyz[1] - start[1]) as usize + dims[1] as usize * (xyz[2] - start[2]) as usize);
-        words[index] = Some(cache.get(request)?);
+                * ((xyz[1] - start[1]) as usize + dims[1] as usize * (xyz[2] - start[2]) as usize)
+    };
+    let mut words = vec![ChunkWords::Missing; dims.iter().map(|&n| n as usize).product()];
+    for &xyz in &work.absent {
+        words[slot(xyz)] = ChunkWords::Fill;
+    }
+    for request in &work.requests {
+        words[slot(request.chunk_xyz.0)] = ChunkWords::Resident(cache.get(request)?);
     }
     Some(TileChunks { start, dims, words })
 }
 
 fn sample(work: &TileWork, chunks: &TileChunks) -> Vec<f32> {
-    work.grid.sample(work.shape, |p| {
-        let block = std::array::from_fn::<_, 3, _>(|d| p[d] / work.chunk[d]);
-        let offset = std::array::from_fn::<_, 3, _>(|d| block[d].wrapping_sub(chunks.start[d]));
-        if (0..3).any(|d| offset[d] >= chunks.dims[d]) {
-            return None;
-        }
-        let words = chunks.words[offset[0] as usize
-            + chunks.dims[0] as usize
-                * (offset[1] as usize + chunks.dims[1] as usize * offset[2] as usize)]
-            .as_deref()?;
-        let local = std::array::from_fn::<_, 3, _>(|d| p[d] - block[d] * work.chunk[d]);
-        let extent = std::array::from_fn::<_, 3, _>(|d| {
-            work.chunk[d].min(work.shape[d] - block[d] * work.chunk[d])
-        });
-        let index = local[0] as usize
-            + extent[0] as usize * (local[1] as usize + extent[1] as usize * local[2] as usize);
-        let word = *words.get(index)?;
-        Some(if work.encoding == 1 {
-            f32::from_bits(word) as f64
-        } else {
-            word as f64
-        })
-    })
+    work.grid
+        .sample(work.shape, |p| voxel(chunks, work.shape, work.chunk, work.encoding, p))
 }
 
 pub(super) async fn build(
@@ -245,13 +228,24 @@ pub(super) async fn build(
                     source_index: channel.source_index,
                     grid: grid.identity(),
                 });
+                // Chunks absent on disk are zero fill: a tile touching only such chunks draws
+                // nothing (as on the thin-plane path) and is neither fetched nor sampled.
+                let (present, absent): (Vec<[u32; 3]>, Vec<[u32; 3]>) =
+                    chunks.iter().copied().partition(|&xyz| {
+                        layer.occupancy.as_ref().is_none_or(|occupancy| {
+                            occupancy.may_hold_data(channel.source_index, xyz)
+                        })
+                    });
+                if present.is_empty() {
+                    continue;
+                }
                 let cached = state.cache.0.borrow_mut().get_cloned(&key);
                 let mut requests = Vec::new();
                 if cached.is_none() {
                     let counts = std::array::from_fn::<_, 3, _>(|d| {
                         layer.dimensions_xyz[d].div_ceil(layer.chunk_shape_xyz[d])
                     });
-                    for &xyz in &chunks {
+                    for &xyz in &present {
                         let index = xyz[0] as u64
                             + counts[0] as u64 * (xyz[1] as u64 + counts[1] as u64 * xyz[2] as u64);
                         let request = ChunkRequest {
@@ -285,6 +279,7 @@ pub(super) async fn build(
                     chunk: layer.chunk_shape_xyz,
                     encoding: layer.scalar_encoding,
                     requests,
+                    absent,
                     world_frame,
                     window: window.map(|q| q as f32),
                     color: display.color_srgb.map(|q| q as f32 / 255.),

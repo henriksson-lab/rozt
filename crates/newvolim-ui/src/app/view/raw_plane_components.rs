@@ -15,6 +15,12 @@ use super::raw_plane_annotations::{
     selected_handle,
 };
 
+thread_local! {
+    /// The block cache last handed to a raw plane, reported by the renderer diagnostics.
+    static BLOCK_CACHE: std::cell::RefCell<Option<newvolim_residency::ChunkCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn renderer_diagnostics_json() -> Result<String, String> {
     let renderer = super::plane_gl_renderer::diagnostics_json()?;
     let mut diagnostics = serde_json::from_str::<serde_json::Value>(&renderer)
@@ -27,6 +33,20 @@ pub(super) fn renderer_diagnostics_json() -> Result<String, String> {
     diagnostics["cpuCache"] =
         serde_json::to_value(crate::plane_loading::shared_plane_cache_metrics())
             .map_err(|error| format!("plane cache diagnostics could not be serialized: {error}"))?;
+    // The shared raw source-block cache (browser 3D bricks, rotated-layer reslices, warp boxes).
+    if let Some(blocks) = BLOCK_CACHE.with(|cache| cache.borrow().clone()) {
+        let telemetry = blocks.telemetry();
+        diagnostics["blockCache"] = serde_json::json!({
+            "hits": telemetry.hits,
+            "misses": telemetry.misses,
+            "evictions": telemetry.evictions,
+            "entries": telemetry.entries,
+            "bytes": telemetry.bytes,
+            "pinnedBytes": telemetry.pinned_bytes,
+            "inFlight": telemetry.in_flight,
+            "budgetBytes": crate::app::services::render_store::chunk_cache_words() * 4,
+        });
+    }
     serde_json::to_string(&diagnostics)
         .map_err(|error| format!("combined diagnostics could not be serialized: {error}"))
 }
@@ -92,7 +112,9 @@ pub(in crate::app) fn RawPlaneCanvas(
         let (cache, label_cache, source_plan_cache) = session
             .resources
             .dataset_caches_or_create(owner.id.authority.clone());
-        let cache = cache.with_full_blocks(session.resources.render().chunk_cache());
+        let blocks = session.resources.render().chunk_cache();
+        BLOCK_CACHE.with(|cache| *cache.borrow_mut() = blocks.clone());
+        let cache = cache.with_full_blocks(blocks);
         let render_stream =
             newvolim_protocol::RenderStreamId::workspace_pane(workspace_identity.token, pane_id.0);
         let Some(render_client) = owner.render_client else {

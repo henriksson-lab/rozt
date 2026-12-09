@@ -123,6 +123,58 @@ impl ResliceGrid {
     }
 }
 
+/// The resident source chunks one tile samples, in a dense table over the chunk-index box they
+/// span (a tile touches a handful of chunks; a hashed lookup per trilinear corner made sampling
+/// dominate every plane step of a tilted layer).
+pub(crate) struct TileChunks {
+    pub start: [u32; 3],
+    pub dims: [u32; 3],
+    pub words: Vec<ChunkWords>,
+}
+
+#[derive(Clone)]
+pub(crate) enum ChunkWords {
+    /// Not touched by this tile (or not resident): samples there are missing.
+    Missing,
+    /// Absent on disk: zero fill.
+    Fill,
+    Resident(std::sync::Arc<[u32]>),
+}
+
+/// One source voxel from the tile's chunk table: `None` when its chunk is not resident, 0 when
+/// the chunk is absent on disk (zero fill).
+pub(crate) fn voxel(
+    chunks: &TileChunks,
+    shape: [u32; 3],
+    chunk: [u32; 3],
+    encoding: u32,
+    p: [u32; 3],
+) -> Option<f64> {
+    let block = std::array::from_fn::<_, 3, _>(|d| p[d] / chunk[d]);
+    let offset = std::array::from_fn::<_, 3, _>(|d| block[d].wrapping_sub(chunks.start[d]));
+    if (0..3).any(|d| offset[d] >= chunks.dims[d]) {
+        return None;
+    }
+    let words = match &chunks.words[offset[0] as usize
+        + chunks.dims[0] as usize
+            * (offset[1] as usize + chunks.dims[1] as usize * offset[2] as usize)]
+    {
+        ChunkWords::Missing => return None,
+        ChunkWords::Fill => return Some(0.0),
+        ChunkWords::Resident(words) => words,
+    };
+    let local = std::array::from_fn::<_, 3, _>(|d| p[d] - block[d] * chunk[d]);
+    let extent = std::array::from_fn::<_, 3, _>(|d| chunk[d].min(shape[d] - block[d] * chunk[d]));
+    let index = local[0] as usize
+        + extent[0] as usize * (local[1] as usize + extent[1] as usize * local[2] as usize);
+    let word = *words.get(index)?;
+    Some(if encoding == 1 {
+        f32::from_bits(word) as f64
+    } else {
+        word as f64
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +208,34 @@ mod tests {
         };
         assert_ne!(grid.identity(), changed.identity());
         assert_eq!(grid.sample([4; 3], |_| Some(7.)), vec![7.; 2]);
+    }
+
+    #[test]
+    fn absent_chunks_sample_as_zero_fill_and_unresident_ones_as_missing() {
+        // Three chunks of 2x2x2 voxels along x: resident (value 7), absent on disk, not resident.
+        let chunks = TileChunks {
+            start: [0, 0, 0],
+            dims: [3, 1, 1],
+            words: vec![
+                ChunkWords::Resident(std::sync::Arc::from(vec![7u32; 8])),
+                ChunkWords::Fill,
+                ChunkWords::Missing,
+            ],
+        };
+        let shape = [6, 2, 2];
+        assert_eq!(voxel(&chunks, shape, [2; 3], 0, [1, 1, 1]), Some(7.0));
+        assert_eq!(voxel(&chunks, shape, [2; 3], 0, [2, 0, 1]), Some(0.0));
+        assert_eq!(voxel(&chunks, shape, [2; 3], 0, [5, 1, 0]), None);
+        // Outside the tile's chunk table.
+        assert_eq!(voxel(&chunks, [8, 2, 2], [2; 3], 0, [7, 0, 0]), None);
+        // A trilinear sample across the resident/absent boundary blends towards the fill.
+        let grid = ResliceGrid {
+            origin: [1.5, 0., 0.],
+            horizontal: [1., 0., 0.],
+            vertical: [0., 1., 0.],
+            size: [1, 1],
+        };
+        let values = grid.sample(shape, |p| voxel(&chunks, shape, [2; 3], 0, p));
+        assert_eq!(values, vec![3.5]);
     }
 }

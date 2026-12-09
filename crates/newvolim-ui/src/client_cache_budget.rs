@@ -57,7 +57,11 @@ pub(crate) fn budgets_for(
                 // Keep Auto below the explicit Large profile so such phones retain headroom.
                 decoded_bytes: 768 * MIB,
                 gpu_bytes: 256 * MIB,
-                block_bytes: 384 * MIB,
+                // Rotated layers in a 2D pane sample whole source blocks (2 MiB each at a
+                // 128x128x32 level-0 chunk). A whole-organ view of 21 rotated discs needs ~90
+                // stored level-0 blocks per oblique pane (~360 MiB for XZ plus YZ), which filled
+                // a 384 MiB cache and evicted the other pane's blocks on every pass.
+                block_bytes: 768 * MIB,
             },
             _ => ClientCacheBudgets {
                 decoded_bytes: 512 * MIB,
@@ -158,7 +162,7 @@ mod tests {
         let workstation = budgets_for(CacheProfile::Auto, Some(8.0));
         assert_eq!(workstation.decoded_bytes, 768 * MIB);
         assert_eq!(workstation.gpu_bytes, 256 * MIB);
-        assert_eq!(workstation.block_bytes, 384 * MIB);
+        assert_eq!(workstation.block_bytes, 768 * MIB);
         assert_eq!(budgets_for(CacheProfile::Large, None).block_bytes, 768 * MIB);
     }
 
