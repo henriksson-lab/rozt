@@ -203,6 +203,11 @@ pub(crate) enum DatasetCommand {
         plane: OrthogonalPlane,
         zoom: f64,
     },
+    /// The 2D cameras moved without moving the crosshair (a pan, or a zoom about the pointer):
+    /// every 2D pane is centred on the focus plus this offset (reference voxels), so panes that
+    /// share an axis stay aligned while their slices stay put. Not clamped to the reference
+    /// volume, so every placed layer stays reachable.
+    CameraOffsetChanged([f64; 3]),
     SliceWindowsRestored(HashMap<(u64, u32), [f64; 2]>),
     VolumeRenderingChanged {
         exclusions: HashSet<(u64, u32)>,

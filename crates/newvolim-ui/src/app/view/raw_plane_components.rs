@@ -105,7 +105,7 @@ pub(in crate::app) fn RawPlaneCanvas(
     // pane-source builder for an XY-only zoom. This equality-filtered projection is the boundary:
     // downstream work runs only when this pane's two visible axes or its own zoom changed.
     let camera = Memo::new(move |_| {
-        let focus = session.resources.workspace().focus.get();
+        let focus = session.resources.workspace().pane_camera(plane);
         let zoom = *session.resources.workspace().zoom_2d.get().get(plane);
         ([focus[h_axis], focus[v_axis]], zoom)
     });

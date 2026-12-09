@@ -1,5 +1,6 @@
 //! Reactive service owner for the active dataset tab.
 
+use newvolim_protocol::OrthogonalPlane;
 use crate::dataset_workspace::{
     DatasetCommand, DatasetCommandBus, DatasetWorkspaceIdentity, WorkspaceCommand,
 };
@@ -54,6 +55,9 @@ pub(in crate::app) struct DatasetWorkspace {
     write_focus: WriteSignal<[f64; 3]>,
     pub zoom_2d: ReadSignal<PerPlane<f64>>,
     write_zoom_2d: WriteSignal<PerPlane<f64>>,
+    /// 2D camera offset from the focus (see `DatasetCommand::CameraOffsetChanged`).
+    pub pan_2d: ReadSignal<[f64; 3]>,
+    write_pan_2d: WriteSignal<[f64; 3]>,
     pub plane_interaction_active: ReadSignal<bool>,
     write_plane_interaction_active: WriteSignal<bool>,
     pub pyramid_shapes_xyz: ReadSignal<Vec<[u32; 3]>>,
@@ -99,6 +103,7 @@ impl DatasetWorkspace {
         let (crosshair, write_crosshair) = signal([0; 3]);
         let (focus, write_focus) = signal([0.0; 3]);
         let (zoom_2d, write_zoom_2d) = signal(PerPlane::from_fn(|_| 1.0));
+        let (pan_2d, write_pan_2d) = signal([0.0; 3]);
         let (plane_interaction_active, write_plane_interaction_active) = signal(false);
         let (pyramid_shapes_xyz, write_pyramid_shapes_xyz) = signal(Vec::new());
         let (slice_windows, write_slice_windows) = signal(HashMap::new());
@@ -128,6 +133,8 @@ impl DatasetWorkspace {
             write_focus,
             zoom_2d,
             write_zoom_2d,
+            pan_2d,
+            write_pan_2d,
             plane_interaction_active,
             write_plane_interaction_active,
             pyramid_shapes_xyz,
@@ -197,8 +204,26 @@ impl DatasetWorkspace {
                 // Focus and its containing voxel are one navigation fact. Keeping them in one
                 // command prevents concurrent startup/view restoration from interleaving two
                 // half-updates and presenting a slice that disagrees with the retained camera.
+                // Along an axis the focus moved on, the 2D cameras recentre on it (as when panes
+                // were always centred on the focus); a pan, or a cut change along another axis,
+                // leaves the offset alone.
+                let previous = self.focus.get_untracked();
+                if (0..3).any(|axis| previous[axis] != focus[axis]) {
+                    self.write_pan_2d.update(|offset| {
+                        for axis in 0..3 {
+                            if previous[axis] != focus[axis] {
+                                offset[axis] = 0.0;
+                            }
+                        }
+                    });
+                }
                 self.write_focus.set(focus);
                 self.write_crosshair.set(crosshair);
+            }
+            DatasetCommand::CameraOffsetChanged(offset) => {
+                if offset.iter().all(|value| value.is_finite()) {
+                    self.write_pan_2d.set(offset);
+                }
             }
             DatasetCommand::TimepointSelected(value) => self.write_timepoint.set(value),
             DatasetCommand::PlaneInteractionChanged(active) => {
@@ -287,6 +312,28 @@ impl DatasetWorkspace {
             .dispatch(DatasetCommand::TimeAxisLoaded(count));
     }
 
+    /// The centre of a 2D pane's camera: the focus plus the camera offset on the plane's axes
+    /// (untracked).
+    pub fn pane_camera_untracked(self, plane: OrthogonalPlane) -> [f64; 3] {
+        pane_camera(self.focus.get_untracked(), self.pan_2d.get_untracked(), plane)
+    }
+
+    /// Tracked variant of [`Self::pane_camera_untracked`].
+    pub fn pane_camera(self, plane: OrthogonalPlane) -> [f64; 3] {
+        pane_camera(self.focus.get(), self.pan_2d.get(), plane)
+    }
+
+    /// Point this plane's camera at `camera` (its two visible axes) without moving the crosshair.
+    pub fn pan_pane_to(self, plane: OrthogonalPlane, camera: [f64; 3]) {
+        let focus = self.focus.get_untracked();
+        let (h, v, _) = plane.axes();
+        let mut offset = self.pan_2d.get_untracked();
+        offset[h] = camera[h] - focus[h];
+        offset[v] = camera[v] - focus[v];
+        self.commands()
+            .dispatch(DatasetCommand::CameraOffsetChanged(offset));
+    }
+
     pub fn zoom_restored(self, zoom: PerPlane<f64>) {
         for (plane, value) in zoom.iter() {
             self.commands().dispatch(DatasetCommand::PlaneZoomChanged {
@@ -368,4 +415,13 @@ impl DatasetWorkspace {
                 isosurfaces,
             });
     }
+}
+
+/// `focus` moved by the camera offset along the plane's two visible axes.
+pub(in crate::app) fn pane_camera(focus: [f64; 3], offset: [f64; 3], plane: OrthogonalPlane) -> [f64; 3] {
+    let (h, v, _) = plane.axes();
+    let mut camera = focus;
+    camera[h] += offset[h];
+    camera[v] += offset[v];
+    camera
 }

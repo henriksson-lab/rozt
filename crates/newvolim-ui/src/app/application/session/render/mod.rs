@@ -957,7 +957,7 @@ impl Session {
         let position = if let Some(plane) = plane {
             ClipboardViewPosition::TwoD {
                 plane,
-                focus: self.resources.workspace().focus.get_untracked(),
+                focus: self.resources.workspace().pane_camera_untracked(plane),
                 zoom: *self
                     .resources
                     .workspace()

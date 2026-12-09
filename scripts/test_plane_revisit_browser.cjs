@@ -1,14 +1,14 @@
 // Real-browser revisit check for the 2D panes: data that left the view stays cached.
 //
 //   node scripts/test_plane_revisit_browser.cjs 'http://HOST:PORT/?sharedView=sv_...' OUT_DIR
-//   env: PANES=xz,yz,xy (order), PANPX=60 (pan step; small enough that the shared crosshair, which
-//        follows a pan, stays inside the volume and returns to the same cuts), UNLINK=1 (turn off
-//        Linked cursor), PUPPETEER_MODULE (path of the puppeteer package)
+//   env: PANES=xz,yz,xy (order), PANPX=60 (pan step in pixels), UNLINK=1 (turn off Linked cursor),
+//        PUPPETEER_MODULE (path of the puppeteer package)
 //
 // Per pane: zoom in 4 wheel steps, pan away 4 steps, back 4 steps, away again, home again, zoom out
 // 4 steps and in again. With localStorage["rozt.debug"] set, window.__roztRendererDiagnostics()
 // supplies texture, decoded-tile and block-cache counters after every phase. Fails (exit 1) when a
-// pan revisit (back/again/home) requests any source or tile data or uploads any texture; zoom
+// pan revisit (back/again/home) requests any source or tile data or uploads any texture, or when
+// any pan makes another pane load a slice (a pan must not move the shared crosshair); zoom
 // revisits are reported (a level change can legitimately pick another pyramid level).
 // Writes OUT_DIR/results.json and a screenshot per phase.
 const fs = require('fs'), path = require('path');
@@ -53,8 +53,17 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await settle('open', t0);
   // Pure pans: turn "Centre zoom" off so a drag pans the pane instead of moving the shared crosshair.
   await page.evaluate((unlink) => { const l = [...document.querySelectorAll('label')].find(l => /Centre zoom/.test(l.textContent)); const c = l && l.querySelector('input'); if (c && c.checked) c.click(); if (unlink) { const m = [...document.querySelectorAll('label')].find(l => /Linked cursor/.test(l.textContent)); const k = m && m.querySelector('input'); if (k && k.checked) k.click(); } }, !!process.env.UNLINK);
-  const panes = (await page.evaluate(() => [...document.querySelectorAll('.pane')].map(p => { const r = p.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }).filter(r => r[2] > 100))).sort((a, b) => a[1] - b[1] || a[0] - b[0]);
-  const named = { xy: panes[0], xz: panes[2], yz: panes[3] };
+  // Panes by their plane label (.pane-label: XY, XZ, YZ or 3D); the first of each.
+  const named = await page.evaluate(() => {
+    const out = {};
+    for (const pane of document.querySelectorAll('.pane')) {
+      const r = pane.getBoundingClientRect(); if (r.width < 100) continue;
+      const label = pane.querySelector('.pane-label');
+      const key = label && /^(XY|XZ|YZ)$/.test(label.textContent.trim()) && label.textContent.trim().toLowerCase();
+      if (key && !out[key]) out[key] = [r.left, r.top, r.width, r.height];
+    }
+    return out;
+  });
   const revisitPhases = [];
   for (const which of (process.env.PANES || 'xz,yz,xy').split(',')) {
     const p = named[which]; const c = [p[0] + p[2] / 2, p[1] + p[3] / 2];
@@ -89,6 +98,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     for (let i = 1; i <= 4; i++) await step('in' + i, wheel(-400), true);
     for (let i = 1; i <= 4; i++) await step('reset' + i, wheel(400), true);
   }
+  // Plane-slice requests (GET .../source-chunks/LEVEL/CH/T/PLANE/CUT) of a plane other than the
+  // panned one, during any pan phase.
+  const otherPaneRequests = log.filter(e => /:(away|back|again|home)\d$/.test(e.phase)).filter(e => {
+    const m = e.url.match(/source-chunks\/\d+\/\d+\/\d+\/(xy|xz|yz)\/\d+$/);
+    return m && m[1] !== e.phase.split(':')[0];
+  }).map(e => e.phase + ' ' + e.url.split('/').slice(-2).join('/'));
+  console.log('other-pane slice requests during pans:', otherPaneRequests.length, JSON.stringify(otherPaneRequests.slice(0, 10)));
   const panRevisits = revisitPhases.filter(r => /:(back|again|home)\d$/.test(r.phase));
   const uploadsDuring = r => { const i = results.indexOf(r); const before = results[i - 1] && results[i - 1].counters, after = r.counters; return before && after ? after.texUploads - before.texUploads : 0; };
   const panRequests = panRevisits.reduce((n, r) => n + r.requests, 0);
@@ -100,7 +116,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   console.log(JSON.stringify({ panRevisitPhases: panRevisits.length, panRevisitRequests: panRequests, panRevisitTextureUploads: panUploads, zoomRevisitPhases: zoomRevisits.length, zoomRevisitRequests: zoomRequests, textureHits: last.texHits, textureMisses: last.texMisses, textureEvictions: last.texEvictions, blockHits: block.hits, blockMisses: block.misses, blockEvictions: block.evictions, blockBytes: block.bytes, blockBudget: block.budgetBytes, planeCache: last.planeCache }));
   const blankish = results.filter(r => r.litSettled > 1000 && r.litEarly !== null && r.litEarly !== undefined && r.litEarly < 0.5 * r.litSettled).map(r => r.phase);
   console.log('phases where the pane had under half its final lit pixels 40 ms after the input:', JSON.stringify(blankish));
-  const ok = panRequests === 0 && panUploads === 0;
+  const ok = panRequests === 0 && panUploads === 0 && otherPaneRequests.length === 0;
   console.log(ok ? 'PASS' : 'FAIL');
   fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ results, log }, null, 1));
   await browser.close();

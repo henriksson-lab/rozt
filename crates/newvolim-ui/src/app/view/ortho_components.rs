@@ -71,6 +71,11 @@ fn vessel_trace_preview(_: Plane, _: f64) -> AnyView {
     ().into_any()
 }
 
+/// Smallest 2D zoom (relative to fitting the reference volume in the pane). Placed layers can lie
+/// far outside the reference volume (a whole organ of discs, volumes side by side), so the floor
+/// must let the whole scene fit; 0.25 did not.
+const MIN_PLANE_ZOOM: f64 = 0.02;
+
 #[component]
 fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
     let session = expect_context::<Session>();
@@ -185,7 +190,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             [width, height],
             shape,
             spacing,
-            session.resources.workspace().focus.get(),
+            session.resources.workspace().pane_camera(plane),
             *session.resources.workspace().zoom_2d.get().get(plane),
         )?;
         Some(OrthoPaneProjection::new(viewport, [left, top]))
@@ -1168,10 +1173,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         if ev.buttons() & 1 == 0 {
             return;
         }
-        let Some(focus) = gestures.pan_focus([x, y]) else {
+        let Some(camera) = gestures.pan_focus([x, y]) else {
             return;
         };
-        session.set_focus(focus);
+        // A pan moves this pane's camera only: the shared crosshair, and with it the other panes'
+        // slices, stays where it is. The camera is not clamped to the reference volume.
+        session.resources.workspace().pan_pane_to(plane, camera);
     };
     let on_up = move |ev: web_sys::PointerEvent| {
         if pose_tool.is_some_and(|tool| crate::app::features::layer_pose::end_drag(session, tool, ev.pointer_id())) {
@@ -1184,9 +1191,9 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         // Browser input delivery may coalesce the final pointer-move with pointer-up. Commit the
         // release coordinate from the immutable gesture origin before ending interaction mode so
         // acquisition observes the user's final camera, never an arbitrary intermediate sample.
-        // A click maps back to the original focus, so this is neutral for selection tools.
-        if let Some(focus) = gestures.pan_focus([ev.client_x(), ev.client_y()]) {
-            session.set_focus(focus);
+        // A click maps back to the original camera, so this is neutral for selection tools.
+        if let Some(camera) = gestures.pan_focus([ev.client_x(), ev.client_y()]) {
+            session.resources.workspace().pan_pane_to(plane, camera);
         }
         let Some(finished) = gestures.finish(ev.pointer_id()) else {
             return;
@@ -1564,12 +1571,12 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
         let Some(projection) = projection() else {
             return;
         };
-        let cursor = if session
+        let centered = session
             .resources
             .presentation()
             .centered_2d_zoom()
-            .get_untracked()
-        {
+            .get_untracked();
+        let cursor = if centered {
             [0.0, 0.0]
         } else {
             projection.offset_from_center([ev.client_x() as f64, ev.client_y() as f64])
@@ -1580,10 +1587,16 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
             .zoom_2d
             .get_untracked()
             .get(plane);
-        let new_zoom = wheel_zoom(old_zoom, ev.delta_y(), 0.001, 0.25);
-        // In linked-plane mode the shared focus stays fixed. Pointer mode instead keeps the
-        // voxel under the cursor under the cursor.
-        let focus = projection.viewport.focus_for_zoom_at(cursor, new_zoom);
+        let new_zoom = wheel_zoom(old_zoom, ev.delta_y(), 0.001, MIN_PLANE_ZOOM);
+        // Centred zoom keeps the pane centre fixed (before 2D cameras could pan away from the
+        // crosshair, the centre was the crosshair); pointer zoom keeps the voxel under the cursor
+        // under the cursor. Either moves this pane's camera only, never the crosshair, and is not
+        // clamped to the reference volume, so placed layers beside it stay reachable.
+        let camera = if centered {
+            projection.viewport.focus_xyz
+        } else {
+            projection.viewport.focus_for_zoom_at(cursor, new_zoom)
+        };
         session
             .resources
             .workspace()
@@ -1593,7 +1606,7 @@ fn OrthoPane(plane: Plane, pane_id: PaneId) -> impl IntoView {
                 zoom: new_zoom,
             });
         let old_crosshair = session.resources.workspace().crosshair.get_untracked();
-        session.set_focus(focus);
+        session.resources.workspace().pan_pane_to(plane, camera);
         // A wheel step at the pane centre does not move the crosshair, but it can still cross a
         // pyramid threshold and must ask the server for the newly appropriate source level.
         if !session.uses_plane_tile_cache()
