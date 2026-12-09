@@ -1628,7 +1628,8 @@ impl Session {
 
     /// Pan the volume target in the camera's screen plane. The target is stored in voxel XYZ,
     /// while the camera basis is physical XYZ, so anisotropic datasets are converted through
-    /// their physical extents before the new target is clamped to the image.
+    /// their physical extents. The target is not clamped to the reference image: placed layers
+    /// beside it must be reachable (bounded only by `MAX_NORMALIZED_FOCUS` extents).
     pub fn pan_volume_by(self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
@@ -1661,8 +1662,8 @@ impl Session {
             let physical_delta = (-f64::from(dx) * f64::from(right[axis])
                 - f64::from(dy) * f64::from(up[axis]))
                 * world_per_pixel;
-            (current[axis] + physical_delta / spacing[axis].max(1e-12))
-                .clamp(0.0, f64::from(shape[axis].max(1)))
+            let limit = crate::plane_mapping::MAX_NORMALIZED_FOCUS * f64::from(shape[axis].max(1));
+            (current[axis] + physical_delta / spacing[axis].max(1e-12)).clamp(-limit, limit)
         });
         if next == current {
             return;

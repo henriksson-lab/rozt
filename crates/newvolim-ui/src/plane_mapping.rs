@@ -584,10 +584,22 @@ pub fn scale_bar_spec(
     Some((width, format!("{value} {unit}")))
 }
 
+/// How far outside the reference layer the 3D orbit target may go, in multiples of its extent
+/// (the renderer accepts the same bound). Placed layers can lie well outside it.
+pub const MAX_NORMALIZED_FOCUS: f64 = 1000.0;
+
 /// The 2D panes keep a continuous voxel-space focus; the 3D camera expects the same point as
-/// a fraction of the reference layer's physical extent.
+/// a fraction of the reference layer's physical extent. Not clamped to the reference layer (0..1):
+/// the target may sit on any placed layer of the scene.
 pub fn normalized_focus_xyz(focus: [f64; 3], shape: [u32; 3]) -> [f32; 3] {
-    std::array::from_fn(|axis| (focus[axis] / f64::from(shape[axis].max(1))).clamp(0.0, 1.0) as f32)
+    std::array::from_fn(|axis| {
+        let value = focus[axis] / f64::from(shape[axis].max(1));
+        if value.is_finite() {
+            value.clamp(-MAX_NORMALIZED_FOCUS, MAX_NORMALIZED_FOCUS) as f32
+        } else {
+            0.5
+        }
+    })
 }
 
 /// Compose a pointer drag in the current camera's screen plane. XYZW unit quaternions keep
