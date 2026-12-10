@@ -1,6 +1,6 @@
 #[cfg(test)]
 use crate::catalog::model::is_dataset_name;
-use crate::http::limits::MAX_SOCKET_REQUEST_BYTES;
+use crate::http::limits::MAX_RENDER_SOCKET_REQUEST_BYTES;
 use crate::render::admission::{
     enqueue_render, enqueue_render_work, RenderAdmissionError, RenderAdmissionErrorKind,
 };
@@ -392,7 +392,7 @@ async fn serve_frame_socket(mut socket: WebSocket, state: RenderRouteState, sess
         tokio::select! {
             message = crate::http::websocket::receive_ws::<endpoints::FrameSocket>(
                 &mut socket,
-                MAX_SOCKET_REQUEST_BYTES,
+                MAX_RENDER_SOCKET_REQUEST_BYTES,
             ) => {
                 let Some(message) = message else { break };
                 match message {
