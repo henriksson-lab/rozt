@@ -6,7 +6,8 @@
 //
 //   node scripts/test_many_instances_browser.cjs 'http://HOST:PORT/?sharedView=sv_...' OUT_DIR
 //   env: EXPECT=N (instances; default: the shared view's count), WAIT_MS=180000 (restore and
-//        render timeout), MIN_LIT=0.01 (lit fraction a pane must reach), IGNORE_URLS (regex of
+//        render timeout), MIN_LIT=0.003 (lit fraction a pane must reach at
+//        least once; a thin organ seen edge-on in XZ lights well under 1 %), IGNORE_URLS (regex of
 //        request URLs whose failures are not counted; default /search-status/, which depends on
 //        the server's search configuration, not on the view), PUPPETEER_MODULE
 //
@@ -21,7 +22,7 @@ const [url, out] = process.argv.slice(2);
 if (!url || !out) throw Error('usage: VIEW_URL OUT_DIR');
 fs.mkdirSync(out, { recursive: true });
 const waitMs = Number(process.env.WAIT_MS || 180000);
-const minLit = Number(process.env.MIN_LIT || 0.01);
+const minLit = Number(process.env.MIN_LIT || 0.003);
 const ignore = new RegExp(process.env.IGNORE_URLS || '/search-status/');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
@@ -79,8 +80,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       found = await panes();
       const now = {};
       for (const [k, rect] of Object.entries(found)) if (!keys || keys.includes(k)) now[k] = await litFraction(rect, tag + '-' + k);
-      Object.assign(lit, now);
-      if (Object.keys(now).length && Object.values(now).every(v => v >= minLit)) return;
+      for (const [k, v] of Object.entries(now)) lit[k] = Math.max(lit[k] || 0, v);
+      if (Object.keys(now).length && Object.keys(now).every(k => lit[k] >= minLit)) return;
     }
   };
   await settle(null, 'restored');
