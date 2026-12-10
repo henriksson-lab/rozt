@@ -62,6 +62,28 @@ where
     deserialize_bounded_vec::<D, T, MAX_VOLUME_SCENE_OVERLAYS>(deserializer, "scene overlays")
 }
 
+/// Channel states of a saved scene: every channel of every layer (an image instance may carry
+/// several), so the bound scales with `MAX_IMAGE_INSTANCES`.
+pub const MAX_SCENE_CHANNEL_STATES: usize = 16 * crate::MAX_IMAGE_INSTANCES;
+/// Layer states of a saved scene: every image instance plus label and other layers.
+pub const MAX_SCENE_LAYER_STATES: usize = 4 * crate::MAX_IMAGE_INSTANCES;
+
+pub(crate) fn deserialize_scene_channels<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_SCENE_CHANNEL_STATES>(deserializer, "scene channels")
+}
+
+pub(crate) fn deserialize_scene_layers<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    deserialize_bounded_vec::<D, T, MAX_SCENE_LAYER_STATES>(deserializer, "scene layers")
+}
+
 pub(crate) fn deserialize_scene_instances<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,

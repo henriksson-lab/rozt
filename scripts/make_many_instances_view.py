@@ -10,6 +10,7 @@ usage: make_many_instances_view.py ORIGIN TOKEN N [SHIFT_UM]   (prints the new v
 """
 import json
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -18,8 +19,11 @@ def http(origin, method, path, body=None):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + path, data=data, method=method,
                                      headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=120) as reply:
-        return json.loads(reply.read() or b"null")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as reply:
+            return json.loads(reply.read() or b"null")
+    except urllib.error.HTTPError as error:
+        raise SystemExit(f"{method} {path}: HTTP {error.code}: {error.read()[:500]!r}")
 
 
 def main():

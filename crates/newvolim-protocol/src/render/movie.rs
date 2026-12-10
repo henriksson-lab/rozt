@@ -106,12 +106,12 @@ pub struct SceneSnapshot {
     pub timepoint: u32,
     #[serde(
         default,
-        deserialize_with = "crate::render::wire::deserialize_scene_overlays"
+        deserialize_with = "crate::render::wire::deserialize_scene_channels"
     )]
     pub channels: Vec<MovieChannelState>,
     #[serde(
         default,
-        deserialize_with = "crate::render::wire::deserialize_scene_overlays"
+        deserialize_with = "crate::render::wire::deserialize_scene_layers"
     )]
     pub layers: Vec<MovieLayerState>,
     #[serde(
