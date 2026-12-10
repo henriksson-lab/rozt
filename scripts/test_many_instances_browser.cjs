@@ -1,11 +1,14 @@
 // Real-browser check that a view with many image instances (whole-organ views: one instance per
 // piece, 76-90 of them, beyond the former 64-instance bound) restores completely: no request of
 // the restore fails, the sidebar lists one image layer per instance, and every 2D pane and the 3D
-// pane draw content.
+// pane draw content. A restored layout without a 3D pane (e.g. the 2x2 review) is checked as
+// restored, then switched to the single 3D layout for the 3D check.
 //
 //   node scripts/test_many_instances_browser.cjs 'http://HOST:PORT/?sharedView=sv_...' OUT_DIR
 //   env: EXPECT=N (instances; default: the shared view's count), WAIT_MS=180000 (restore and
-//        render timeout), MIN_LIT=0.01 (lit fraction a pane must reach), PUPPETEER_MODULE
+//        render timeout), MIN_LIT=0.01 (lit fraction a pane must reach), IGNORE_URLS (regex of
+//        request URLs whose failures are not counted; default /search-status/, which depends on
+//        the server's search configuration, not on the view), PUPPETEER_MODULE
 //
 // Lit pixels are counted on screenshots of each pane (max RGB channel above 50; the pane label
 // corner is skipped), so server-rendered 3D images and WebGL 2D canvases are treated alike.
@@ -19,6 +22,7 @@ if (!url || !out) throw Error('usage: VIEW_URL OUT_DIR');
 fs.mkdirSync(out, { recursive: true });
 const waitMs = Number(process.env.WAIT_MS || 180000);
 const minLit = Number(process.env.MIN_LIT || 0.01);
+const ignore = new RegExp(process.env.IGNORE_URLS || '/search-status/');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   const browser = await puppeteer.launch({ headless: true, executablePath: '/usr/bin/google-chrome',
@@ -28,7 +32,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const failures = [];
   page.on('response', r => {
     const u = r.url();
-    if (/\/v1\//.test(u) && r.status() >= 400 && ![409, 429, 503].includes(r.status())) {
+    if (/\/v1\//.test(u) && !ignore.test(u) && r.status() >= 400 && ![409, 429, 503].includes(r.status())) {
       r.text().then(t => failures.push({ status: r.status(), url: u, body: t.slice(0, 300) })).catch(() => failures.push({ status: r.status(), url: u }));
     }
   });
@@ -66,24 +70,34 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     }, fs.readFileSync(file).toString('base64'));
   };
   let layers = 0, lit = {}, found = {}, bodyError = null;
-  while (Date.now() - t0 < waitMs) {
-    await sleep(5000);
-    layers = await layerCount();
-    bodyError = await page.evaluate(() => (document.body.innerText.match(/[^\n]*(one to \d+ source instances|at most \d+ (image|enabled)[^\n]*)/) || [null])[0]);
-    if (layers < expected) continue;
-    found = await panes();
-    lit = {};
-    for (const [k, rect] of Object.entries(found)) lit[k] = await litFraction(rect, 'pane-' + k);
-    if (Object.keys(found).length && Object.values(lit).every(v => v >= minLit)) break;
+  const settle = async (keys, tag) => {
+    while (Date.now() - t0 < waitMs) {
+      await sleep(5000);
+      layers = await layerCount();
+      bodyError = await page.evaluate(() => (document.body.innerText.match(/[^\n]*(one to \d+ source instances|at most \d+ (image|enabled)[^\n]*)/) || [null])[0]);
+      if (layers < expected) continue;
+      found = await panes();
+      const now = {};
+      for (const [k, rect] of Object.entries(found)) if (!keys || keys.includes(k)) now[k] = await litFraction(rect, tag + '-' + k);
+      Object.assign(lit, now);
+      if (Object.keys(now).length && Object.values(now).every(v => v >= minLit)) return;
+    }
+  };
+  await settle(null, 'restored');
+  const restoredPanes = Object.keys(found);
+  if (layers >= expected && !found['3D']) {
+    await page.select('select[aria-label="Pane layout"]', '3d');
+    await settle(['3D'], 'layout3d');
   }
+  const allPanes = [...new Set([...restoredPanes, ...Object.keys(found)])];
   await page.screenshot({ path: path.join(out, 'page.png') });
-  const result = { url, expected, layers, panes: Object.keys(found), lit, requestFailures: failures, pageError: bodyError, seconds: (Date.now() - t0) / 1000 };
+  const result = { url, expected, layers, panes: allPanes, lit, requestFailures: failures, pageError: bodyError, seconds: (Date.now() - t0) / 1000 };
   const problems = [];
   if (failures.length) problems.push(`${failures.length} failed /v1 requests`);
   if (bodyError) problems.push('page reports: ' + bodyError);
   if (layers < expected) problems.push(`${layers} of ${expected} layers listed`);
-  if (!found['3D']) problems.push('no 3D pane');
-  if (!Object.keys(found).some(k => k !== '3D')) problems.push('no 2D pane');
+  if (!allPanes.includes('3D')) problems.push('no 3D pane');
+  if (!allPanes.some(k => k !== '3D')) problems.push('no 2D pane');
   for (const [k, v] of Object.entries(lit)) if (v < minLit) problems.push(`${k} pane dark (${(100 * v).toFixed(2)} % lit)`);
   result.problems = problems;
   fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(result, null, 1));
