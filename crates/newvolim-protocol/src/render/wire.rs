@@ -38,9 +38,9 @@ pub const MAX_RENDER_WIRE_PAYLOAD: usize = 128 * 1024 * 1024;
 /// same extent.
 pub const MAX_VOLUME_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 pub const VOLUME_SCENE_VERSION: u16 = 1;
-pub const MAX_VOLUME_SCENE_SOURCES: usize = 64;
+pub const MAX_VOLUME_SCENE_SOURCES: usize = crate::MAX_IMAGE_INSTANCES;
 pub const MAX_VOLUME_SCENE_OVERLAYS: usize = 256;
-pub const MAX_VOLUME_SCENE_INSTANCES: usize = 64;
+pub const MAX_VOLUME_SCENE_INSTANCES: usize = crate::MAX_IMAGE_INSTANCES;
 pub const MAX_VOLUME_SCENE_SELECTIONS: usize = 100_000;
 pub const MAX_VOLUME_SCENE_GATE_CLAUSES: usize = 64;
 pub const MAX_VOLUME_SCENE_GATE_VERTICES: usize = 4_096;

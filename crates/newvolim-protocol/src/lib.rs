@@ -6,11 +6,13 @@
 
 mod annotations;
 
-/// Most image instances one view (comparison) restores and renders.
-pub const MAX_IMAGE_INSTANCES: usize = 64;
+/// Most image instances one view (comparison) restores and renders. Whole-organ views place one
+/// instance per piece (76-82 for the OPT specimens).
+pub const MAX_IMAGE_INSTANCES: usize = 256;
 /// Most image channels enabled at once across all instances; the native 3D raycaster composes
-/// every enabled channel in one pass (palace `MAX_RAYCAST_CHANNELS`).
-pub const MAX_ENABLED_IMAGE_CHANNELS: usize = 64;
+/// every enabled channel in one pass (palace `MAX_RAYCAST_CHANNELS`, whose per-ray state is one
+/// bit per channel; each sample visits only the channels whose sources the ray reaches).
+pub const MAX_ENABLED_IMAGE_CHANNELS: usize = 256;
 mod common;
 mod coordinates;
 mod jobs;

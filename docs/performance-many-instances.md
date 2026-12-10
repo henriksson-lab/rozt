@@ -701,3 +701,19 @@ are refetched about every 16 cuts. Load plus scrub: whole chunks 206 MB in 13 re
 (65 % fewer bytes, ~1.1 s sooner on this host); a scrub pays for the chunks again. A 4 s scrub
 window fell back to sub-boxes mid-scrub because slow passes see few cut changes. Pixels: the XZ
 pane after load is identical between `off` and `on` (screenshot difference 0).
+
+## Views beyond 64 instances (2026-12-10)
+
+Whole-organ OPT views place one instance per piece (H2457 76, H2442 82). The 64 bound was partly
+validation (`MAX_IMAGE_INSTANCES`, `MAX_VOLUME_SCENE_INSTANCES`, `MAX_VOLUME_SCENE_SOURCES`,
+`MAX_ENABLED_IMAGE_CHANNELS`, now 256) and partly a real GPU resource: Palace's multi-channel
+raycaster kept NUM_CHANNELS-sized per-ray arrays (two chunk-sample states and a colour per
+channel, ~4 KiB of local memory per thread at 64) and a previous-scalar buffer of one float per
+pixel and channel (~1.6 GB at 256 channels for a 1600x1000 frame). palace-dev `0498e34` composes
+channels as it samples them, keeps 16 direct-mapped sample-state slots, restricts every sample to
+a per-ray bit set of the channels whose (dilated) source box the remaining ray can still reach,
+and tabulates the LOD footprint and step per level once per ray. Bricks are only requested by
+samples inside a source, so instances out of view cost no fetch. 2D panes already cull instances
+per pane by displaced extent and chunk occupancy. `scripts/test_many_instances_browser.cjs`
+checks that a many-instance view restores, lists every layer and draws all panes;
+`scripts/make_many_instances_view.py` grows a view to N instances for it.
