@@ -749,12 +749,12 @@ impl VolumeScene {
             bounded(
                 "movie channels",
                 movie.channels.len(),
-                MAX_VOLUME_SCENE_OVERLAYS,
+                MAX_SCENE_CHANNEL_STATES,
             )?;
             bounded(
                 "movie layers",
                 movie.layers.len(),
-                MAX_VOLUME_SCENE_OVERLAYS,
+                MAX_SCENE_LAYER_STATES,
             )?;
             bounded(
                 "movie label styles",
