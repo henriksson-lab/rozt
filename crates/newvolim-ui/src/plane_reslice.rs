@@ -175,6 +175,90 @@ pub(crate) fn voxel(
     })
 }
 
+/// Per-source tile allotments within a pane's tile bound: every source gets all the tiles it
+/// needs when they fit together; otherwise the largest needs are capped at one common level
+/// (water filling), so sources needing few tiles are never cut to make room for large ones and
+/// no bound goes unused. An equal share per source instead truncated every layer of a view with
+/// many tilted instances (68 layers: 60 tiles each) even when most layers needed far fewer.
+/// Each allotment is at least `floor` (or the need, if smaller), as before.
+pub(crate) fn water_fill(needs: &[usize], total: usize, floor: usize) -> Vec<usize> {
+    if needs.iter().sum::<usize>() <= total {
+        return needs.to_vec();
+    }
+    let used = |cap: usize| needs.iter().map(|&n| n.min(cap)).sum::<usize>();
+    // Largest cap whose total fits; at least `floor`.
+    let (mut lo, mut hi) = (0usize, needs.iter().copied().max().unwrap_or(0));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if used(mid) <= total {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let cap = lo.max(floor);
+    let mut allotted = needs.iter().map(|&n| n.min(cap)).collect::<Vec<_>>();
+    // Hand the remainder below the next cap level to the first sources still short of their need.
+    let mut spare = total.saturating_sub(allotted.iter().sum::<usize>());
+    for (allot, &need) in allotted.iter_mut().zip(needs) {
+        if spare == 0 {
+            break;
+        }
+        if *allot < need {
+            *allot += 1;
+            spare -= 1;
+        }
+    }
+    allotted
+}
+
+/// The (h, v) rectangle in which the plane `p[c] = cut` crosses a source box of `shape` voxels
+/// (voxel i spanning i..i+1, as in `PlaneLayerMapping`: box 0..shape), mapped into reference
+/// space by `to_reference`; `None` when the plane misses the box. Used to skip, per tilted layer, the pane
+/// tiles that cannot touch it before any per-tile geometry is computed.
+pub(crate) fn plane_footprint(
+    shape: [u32; 3],
+    axes: (usize, usize, usize),
+    cut: f64,
+    to_reference: impl Fn([f64; 3]) -> [f64; 3],
+) -> Option<[f64; 4]> {
+    let (h, v, c) = axes;
+    let corner = |i: usize| -> [f64; 3] {
+        to_reference(std::array::from_fn(|d| {
+            if i >> d & 1 == 1 { shape[d] as f64 } else { 0.0 }
+        }))
+    };
+    let corners = (0..8).map(corner).collect::<Vec<_>>();
+    let mut rect = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut add = |p: [f64; 3]| {
+        rect[0] = rect[0].min(p[h]);
+        rect[1] = rect[1].min(p[v]);
+        rect[2] = rect[2].max(p[h]);
+        rect[3] = rect[3].max(p[v]);
+    };
+    for a in 0..8usize {
+        for d in 0..3 {
+            let b = a | 1 << d;
+            if b == a {
+                continue;
+            }
+            let (pa, pb) = (corners[a], corners[b]);
+            let (da, db) = (pa[c] - cut, pb[c] - cut);
+            if da == 0.0 {
+                add(pa);
+            }
+            if db == 0.0 {
+                add(pb);
+            }
+            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                let t = da / (da - db);
+                add(std::array::from_fn(|k| pa[k] + t * (pb[k] - pa[k])));
+            }
+        }
+    }
+    (rect[0] <= rect[2] && rect[1] <= rect[3] && rect.iter().all(|x| x.is_finite())).then_some(rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +321,37 @@ mod tests {
         };
         let values = grid.sample(shape, |p| voxel(&chunks, shape, [2; 3], 0, p));
         assert_eq!(values, vec![3.5]);
+    }
+
+    #[test]
+    fn water_fill_gives_every_source_its_need_when_the_bound_allows() {
+        // 68 tilted layers needing 20-90 tiles each fit a 4096 bound together: nothing is cut
+        // (an equal share gave each at most 60).
+        let needs = (0..68).map(|i| 20 + i).collect::<Vec<_>>();
+        assert!(needs.iter().sum::<usize>() <= 4096);
+        assert_eq!(water_fill(&needs, 4096, 16), needs);
+    }
+
+    #[test]
+    fn water_fill_caps_only_the_largest_needs() {
+        let allotted = water_fill(&[10, 500, 30, 2000], 1000, 16);
+        assert_eq!(allotted[0], 10);
+        assert_eq!(allotted[2], 30);
+        assert_eq!(allotted.iter().sum::<usize>(), 1000);
+        assert!(allotted[1].abs_diff(allotted[3]) <= 1);
+        // The floor still applies when the bound is tiny.
+        assert_eq!(water_fill(&[100, 100, 100], 30, 16), vec![16, 16, 16]);
+    }
+
+    #[test]
+    fn plane_footprint_of_a_tilted_box() {
+        // Identity: the XZ plane y = 2 crosses a 4x4x8 box in x 0..4, z 0..8.
+        let rect = plane_footprint([4, 4, 8], (0, 2, 1), 2.0, |p| p).unwrap();
+        assert_eq!(rect, [0.0, 0.0, 4.0, 8.0]);
+        assert!(plane_footprint([4, 4, 8], (0, 2, 1), 9.0, |p| p).is_none());
+        // Rotated 90 degrees about z (x' = -y, y' = x) and shifted: the plane y' = 1 crosses
+        // source x = 1, i.e. the full source y range -> x' in -4..0.
+        let rect = plane_footprint([4, 4, 8], (0, 2, 1), 1.0, |p| [-p[1], p[0], p[2]]).unwrap();
+        assert_eq!(rect, [-4.0, 0.0, 0.0, 8.0]);
     }
 }

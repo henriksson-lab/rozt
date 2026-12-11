@@ -72,6 +72,11 @@ pub(in crate::app) struct RawPlaneTransportDiagnostics {
     warp_last_error: Option<String>,
     /// `instance:visible:deformed` of the layers the last warp build saw.
     warp_seen_layers: Vec<String>,
+    /// Oblique (tilted-layer) reslice passes: the last pass's visible tiles across its layers and
+    /// the tiles it kept, and the visible tiles dropped by the per-pane guard over all passes
+    /// (0 unless many layers overlap pathologically; browser tests assert it).
+    pub(super) reslice_pass: [u64; 2],
+    pub(super) reslice_dropped_tiles: u64,
 }
 
 impl Default for RawPlaneTransportDiagnostics {
@@ -100,6 +105,8 @@ impl Default for RawPlaneTransportDiagnostics {
             warp_pass: [0; 5],
             warp_last_error: None,
             warp_seen_layers: Vec::new(),
+            reslice_pass: [0; 2],
+            reslice_dropped_tiles: 0,
         }
     }
 }

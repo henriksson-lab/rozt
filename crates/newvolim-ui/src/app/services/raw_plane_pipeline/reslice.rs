@@ -7,12 +7,17 @@ use newvolim_residency::{ChunkCache, ChunkRequest};
 use std::collections::HashSet;
 
 const EDGE: u32 = 64;
-/// Memory bound of one pane's oblique tiles (64x64 f32 each, 16 KiB): 64 MiB. A view never
-/// fails on it: the sampling grid is coarsened to fit the viewport, and with many oblique
-/// layers each gets an equal, nearest-to-focus share.
+/// Viewport tiles of one pane (64x64 f32 each, 16 KiB): 64 MiB per layer. A view never fails on
+/// it: the sampling grid is coarsened until the viewport fits.
 const MAX_TILES: usize = 4096;
-/// Floor of one layer-channel's share, so a crowded view still shows the focus region.
+/// Floor of one layer-channel's allotment, so a crowded view still shows the focus region.
 const MIN_TILES_PER_SOURCE: usize = 16;
+/// Guard on the tiles one pane resamples across all tilted layers (64x64 f32 each: 256 MiB).
+/// The visible working set is taken whole below it: per layer, the viewport tiles that cross
+/// the layer, so a whole-organ XZ/YZ view (one or two layers under each viewport tile) needs about
+/// the viewport's tile count, whatever the window size or number of layers. Only a pathological
+/// stack of many fully overlapping layers reaches it; then the largest layers are capped equally.
+const MAX_PANE_TILES: usize = 4 * MAX_TILES;
 /// Source blocks fetched per pass when the caller sets no limit. The controller's limit (a small
 /// first batch, then a bulk one) and a share of the block cache govern otherwise: a fixed cap of
 /// 16 made a view with 41 rotated instances take ~60 sequential passes (25-30 s) to fill its
@@ -128,44 +133,36 @@ pub(super) async fn build(
         }
         step = step.map(|s| s * 2.0);
     };
-    // Equal nearest-first share per oblique layer-channel.
-    let sources = plan
-        .layers
-        .iter()
-        .filter(|layer| only.contains(&layer.layer_id))
-        .filter_map(|layer| {
-            let display = state.layers.iter().find(|l| l.layer_id == layer.layer_id && l.visible)?;
-            Some(
-                layer
-                    .channels
-                    .iter()
-                    .filter(|channel| {
-                        display
-                            .channels
-                            .iter()
-                            .any(|d| d.enabled && d.source_index as u32 == channel.source_index)
-                    })
-                    .count(),
-            )
-        })
-        .sum::<usize>()
-        .max(1);
-    let share = (MAX_TILES / sources).max(MIN_TILES_PER_SOURCE);
-    let mut works = Vec::new();
-    let mut needed = Vec::new();
-    let mut seen = HashSet::new();
     let mut coordinates = (v0..v1)
         .flat_map(|y| (u0..u1).map(move |x| (x, y)))
         .collect::<Vec<_>>();
+    // Nearest the crosshair first while it is in view; after a pan away from it, nearest the
+    // viewport centre, so the newly visible area fills from the middle out.
+    let centre = if (bounds[0]..=bounds[2]).contains(&state.focus[h])
+        && (bounds[1]..=bounds[3]).contains(&state.focus[v])
+    {
+        [state.focus[h], state.focus[v]]
+    } else {
+        [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0]
+    };
     coordinates.sort_by_key(|&(x, y)| {
         let distance = |x: i32, y: i32| {
-            ((x as f64 + 0.5) * tile_span[0] - state.focus[h])
-                .hypot((y as f64 + 0.5) * tile_span[1] - state.focus[v])
+            ((x as f64 + 0.5) * tile_span[0] - centre[0])
+                .hypot((y as f64 + 0.5) * tile_span[1] - centre[1])
         };
         // The second key is stable when two tiles have identical focus distance.
         (distance(x, y).to_bits(), x, y)
     });
-    let coordinates = &coordinates[..coordinates.len().min(share)];
+    // Candidates: per tilted layer-channel, the viewport tiles that touch stored data, nearest
+    // the focus first. Tiles outside the plane's footprint of the layer are skipped up front
+    // (slice culling), so a whole-organ view costs per layer what that layer covers.
+    struct Candidate {
+        world_frame: [f64; 6],
+        grid: ResliceGrid,
+        present: Vec<[u32; 3]>,
+        absent: Vec<[u32; 3]>,
+    }
+    let mut sources = Vec::new();
     for layer in plan.layers.iter().filter(|layer| only.contains(&layer.layer_id)) {
         let Some(display_layer) = state
             .layers
@@ -179,8 +176,30 @@ pub(super) async fn build(
         if layer.chunk_shape_xyz.contains(&0) {
             return Err("invalid storage chunk geometry".into());
         }
-        for &(x, y) in coordinates {
-            cancellation.check()?;
+        let Some(footprint) = crate::plane_reslice::plane_footprint(
+            layer.dimensions_xyz,
+            (h, v, c),
+            cut as f64 + 0.5,
+            |q| mapping.source_to_reference(q),
+        ) else {
+            continue;
+        };
+        let channels = layer
+            .channels
+            .iter()
+            .filter_map(|channel| {
+                display_layer
+                    .channels
+                    .iter()
+                    .find(|d| d.enabled && d.source_index as u32 == channel.source_index)
+                    .map(|display| (channel, display))
+            })
+            .collect::<Vec<_>>();
+        if channels.is_empty() {
+            continue;
+        }
+        let mut per_channel = channels.iter().map(|_| Vec::<Candidate>::new()).collect::<Vec<_>>();
+        for &(x, y) in &coordinates {
             let world_frame = [
                 x as f64 * tile_span[0],
                 y as f64 * tile_span[1],
@@ -189,6 +208,15 @@ pub(super) async fn build(
                 0.,
                 tile_span[1],
             ];
+            // One tile of margin around the footprint (tiles sample their voxel centres).
+            if world_frame[0] + 2.0 * tile_span[0] < footprint[0]
+                || world_frame[0] - tile_span[0] > footprint[2]
+                || world_frame[1] + 2.0 * tile_span[1] < footprint[1]
+                || world_frame[1] - tile_span[1] > footprint[3]
+            {
+                continue;
+            }
+            cancellation.check()?;
             let mut p = [0.; 3];
             p[h] = world_frame[0] + step[0] * 0.5;
             p[v] = world_frame[1] + step[1] * 0.5;
@@ -213,21 +241,7 @@ pub(super) async fn build(
                 // textures to sample and upload (the thin-plane path emits none outside a layer).
                 continue;
             }
-            for channel in &layer.channels {
-                let Some(display) = display_layer
-                    .channels
-                    .iter()
-                    .find(|d| d.enabled && d.source_index as u32 == channel.source_index)
-                else {
-                    continue;
-                };
-                let key = PlaneSampleId::Reslice(ResliceSampleId {
-                    authority: state.tab_id.authority.clone(),
-                    source: layer.source.clone(),
-                    level: layer.level,
-                    source_index: channel.source_index,
-                    grid: grid.identity(),
-                });
+            for (slot, (channel, _)) in channels.iter().enumerate() {
                 // Chunks absent on disk are zero fill: a tile touching only such chunks draws
                 // nothing (as on the thin-plane path) and is neither fetched nor sampled.
                 let (present, absent): (Vec<[u32; 3]>, Vec<[u32; 3]>) =
@@ -239,54 +253,85 @@ pub(super) async fn build(
                 if present.is_empty() {
                     continue;
                 }
-                let cached = state.cache.0.borrow_mut().get_cloned(&key);
-                let mut requests = Vec::new();
-                if cached.is_none() {
-                    let counts = std::array::from_fn::<_, 3, _>(|d| {
-                        layer.dimensions_xyz[d].div_ceil(layer.chunk_shape_xyz[d])
-                    });
-                    for &xyz in &present {
-                        let index = xyz[0] as u64
-                            + counts[0] as u64 * (xyz[1] as u64 + counts[1] as u64 * xyz[2] as u64);
-                        let request = ChunkRequest {
-                            layer_id: layer.layer_id,
-                            source: layer.source.clone(),
-                            level: layer.level,
-                            source_index: channel.source_index,
-                            scalar_encoding: layer.scalar_encoding,
-                            ordinal: channel.ordinal,
-                            chunk_index: u32::try_from(index)
-                                .map_err(|_| "chunk index exceeds u32")?,
-                            chunk_xyz: newvolim_protocol::Xyz::from(xyz),
-                        };
-                        if !blocks.contains(&request) && seen.insert(ChunkCache::key(&request)) {
-                            needed.push(request.clone());
-                        }
-                        requests.push(request);
-                    }
-                }
-                let window = state
-                    .windows
-                    .get(&(layer.layer_id, display.source_index))
-                    .copied()
-                    .unwrap_or([display.window_start, display.window_end]);
-                works.push(TileWork {
-                    layer_id: layer.layer_id,
-                    key,
-                    cached,
-                    grid,
-                    shape: layer.dimensions_xyz,
-                    chunk: layer.chunk_shape_xyz,
-                    encoding: layer.scalar_encoding,
-                    requests,
-                    absent,
-                    world_frame,
-                    window: window.map(|q| q as f32),
-                    color: display.color_srgb.map(|q| q as f32 / 255.),
-                    opacity: display.opacity,
-                    inverted: display.inverted,
-                });
+                per_channel[slot].push(Candidate { world_frame, grid, present, absent });
             }
+        }
+        for (candidates, (channel, display)) in per_channel.into_iter().zip(channels) {
+            if !candidates.is_empty() {
+                sources.push((layer, channel, display, candidates));
+            }
+        }
+    }
+    // Every visible tile of every layer, unless a pathological overlap exceeds MAX_PANE_TILES;
+    // then the largest layers are capped equally (nearest the centre kept). The former equal share
+    // of 4096 tiles per layer-channel, nearest the crosshair, cut every layer of a 68-layer view to
+    // 60 tiles: panning the XZ/YZ pane away from the crosshair dropped the layers' tiles.
+    let needs = sources.iter().map(|(.., candidates)| candidates.len()).collect::<Vec<_>>();
+    let allotted = crate::plane_reslice::water_fill(&needs, MAX_PANE_TILES, MIN_TILES_PER_SOURCE);
+    let (visible, kept) = (needs.iter().sum::<usize>() as u64, allotted.iter().sum::<usize>() as u64);
+    TRANSPORT_DIAGNOSTICS.with(|diagnostics| {
+        let mut diagnostics = diagnostics.borrow_mut();
+        diagnostics.reslice_pass = [visible, kept];
+        diagnostics.reslice_dropped_tiles += visible.saturating_sub(kept);
+    });
+    let mut works = Vec::new();
+    let mut needed = Vec::new();
+    let mut seen = HashSet::new();
+    for ((layer, channel, display, candidates), allot) in sources.into_iter().zip(allotted) {
+        let counts = std::array::from_fn::<_, 3, _>(|d| {
+            layer.dimensions_xyz[d].div_ceil(layer.chunk_shape_xyz[d])
+        });
+        let window = state
+            .windows
+            .get(&(layer.layer_id, display.source_index))
+            .copied()
+            .unwrap_or([display.window_start, display.window_end]);
+        for Candidate { world_frame, grid, present, absent } in candidates.into_iter().take(allot) {
+            let key = PlaneSampleId::Reslice(ResliceSampleId {
+                authority: state.tab_id.authority.clone(),
+                source: layer.source.clone(),
+                level: layer.level,
+                source_index: channel.source_index,
+                grid: grid.identity(),
+            });
+            let cached = state.cache.0.borrow_mut().get_cloned(&key);
+            let mut requests = Vec::new();
+            if cached.is_none() {
+                for &xyz in &present {
+                    let index = xyz[0] as u64
+                        + counts[0] as u64 * (xyz[1] as u64 + counts[1] as u64 * xyz[2] as u64);
+                    let request = ChunkRequest {
+                        layer_id: layer.layer_id,
+                        source: layer.source.clone(),
+                        level: layer.level,
+                        source_index: channel.source_index,
+                        scalar_encoding: layer.scalar_encoding,
+                        ordinal: channel.ordinal,
+                        chunk_index: u32::try_from(index).map_err(|_| "chunk index exceeds u32")?,
+                        chunk_xyz: newvolim_protocol::Xyz::from(xyz),
+                    };
+                    if !blocks.contains(&request) && seen.insert(ChunkCache::key(&request)) {
+                        needed.push(request.clone());
+                    }
+                    requests.push(request);
+                }
+            }
+            works.push(TileWork {
+                layer_id: layer.layer_id,
+                key,
+                cached,
+                grid,
+                shape: layer.dimensions_xyz,
+                chunk: layer.chunk_shape_xyz,
+                encoding: layer.scalar_encoding,
+                requests,
+                absent,
+                world_frame,
+                window: window.map(|q| q as f32),
+                color: display.color_srgb.map(|q| q as f32 / 255.),
+                opacity: display.opacity,
+                inverted: display.inverted,
+            });
         }
     }
     if fetch_missing && !needed.is_empty() {
