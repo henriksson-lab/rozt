@@ -186,6 +186,17 @@ pub(crate) fn score_range(set: &LinkSet) -> Option<[f64; 2]> {
     })
 }
 
+/// The links to draw in the panes and the 3D view: `listed` without the fittings whose overlays are off
+/// (`shown[f]` false). The same list when every fitting is shown; an empty one when none is, so the
+/// overlays are not built at all.
+pub(crate) fn overlay_links(listed: &Arc<Vec<DrawnLink>>, shown: &[bool]) -> Arc<Vec<DrawnLink>> {
+    let on = |f: usize| shown.get(f).copied().unwrap_or(true);
+    if listed.iter().all(|d| on(d.fitting)) {
+        return listed.clone();
+    }
+    Arc::new(listed.iter().filter(|d| on(d.fitting)).copied().collect())
+}
+
 /// Links passing the view's filters, styled. `worlds[f]` are the link worlds of `attached[f]`.
 pub(crate) fn drawn_links(
     attached: &[(FittingViewState, Arc<Fitting>)],
@@ -732,6 +743,26 @@ mod tests {
         view.link_sets = vec![newvolim_protocol::LinkSetViewState {
             id: "s".into(), visible: true, hidden_categories: vec!["cand".into()], shown_categories: vec![] }];
         assert_eq!(drawn_links(&[(view, fitting)], &worlds, None).len(), 1);
+    }
+
+    #[test]
+    fn hidden_overlays_draw_nothing_and_keep_the_list() {
+        let layers = vec![layer("primary", "A", RigidPlacement::IDENTITY), layer("peer", "B", RigidPlacement::IDENTITY)];
+        let fitting = Arc::new(fitting());
+        let worlds = vec![link_worlds(&fitting, &layers)];
+        let mut view = FittingViewState::new("f");
+        view.link_sets = vec![newvolim_protocol::LinkSetViewState {
+            id: "s".into(), visible: true, hidden_categories: vec!["cand".into()], shown_categories: vec![] }];
+        let listed = Arc::new(drawn_links(&[(view.clone(), fitting.clone())], &worlds, None));
+        assert_eq!(listed.len(), 1);
+        assert!(Arc::ptr_eq(&overlay_links(&listed, &[true]), &listed), "all shown: the same list, no copy");
+        assert!(overlay_links(&listed, &[false]).is_empty(), "overlays off: nothing to build");
+        // Turning the overlays off and on again does not touch the per-set and per-category settings.
+        let mut toggled = view.clone();
+        toggled.show_overlays = false;
+        toggled.show_overlays = true;
+        assert_eq!(toggled, view);
+        assert_eq!(*Arc::new(drawn_links(&[(toggled, fitting)], &worlds, None)), *listed);
     }
 
     #[test]

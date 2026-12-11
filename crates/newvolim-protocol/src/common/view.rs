@@ -57,6 +57,10 @@ pub struct FittingViewState {
     pub link_sets: Vec<LinkSetViewState>,
     #[serde(default)]
     pub style: LinkStyle,
+    /// Draw this fitting's overlays at all (links, their end points and labels, in 2D and 3D). Off hides
+    /// them without changing the per-set, per-category or style settings, which return as they were.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_overlays: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -123,7 +127,7 @@ impl Default for LinkStyle {
 
 impl FittingViewState {
     pub fn new(id: impl Into<String>) -> Self {
-        Self { id: id.into(), revision: None, active_arrangement: None, link_sets: Vec::new(), style: LinkStyle::default() }
+        Self { id: id.into(), revision: None, active_arrangement: None, link_sets: Vec::new(), style: LinkStyle::default(), show_overlays: true }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1030,6 +1034,14 @@ mod tests {
         assert!(state.link_sets[0].visible);
         assert_eq!(state.style.width, 2.0);
         assert!(state.style.show_3d);
+        assert!(state.show_overlays, "overlays are shown by default");
+        assert!(serde_json::to_value(&state).unwrap().get("showOverlays").is_none(), "the default is not written");
+        let mut hidden = state.clone();
+        hidden.show_overlays = false;
+        let json = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(json["showOverlays"], false);
+        let back: FittingViewState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, hidden, "hiding keeps the set, category and style settings");
         view.fittings.push(state);
         view.validate().unwrap();
         let back: ViewerSnapshot = serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();

@@ -1,5 +1,5 @@
 // Real-browser check of fittings: links drawn in the 2D panes and by the 3D renderer (on top of the volume, also
-// while rotating), arrangements applied (and undone)
+// while rotating), all hidden by "Show overlays" and restored by undo, arrangements applied (and undone)
 // through the Fitting ribbon with live link lengths, link picking from the list, and a user arrangement saved and
 // read back over the API.
 //
@@ -110,6 +110,24 @@ const origin = new URL(url).origin;
     step('volume_links_off', { pixels: off });
     if (!(off < 10)) throw Error('3D links still drawn after turning them off');
     await page.evaluate(() => { const box = [...document.querySelectorAll('.fitting-controls label')].find(l => l.textContent.trim() === '3D').querySelector('input'); box.click(); });
+    // "Show overlays" off: nothing drawn in any pane or in 3D, the list stays; on again restores the same counts;
+    // Ctrl+Z undoes the toggle.
+    const overlays = () => page.evaluate(() => document.querySelector('.fitting-controls input[aria-label="Show overlays"]'));
+    if (!(await overlays())) throw Error('no "Show overlays" checkbox');
+    const shownCounts = await counts();
+    const toggleOverlays = () => page.evaluate(() => document.querySelector('.fitting-controls input[aria-label="Show overlays"]').click());
+    await toggleOverlays();
+    let hidden = {};
+    for (let i = 0; i < 20; i++) { await sleep(250); hidden = await counts(); if (Object.values(hidden).every(n => n === 0)) break; }
+    let hidden3d = 1e9;
+    for (let i = 0; i < 30; i++) { await sleep(400); hidden3d = await linkPixels('overlays_hidden'); if (hidden3d < 10) break; }
+    step('overlays_hidden', { counts: hidden, pixels3d: hidden3d });
+    if (!Object.values(hidden).every(n => n === 0) || !(hidden3d < 10)) throw Error('overlays still drawn after "Show overlays" was turned off');
+    await page.keyboard.down('Control'); await page.keyboard.press('z'); await page.keyboard.up('Control');
+    let restored = {};
+    for (let i = 0; i < 20; i++) { await sleep(250); restored = await counts(); if (JSON.stringify(restored) === JSON.stringify(shownCounts)) break; }
+    step('overlays_restored_by_undo', { counts: restored, before: shownCounts });
+    if (JSON.stringify(restored) !== JSON.stringify(shownCounts)) throw Error('undo did not restore the same overlays');
     await page.screenshot({ path: path.join(out, 'links_assembled.png') });
     await page.waitForFunction(() => document.querySelectorAll('.fitting-row').length > 0, { timeout: 20000 });
     const lengths = () => page.evaluate(() => [...document.querySelectorAll('.fitting-row')].map(r => { const [v, unit] = r.children[2].textContent.trim().split(/\s+/); return Number(v) * (unit === 'mm' ? 1000 : 1); }));

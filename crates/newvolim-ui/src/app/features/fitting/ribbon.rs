@@ -163,8 +163,13 @@ pub(in crate::app) fn FittingTab() -> impl IntoView {
                         let reload = id.clone();
                         let title = doc.as_ref().map(|d| if d.title.is_empty() { d.id.clone() } else { d.title.clone() }).unwrap_or_else(|| id.clone());
                         let revision = doc.as_ref().map(|d| d.revision).unwrap_or_default();
+                        let toggle = id.clone();
+                        let shown = view.show_overlays;
                         view! {
                             <span class="ribbon-note fitting-title" title=format!("Revision {revision}")>{title}</span>
+                            <label class="ribbon-check" title="Draw this fitting's links, points and labels in the 2D and 3D views (Ctrl+Z undoes)">
+                                <input type="checkbox" aria-label="Show overlays" prop:checked=shown
+                                    on:change=move |ev| state.set_overlays_shown(&toggle, event_target_checked(&ev))/>"Show overlays"</label>
                             {error.map(|e| view! { <span class="error ribbon-note" title=e.clone()>"not loaded"</span> })}
                             <button class="plain-button" title="Load the newest revision" on:click=move |_| state.load(&reload)>"↻"</button>
                             <button class="plain-button" title="Remove the fitting from this view" on:click=move |_| state.detach(&id)>"✕"</button>
@@ -465,7 +470,7 @@ fn LinkListPanel(state: FittingState) -> impl IntoView {
     let session = expect_context::<Session>();
     let by_length = RwSignal::new(false);
     let rows = move || {
-        let drawn = state.drawn.get();
+        let drawn = state.listed.get();
         let worlds = state.worlds.get();
         let attached = state.attached().get();
         let mut rows: Vec<(LinkRef, Option<f64>, f64)> = drawn

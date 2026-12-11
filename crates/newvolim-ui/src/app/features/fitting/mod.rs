@@ -56,7 +56,9 @@ pub(in crate::app) struct FittingState {
     message: RwSignal<Option<String>>,
     /// World endpoints of every link, per attached fitting (recomputed when layers or documents change).
     pub(in crate::app) worlds: Memo<Arc<Vec<Vec<Vec<Option<LinkWorld>>>>>>,
-    /// Links that pass the filters, styled.
+    /// Links that pass the filters, styled (the details list).
+    pub(in crate::app) listed: Memo<Arc<Vec<DrawnLink>>>,
+    /// The listed links of fittings whose overlays are shown: what the panes and the 3D view draw.
     pub(in crate::app) drawn: Memo<Arc<Vec<DrawnLink>>>,
     /// `fitting` / `arrangement` from the page URL, applied once the view is ready.
     pending: StoredValue<Option<(String, Option<String>)>>,
@@ -98,7 +100,7 @@ impl FittingState {
                     .collect::<Vec<_>>()
             }))
         });
-        let drawn = Memo::new(move |_| {
+        let listed = Memo::new(move |_| {
             let worlds = worlds.get();
             let selected = selected.get();
             let pairs: Vec<(FittingViewState, Arc<Fitting>)> = attached.with(|attached| {
@@ -108,6 +110,10 @@ impl FittingState {
                     .collect()
             });
             Arc::new(model::drawn_links(&pairs, &worlds, selected.as_ref()))
+        });
+        let drawn = Memo::new(move |_| {
+            let shown: Vec<bool> = attached.with(|attached| attached.iter().map(|a| a.view.show_overlays).collect());
+            model::overlay_links(&listed.get(), &shown)
         });
         let search = web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default();
         let pending = query_value(&search, "fitting").map(|f| (f, query_value(&search, "arrangement")));
@@ -120,6 +126,7 @@ impl FittingState {
             questions: RwSignal::new(HashMap::new()),
             message: RwSignal::new(None),
             worlds,
+            listed,
             drawn,
             pending: StoredValue::new(pending),
             restored: RwSignal::new(0),
@@ -310,6 +317,20 @@ impl FittingState {
                 edit(&mut slot.view);
             }
         });
+    }
+
+    /// Show or hide all overlays of an attached fitting (one undo step). The per-set, per-category and style
+    /// settings are kept, so showing them again restores what was drawn before.
+    pub(in crate::app) fn set_overlays_shown(self, id: &str, shown: bool) {
+        let current = self.attached.with_untracked(|a| a.iter().find(|a| a.view.id == id).map(|a| a.view.show_overlays));
+        if current.is_none_or(|current| current == shown) {
+            return;
+        }
+        self.update_view(id, |view| view.show_overlays = shown);
+        crate::app::services::app_history::record(
+            crate::app::services::app_history::HistoryFeature::FittingOverlays { fitting: id.to_owned(), shown },
+            if shown { "Show fitting overlays" } else { "Hide fitting overlays" },
+        );
     }
 
     /// Fittings attached to the view, for a saved or shared view.

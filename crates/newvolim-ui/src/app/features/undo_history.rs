@@ -105,6 +105,12 @@ fn apply(session: Session, entry: &HistoryEntry, redo: bool) {
                 step_placement(session, key, instance_id, redo);
             }
         }
+        HistoryFeature::FittingOverlays { fitting, shown } => {
+            if let Some(state) = crate::app::features::fitting::FittingState::get() {
+                let target = if redo { *shown } else { !*shown };
+                state.update_view(fitting, |view| view.show_overlays = target);
+            }
+        }
         HistoryFeature::Deformation { instance_id } => {
             let (Some(editor), Some(layer_id)) =
                 (EDITOR.with(Cell::get), layer_of(session, instance_id))

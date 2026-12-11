@@ -112,6 +112,8 @@ A view refers to fittings; it does not copy them. `ViewerSnapshot.fittings` (opt
 - `linkSets` empty: every set is shown; otherwise only the listed sets with `visible: true`;
   `hiddenCategories` / `shownCategories` override the document's category defaults;
 - `colorBy`: `category` (default), `score`, `length`, `set`; `widthBy`: `none` (default), `score`, `length`;
+- `showOverlays: false` (written only when off; the ribbon's "Show overlays") hides everything the fitting draws,
+  in 2D and 3D, without changing `linkSets` or `style`; the overlays are then not built at all;
 - `activeArrangement` only marks the arrangement in the ribbon; the placements are the view's own
   `imageInstances[].placement`. A producer that wants a view to open in an arrangement writes those placements
   into the view.

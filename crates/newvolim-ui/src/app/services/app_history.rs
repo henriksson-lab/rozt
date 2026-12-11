@@ -27,6 +27,8 @@ pub(in crate::app) enum HistoryFeature {
     PlacementGroup { members: Vec<(String, String)> },
     /// Displacement field (and placement) of one image instance.
     Deformation { instance_id: String },
+    /// An attached fitting's overlays were shown (`shown`) or hidden; undo flips them back.
+    FittingOverlays { fitting: String, shown: bool },
 }
 
 impl HistoryFeature {
