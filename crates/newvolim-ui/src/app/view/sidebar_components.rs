@@ -249,6 +249,8 @@ pub(in crate::app) fn LayerCard(
                 <details class="card-menu layer-info-menu">
                     <summary aria-label="Image layer actions and information" title="Image layer actions and information">"…"</summary>
                     <div class="card-menu-popover layer-info-popover">
+                        <button class="plain-button" title="Centre all 2D views and the 3D view on this image"
+                            on:click=move |ev| { close_card_menu(&ev); crate::app::features::layer_pose::go_to_layer(session, layer_id); }>"Go to"</button>
                         <button class="plain-button" disabled=!can_move_up title="Composite this image before the one above it"
                             on:click=move |ev| { close_card_menu(&ev); session.move_image_layer(layer_id, -1); }>"Draw earlier (below)"</button>
                         <button class="plain-button" disabled=!can_move_down title="Composite this image after the one below it"

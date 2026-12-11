@@ -339,6 +339,148 @@ pub(in crate::app) fn world_to_voxel(session: Session, world: [f64; 3]) -> Optio
     Some(reference_layer(session)?.transform.world_to_voxel(world))
 }
 
+/// "Go to" an image: centre every 2D pane and the 3D view on the centre of the image's bounds after
+/// its placement, moving the crosshair there (as far as the reference image reaches) and zooming
+/// out only where the image would not fit. Navigation, like a pan, is not an undo step.
+///
+/// The bounds are those of the chunks the image holds on disk when the server knows them (a
+/// sparse image padded to a common grid is mostly empty), else of its whole voxel grid.
+pub(in crate::app) fn go_to_layer(session: Session, layer_id: u64) {
+    let workspace = session.resources.workspace();
+    let Some(layer) = workspace.layers.with_untracked(|layers| layers.iter().find(|l| l.layer_id == layer_id).cloned()) else {
+        return;
+    };
+    let Some(reference) = reference_layer(session) else { return };
+    let shape_zyx = layer.storage.as_ref().map(|s| s.level0_shape_zyx).unwrap_or([1; 3]);
+    let grid = crate::navigation::image_bounds_in_reference(
+        layer.transform,
+        [shape_zyx[2] as u32, shape_zyx[1] as u32, shape_zyx[0] as u32],
+        reference.transform,
+    );
+    let origin = session.identity.origin().get_untracked();
+    let dataset = session.identity.dataset().get_untracked();
+    let timepoint = workspace.timepoint.get_untracked();
+    let windows = workspace.slice_windows.get_untracked();
+    let layers = workspace.layers.get_untracked();
+    leptos::task::spawn_local(async move {
+        let occupied = match dataset {
+            Some(dataset) => occupied_bounds(&origin, &dataset, &layer, &layers, &reference, timepoint, &windows).await,
+            None => None,
+        };
+        apply_go_to(session, &layer, occupied.unwrap_or(grid), occupied.is_some());
+    });
+}
+
+/// Bounds (reference voxels) of the chunks `layer` holds on disk, from a source plan of that layer
+/// alone at a coarse level (at most level 2).
+async fn occupied_bounds(
+    origin: &str,
+    dataset: &str,
+    layer: &LayerChannelSummary,
+    session_layers: &[LayerChannelSummary],
+    reference: &LayerChannelSummary,
+    timepoint: u32,
+    windows: &std::collections::HashMap<(u64, u32), [f64; 2]>,
+) -> Option<[[f64; 3]; 2]> {
+    // The server plans the view's whole layer set (it checks the authorities against the recipe's
+    // visible layers): show this layer alone.
+    let all: Vec<LayerChannelSummary> = session_layers
+        .iter()
+        .map(|other| LayerChannelSummary { visible: other.layer_id == layer.layer_id, ..other.clone() })
+        .collect();
+    let alone: Vec<LayerChannelSummary> = all.iter().filter(|other| other.visible).cloned().collect();
+    let level = layer.storage.as_ref().map_or(0, |s| s.levels.saturating_sub(1).min(2)) as u32;
+    let target = crate::transport::core::route_target::<newvolim_api_contracts::endpoints::PortableSourcePlan>(
+        origin,
+        &newvolim_api_contracts::endpoints::DatasetPath { dataset: dataset.to_owned() },
+        &newvolim_protocol::NoParameters {},
+    )
+    .ok()?;
+    let body = newvolim_protocol::ScenePlanRequest::new(newvolim_protocol::ScenePlanParameters {
+        authorities: crate::transport::render::layer_source_authorities(&alone, timepoint).ok()?,
+        recipe: Some(newvolim_protocol::TileDisplayRecipe::from_layers(&all, windows)),
+        width: 64,
+        height: 64,
+        timepoint: Some(timepoint),
+        orbit_x: 0,
+        orbit_y: 0,
+        zoom: 1.0,
+        orientation: None,
+        focus_xyz: None,
+        levels: Some(vec![level]),
+        excluded_channels: None,
+        isosurfaces: None,
+    })
+    .ok()?;
+    let plan: newvolim_residency::SourcePlan =
+        crate::app::services::http_client::post_route(&target, &body).await.ok()?;
+    let planned = plan.layers.iter().find(|planned| planned.layer_id == layer.layer_id)?;
+    let shape_zyx = layer.storage.as_ref()?.level0_shape_zyx;
+    let voxels = crate::navigation::occupied_voxel_box(planned, [shape_zyx[2] as u32, shape_zyx[1] as u32, shape_zyx[0] as u32])?;
+    let mapping = crate::plane_mapping::PlaneLayerMapping::new(reference.transform, planned.voxel_to_world)?;
+    Some(crate::navigation::box_bounds(voxels, |voxel| mapping.source_to_reference(voxel)))
+}
+
+fn apply_go_to(session: Session, layer: &LayerChannelSummary, bounds: [[f64; 3]; 2], occupied: bool) {
+    use crate::app::services::presentation_store::PresentationCommand;
+    use crate::dataset_workspace::DatasetCommand;
+    let workspace = session.resources.workspace();
+    let Some(shape) = workspace.voxel_shape.get_untracked() else { return };
+    let presentation = session.resources.presentation();
+    let mut camera = presentation.camera().get_untracked();
+    let Some(plan) = crate::navigation::plan_go_to(
+        bounds,
+        shape,
+        workspace.voxel_spacing.get_untracked(),
+        workspace.zoom_2d.get_untracked(),
+        camera.zoom,
+    ) else {
+        return;
+    };
+    for (plane, zoom) in plan.zoom_2d.iter() {
+        workspace.commands().dispatch(DatasetCommand::PlaneZoomChanged { plane, zoom: *zoom });
+    }
+    // The 3D view follows the crosshair while linked; an image beside the reference image is beyond
+    // the crosshair's reach, so there the 3D target is unlinked and set on its own (as a 3D pan does).
+    presentation.apply(PresentationCommand::VolumeFocusChanged(plan.volume_focus));
+    if plan.volume_focus != plan.focus {
+        presentation.apply(PresentationCommand::VolumeCenterLockChanged(false));
+    }
+    if camera.zoom != plan.volume_zoom {
+        camera.zoom = plan.volume_zoom;
+        presentation.apply(PresentationCommand::CameraChanged(camera));
+    }
+    session.set_focus(plan.focus);
+    workspace.commands().dispatch(DatasetCommand::CameraOffsetChanged(plan.camera_offset));
+    if presentation.view_mode().get_untracked().shows_volume() {
+        session.request_interactive_volume();
+    }
+    // Browser tests read back what the viewers now show (window.__roztGoTo).
+    if let Some(window) = web_sys::window().filter(|window| {
+        js_sys::Reflect::get(window, &"__roztTestHooks".into()).ok().is_some_and(|value| value.is_truthy())
+    }) {
+        use newvolim_protocol::OrthogonalPlane as P;
+        let report = serde_json::json!({
+            "instance": layer.instance_id,
+            "bounds": bounds,
+            "occupied": occupied,
+            "shape": shape,
+            "focus": workspace.focus.get_untracked(),
+            "cameras": {
+                "xy": workspace.pane_camera_untracked(P::Xy),
+                "xz": workspace.pane_camera_untracked(P::Xz),
+                "yz": workspace.pane_camera_untracked(P::Yz),
+            },
+            "zoom2d": workspace.zoom_2d.get_untracked(),
+            "volumeFocus": session.render_lifecycle.effective_focus(),
+            "volumeZoom": presentation.camera().get_untracked().zoom,
+        });
+        if let Ok(value) = js_sys::JSON::parse(&report.to_string()) {
+            let _ = js_sys::Reflect::set(&window, &"__roztGoTo".into(), &value);
+        }
+    }
+}
+
 /// Centre of a layer's image domain in scene world.
 pub(in crate::app) fn layer_centre(layer: &LayerChannelSummary) -> [f64; 3] {
     let shape = layer
