@@ -169,6 +169,7 @@ pub(crate) fn build_incremental_registry(
         PlateCatalog,
         Vec<PathBuf>,
         Vec<String>,
+        Vec<(PathBuf, String)>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -189,6 +190,7 @@ pub(crate) fn build_incremental_registry(
     let mut discovered_image_paths = HashSet::new();
     let mut source_results = Vec::new();
     let mut partial_errors = Vec::new();
+    let mut unreadable = Vec::new();
     for source in &config.sources {
         if source.root.is_none() {
             continue;
@@ -201,6 +203,7 @@ pub(crate) fn build_incremental_registry(
             }
         };
         discovered_image_paths.extend(discovered.datasets.iter().cloned());
+        unreadable.extend(discovered.unreadable.iter().cloned());
         source_results.push((source, discovered));
     }
     for (source, discovered) in &source_results {
@@ -302,7 +305,9 @@ pub(crate) fn build_incremental_registry(
     plates.dedup_by(|left, right| left.directory == right.directory);
     manifests.sort_unstable();
     manifests.dedup();
-    if datasets.is_empty() {
+    // Nothing at all and nothing failed: no source is configured. (A source that failed is a partial
+    // scan, which keeps the previous generation; it used to end here with this misleading message.)
+    if datasets.is_empty() && partial_errors.is_empty() && unreadable.is_empty() {
         return Err("configure at least one --dataset or catalog source".into());
     }
     Ok((
@@ -311,6 +316,7 @@ pub(crate) fn build_incremental_registry(
         PlateCatalog { records: plates },
         manifests,
         partial_errors,
+        unreadable,
     ))
 }
 
@@ -517,7 +523,15 @@ pub(crate) fn walk_catalog_subtree(
                 continue;
             }
         }
-        let classification = NgffNodeClassifier::classify(&directory)?;
+        // A folder that cannot be read or classified is skipped on its own (the catalog keeps its
+        // previous entries below it); one private or half-written folder must not fail the source.
+        let classification = match NgffNodeClassifier::classify(&directory) {
+            Ok(classification) => classification,
+            Err(error) => {
+                discovered.unreadable.push((directory, error.to_string()));
+                continue;
+            }
+        };
         if let Some(plate) = classification.plate {
             discovered
                 .plates
@@ -542,22 +556,32 @@ pub(crate) fn walk_catalog_subtree(
             }
             NgffNodeKind::Container => {}
         }
-        let mut children = Vec::new();
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if !kind.is_dir() || kind.is_symlink() {
+        let listed = (|| -> std::io::Result<Vec<PathBuf>> {
+            let mut children = Vec::new();
+            for entry in std::fs::read_dir(&directory)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if !kind.is_dir() || kind.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name = name.as_encoded_bytes();
+                let hidden = name.first() == Some(&b'.');
+                let reserved = matches!(name, b"labels" | b"tables" | b"annotations");
+                let bulky = matches!(name, b"target" | b"node_modules") || name.ends_with(b".n5");
+                if !hidden && !bulky && (!classification.ome_container || !reserved) {
+                    children.push(entry.path());
+                }
+            }
+            Ok(children)
+        })();
+        let mut children = match listed {
+            Ok(children) => children,
+            Err(error) => {
+                discovered.unreadable.push((directory, error.to_string()));
                 continue;
             }
-            let name = entry.file_name();
-            let name = name.as_encoded_bytes();
-            let hidden = name.first() == Some(&b'.');
-            let reserved = matches!(name, b"labels" | b"tables" | b"annotations");
-            let bulky = matches!(name, b"target" | b"node_modules") || name.ends_with(b".n5");
-            if !hidden && !bulky && (!classification.ome_container || !reserved) {
-                children.push(entry.path());
-            }
-        }
+        };
         children.sort_unstable();
         pending.extend(children.into_iter().rev());
     }
@@ -618,7 +642,13 @@ pub(crate) fn discover_catalog_source(
     }
     children.sort_unstable();
     for child in children {
-        let signature = crate::catalog::index::PathSignature::read(&child)?;
+        let signature = match crate::catalog::index::PathSignature::read(&child) {
+            Ok(signature) => signature,
+            Err(error) => {
+                result.unreadable.push((child, error.to_string()));
+                continue;
+            }
+        };
         let cached = (!full_audit)
             .then(|| index.load_subtree(&source.id, &child, &signature))
             .transpose()?
@@ -627,7 +657,11 @@ pub(crate) fn discover_catalog_source(
             cached
         } else {
             let subtree = walk_catalog_subtree(&child, source)?;
-            index.save_subtree(&source.id, &child, &signature, &subtree)?;
+            // A subtree with unreadable folders is walked again next time (their permissions may be
+            // fixed without the child's signature changing).
+            if subtree.unreadable.is_empty() {
+                index.save_subtree(&source.id, &child, &signature, &subtree)?;
+            }
             subtree
         };
         result.append(subtree);

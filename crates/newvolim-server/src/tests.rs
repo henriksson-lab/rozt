@@ -452,7 +452,7 @@ fn discover_test_registry(
         policy,
         ..Default::default()
     };
-    let (datasets, overlays, plates, _, partial_errors) =
+    let (datasets, overlays, plates, _, partial_errors, _) =
         build_incremental_registry(&config, true).unwrap();
     assert!(partial_errors.is_empty());
     (datasets, overlays, plates)
@@ -2762,12 +2762,81 @@ fn failed_catalog_source_is_surfaced_as_a_partial_scan() {
         policy,
         ..Default::default()
     };
-    let (datasets, _, _, _, partial_errors) = build_incremental_registry(&config, true).unwrap();
+    let (datasets, _, _, _, partial_errors, _) = build_incremental_registry(&config, true).unwrap();
     assert!(datasets.contains_key("fallback"));
     assert_eq!(partial_errors.len(), 1);
     assert!(partial_errors[0].contains("Offline source"));
     assert!(!crate::catalog::lifecycle::scan::catalog_candidate_is_installable(&partial_errors));
     assert!(crate::catalog::lifecycle::scan::catalog_candidate_is_installable(&[]));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_folder_is_skipped_without_failing_its_source() {
+    // Another user's private folder (mode 0700, not ours) inside a catalog source made every rescan of
+    // the whole source fail ("configure at least one --dataset or catalog source").
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let image = |path: &std::path::Path| {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join(".zattrs"), r#"{"multiscales":[{"datasets":[{"path":"0"}]}]}"#).unwrap();
+    };
+    image(&root_path.join("lab/new_layer.ome.zarr"));
+    image(&root_path.join("other/kept.ome.zarr"));
+    let private = root_path.join("other/private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&private).is_ok() {
+        // Running as root: permissions are not enforced, nothing to test.
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let config = RegistryConfig {
+        sources: vec![CatalogSourceConfig {
+            id: "teresa".into(),
+            display_name: "Teresa".into(),
+            root: Some(root_path.clone()),
+            writable: false,
+        }],
+        policy: LocalSourcePolicy::new([root_path.clone()]).unwrap(),
+        ..Default::default()
+    };
+    let result = build_incremental_registry(&config, true);
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (datasets, _, _, _, partial_errors, unreadable) = result.unwrap();
+    assert!(partial_errors.is_empty(), "{partial_errors:?}");
+    assert_eq!(datasets.len(), 2, "both readable images are catalogued: {datasets:?}");
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(unreadable[0].0, private);
+    // Entries the catalog had below the unreadable folder are kept; others are not resurrected.
+    let mut current = datasets.clone();
+    let previous = std::collections::HashMap::from([
+        ("hidden".to_owned(), private.join("old.ome.zarr")),
+        ("deleted".to_owned(), root_path.join("lab/gone.ome.zarr")),
+    ]);
+    crate::catalog::lifecycle::scan::retain_unreadable_entries(&mut current, &previous, &unreadable);
+    assert!(current.contains_key("hidden"));
+    assert!(!current.contains_key("deleted"));
+    assert!(crate::catalog::lifecycle::scan::unreadable_note(&unreadable).contains("other/private"));
+}
+
+#[test]
+fn a_source_that_fails_entirely_is_a_partial_scan_not_a_configuration_error() {
+    let root = tempfile::tempdir().unwrap();
+    let config = RegistryConfig {
+        sources: vec![CatalogSourceConfig {
+            id: "offline".into(),
+            display_name: "Offline".into(),
+            root: Some(root.path().join("missing")),
+            writable: false,
+        }],
+        policy: LocalSourcePolicy::new([root.path().to_owned()]).unwrap(),
+        ..Default::default()
+    };
+    let (datasets, _, _, _, partial_errors, _) = build_incremental_registry(&config, true).unwrap();
+    assert!(datasets.is_empty());
+    assert_eq!(partial_errors.len(), 1);
 }
 
 #[cfg(unix)]

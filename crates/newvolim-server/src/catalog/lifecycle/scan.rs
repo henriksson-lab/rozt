@@ -63,6 +63,36 @@ pub(crate) fn catalog_candidate_is_installable(partial_errors: &[String]) -> boo
     partial_errors.is_empty()
 }
 
+/// Keep the `previous` entries whose roots lie below an unreadable folder and are not in `current`.
+pub(crate) fn retain_unreadable_entries(
+    current: &mut HashMap<String, PathBuf>,
+    previous: &HashMap<String, PathBuf>,
+    unreadable: &[(PathBuf, String)],
+) {
+    for (name, root) in previous {
+        if !current.contains_key(name) && unreadable.iter().any(|(folder, _)| root.starts_with(folder)) {
+            current.insert(name.clone(), root.clone());
+        }
+    }
+}
+
+/// Scan status note for skipped folders (the scan itself completed).
+pub(crate) fn unreadable_note(unreadable: &[(PathBuf, String)]) -> String {
+    let listed = unreadable
+        .iter()
+        .take(5)
+        .map(|(folder, error)| format!("{} ({error})", folder.display()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let more = unreadable.len().saturating_sub(5);
+    format!(
+        "skipped {} unreadable folder{}, keeping their previous catalog entries: {listed}{}",
+        unreadable.len(),
+        if unreadable.len() == 1 { "" } else { "s" },
+        if more > 0 { format!("; and {more} more") } else { String::new() }
+    )
+}
+
 pub(crate) fn mark_catalog_scan_failed(state: &CatalogContext, message: String) {
     if let Ok(mut status) = state.catalog_scan.status.write() {
         let now = unix_now_ms();
@@ -95,7 +125,7 @@ pub(crate) async fn rescan_datasets_impl(
         }
         let scan_state = &task_state;
         let config = &scan_state.registry_config;
-        let (datasets, overlays, plate_catalog, manifests, partial_errors) =
+        let (mut datasets, mut overlays, plate_catalog, manifests, partial_errors, unreadable) =
             build_incremental_registry(config, full_audit).map_err(|error| {
                 CatalogCommandError::new(CatalogCommandErrorKind::Internal, error.to_string())
             })?;
@@ -127,6 +157,13 @@ pub(crate) async fn rescan_datasets_impl(
                 )
             })? = partial.clone();
             return Ok(partial);
+        }
+        // Folders that could not be read this time keep the entries the catalog had below them: a
+        // private or half-written folder is not evidence that its datasets were deleted.
+        if !unreadable.is_empty() {
+            let previous = scan_state.snapshot()?;
+            retain_unreadable_entries(&mut datasets, &previous.datasets, &unreadable);
+            retain_unreadable_entries(&mut overlays, &previous.overlays, &unreadable);
         }
         let collections = config
             .collections
@@ -240,10 +277,11 @@ pub(crate) async fn rescan_datasets_impl(
         completed.datasets = dataset_count as u64;
         completed.metadata_reused = metadata_reused as u64;
         completed.metadata_loaded = metadata_loaded as u64;
-        completed.error = None;
+        completed.error = (!unreadable.is_empty()).then(|| unreadable_note(&unreadable));
         match mode {
             CatalogScanMode::FullAudit => {
-                completed.authoritative = true;
+                // A full audit that had to skip folders did not see everything.
+                completed.authoritative = unreadable.is_empty();
                 completed.last_full_audit_ms = Some(now);
                 completed.next_full_audit_due_ms = Some(now.saturating_add(24 * 60 * 60 * 1_000));
             }

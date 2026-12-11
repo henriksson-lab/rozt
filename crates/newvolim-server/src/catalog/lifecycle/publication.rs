@@ -162,6 +162,9 @@ pub(crate) async fn publish_catalog_path_transaction(
         let discovered = walk_catalog_subtree(&root, &source).map_err(|error| {
             CatalogCommandError::new(CatalogCommandErrorKind::Internal, error.to_string())
         })?;
+        if let Some((_, error)) = discovered.unreadable.iter().find(|(path, _)| path == &root) {
+            return Err(CatalogCommandError::new(CatalogCommandErrorKind::Internal, error.clone()));
+        }
         let declared = discovered
             .datasets
             .iter()

@@ -34,6 +34,10 @@ pub(crate) struct LiveCatalogSnapshot {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct UnifiedCatalogDiscovery {
     pub(crate) datasets: Vec<PathBuf>,
+    /// Folders below a source root that could not be read (e.g. another user's private folder), with
+    /// the reason. They are skipped; the catalog keeps its previous entries below them.
+    #[serde(default)]
+    pub(crate) unreadable: Vec<(PathBuf, String)>,
     pub(crate) overlays: Vec<DiscoveredOverlay>,
     pub(crate) plates: Vec<PlateRecord>,
     pub(crate) collection_manifests: Vec<PathBuf>,
@@ -42,6 +46,7 @@ pub(crate) struct UnifiedCatalogDiscovery {
 impl UnifiedCatalogDiscovery {
     pub(crate) fn append(&mut self, mut other: Self) {
         self.datasets.append(&mut other.datasets);
+        self.unreadable.append(&mut other.unreadable);
         self.overlays.append(&mut other.overlays);
         self.plates.append(&mut other.plates);
         self.collection_manifests
@@ -51,6 +56,8 @@ impl UnifiedCatalogDiscovery {
     pub(crate) fn sort(&mut self) {
         self.datasets.sort_unstable();
         self.datasets.dedup();
+        self.unreadable.sort_unstable();
+        self.unreadable.dedup_by(|a, b| a.0 == b.0);
         self.overlays.sort_unstable_by(|a, b| a.root.cmp(&b.root));
         self.overlays.dedup_by(|a, b| a.root == b.root);
         self.plates
