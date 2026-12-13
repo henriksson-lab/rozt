@@ -154,6 +154,7 @@ impl SceneContextController {
         let layers = session.resources.workspace().layers.get_untracked();
         let Some(reference) = layers.iter().find(|layer| layer.instance_id == "primary" || layer.layer_id == 0).or_else(|| layers.first()) else { return; };
         let world = reference.transform.voxel_to_world(voxel);
+        let axes = crate::app::features::layer_pose::plane_world_axes(session, plane, voxel);
         // Domain picking above uses voxel-edge coordinates. Clipboard coordinates use the
         // calibrated slice sample centre, matching the pane's slice-position readout.
         let mut voxel_xyz = voxel;
@@ -176,6 +177,7 @@ impl SceneContextController {
             focus_xyz: None,
             image_volume_visible: false,
             plane_world_xyz: Some(world),
+            plane_world_axes: axes,
             excluded_instances: pick_excluded_instances(session),
         };
         self.menu.set(Some(SceneContextMenu {
@@ -244,6 +246,7 @@ impl SceneContextController {
                 .image_volume_visible()
                 .get_untracked(),
             plane_world_xyz: None,
+            plane_world_axes: None,
             excluded_instances: pick_excluded_instances(session),
         };
         self.menu.set(Some(SceneContextMenu {

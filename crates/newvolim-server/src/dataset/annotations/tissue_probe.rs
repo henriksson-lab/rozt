@@ -79,6 +79,15 @@ impl<'a> TissueProbe<'a> {
         self.scale.iter().copied().fold(f64::INFINITY, f64::min).max(1.0)
     }
 
+    /// Whether a level-0 voxel-edge point lies inside the probed volume or within `margin`
+    /// level-0 voxels of it.
+    pub(super) fn reaches(&self, level0: [f64; 3], margin: f64) -> bool {
+        (0..3).all(|d| {
+            let extent = self.shape[d] as f64 * self.scale[d];
+            level0[d] >= -margin && level0[d] <= extent + margin
+        })
+    }
+
     /// Tissue at a level-0 voxel index (voxel-edge coordinates: index = floor).
     pub(super) fn tissue_at_edge_coordinate(
         &mut self,

@@ -223,11 +223,12 @@ impl Selection {
         let Some(world) = crate::app::features::layer_pose::voxel_to_world(session, voxel) else {
             return;
         };
+        let axes = crate::app::features::layer_pose::plane_world_axes(session, plane, voxel);
         self.click_generation.update_value(|g| *g = g.wrapping_add(1));
         let generation = self.click_generation.get_value();
         let requests = self.click_requests;
         spawn_local(async move {
-            let hits = pick_plane_layers(session, requests, generation, world).await;
+            let hits = pick_plane_layers(session, requests, generation, world, axes).await;
             if self.click_generation.get_value() != generation {
                 return;
             }
@@ -295,6 +296,7 @@ impl Selection {
             )),
             image_volume_visible: session.resources.presentation().image_volume_visible().get_untracked(),
             plane_world_xyz: None,
+            plane_world_axes: None,
             excluded_instances: crate::app::application::session::scene_context_controller::pick_excluded_instances(session),
         };
         let requests = self.click_requests;
@@ -363,7 +365,8 @@ impl Selection {
                 let Some(world) = crate::app::features::layer_pose::voxel_to_world(session, voxel) else {
                     return;
                 };
-                let hits = pick_plane_layers(session, requests, generation, world).await;
+                let axes = crate::app::features::layer_pose::plane_world_axes(session, plane, voxel);
+                let hits = pick_plane_layers(session, requests, generation, world, axes).await;
                 if self.hover_generation.get_value() != generation {
                     return;
                 }
@@ -421,6 +424,7 @@ async fn pick_plane_layers(
     requests: RequestAuthority<u64>,
     generation: u64,
     world: [f64; 3],
+    axes: Option<[[f64; 3]; 2]>,
 ) -> Option<Vec<SceneObjectHit>> {
     let identity = session.workspace_requests.identity()?;
     let ticket = requests.issue(generation).ok()?;
@@ -432,6 +436,7 @@ async fn pick_plane_layers(
         focus_xyz: None,
         image_volume_visible: false,
         plane_world_xyz: Some(world),
+        plane_world_axes: axes,
         excluded_instances: crate::app::application::session::scene_context_controller::pick_excluded_instances(session),
     };
     let target = crate::transport::core::route_target::<endpoints::SceneObjectsPick>(

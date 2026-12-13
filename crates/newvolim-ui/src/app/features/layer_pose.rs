@@ -334,6 +334,24 @@ pub(in crate::app) fn voxel_to_world(session: Session, voxel: [f64; 3]) -> Optio
     Some(reference_layer(session)?.transform.voxel_to_world(voxel))
 }
 
+/// World displacement of one reference voxel along a pane's horizontal and vertical axes at
+/// `voxel`, so the server can search the displayed plane around a 2D pick.
+pub(in crate::app) fn plane_world_axes(
+    session: Session,
+    plane: newvolim_protocol::OrthogonalPlane,
+    voxel: [f64; 3],
+) -> Option<[[f64; 3]; 2]> {
+    let transform = reference_layer(session)?.transform;
+    let origin = transform.voxel_to_world(voxel);
+    let (h, v, _) = plane.axes();
+    Some([h, v].map(|axis| {
+        let mut step = voxel;
+        step[axis] += 1.0;
+        let end = transform.voxel_to_world(step);
+        std::array::from_fn(|d| end[d] - origin[d])
+    }))
+}
+
 /// Scene world to reference voxel coordinates.
 pub(in crate::app) fn world_to_voxel(session: Session, world: [f64; 3]) -> Option<[f64; 3]> {
     Some(reference_layer(session)?.transform.world_to_voxel(world))

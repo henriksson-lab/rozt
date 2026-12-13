@@ -509,6 +509,45 @@ fn start_encoder(
     })
 }
 
+/// The captured scene state of one session image layer: by instance key, else by position.
+fn captured_image_layer<'a>(
+    scene: &'a newvolim_protocol::SceneSnapshot,
+    layer: &newvolim_protocol::LayerChannelSummary,
+    layer_index: usize,
+) -> Option<&'a newvolim_protocol::MovieLayerState> {
+    let instance_key = format!("image:{}", layer.instance_id);
+    let mut images = scene
+        .layers
+        .iter()
+        .filter(|value| value.kind == newvolim_protocol::MovieLayerKind::Image);
+    images
+        .clone()
+        .find(|l| l.stable_key == instance_key)
+        .or_else(|| images.nth(layer_index))
+}
+
+/// The captured scene state of one channel of a session image layer (`layer_index` is its
+/// position in `session.layer_channels()`), matched the way [`apply_scene`] applies it.
+pub(crate) fn captured_channel<'a>(
+    scene: &'a newvolim_protocol::SceneSnapshot,
+    layer: &newvolim_protocol::LayerChannelSummary,
+    layer_index: usize,
+    channel: &newvolim_protocol::ChannelSummary,
+) -> Option<&'a newvolim_protocol::MovieChannelState> {
+    let instance_key = format!("image:{}", layer.instance_id);
+    let source = captured_image_layer(scene, layer, layer_index)
+        .and_then(|value| value.source_dataset.as_deref());
+    scene.channels.iter().find(|value| {
+        source.is_none_or(|source| source == value.dataset_id)
+            && (value.layer_key == instance_key
+                || !scene.channels.iter().any(|c| c.layer_key == instance_key))
+            && match (&value.channel_name, &channel.label) {
+                (Some(left), Some(right)) => left == right,
+                _ => value.source_index_fallback == channel.source_index,
+            }
+    })
+}
+
 pub(crate) fn apply_scene(
     session: &mut LocalSession,
     scene: &newvolim_protocol::SceneSnapshot,
@@ -523,36 +562,18 @@ pub(crate) fn apply_scene(
     if layers.is_empty() {
         return Err("movie session has no image layer".into());
     }
-    let captured_layers = scene
-        .layers
-        .iter()
-        .filter(|value| value.kind == newvolim_protocol::MovieLayerKind::Image)
-        .collect::<Vec<_>>();
     for (layer_index, layer) in layers.iter().enumerate() {
-        let instance_key = format!("image:{}", layer.instance_id);
-        let captured_layer = captured_layers
-            .iter()
-            .copied()
-            .find(|l| l.stable_key == instance_key)
-            .or_else(|| captured_layers.get(layer_index).copied());
+        let captured_layer = captured_image_layer(scene, layer, layer_index);
         session
             .set_layer_visible(
                 LayerId(layer.layer_id),
                 captured_layer.is_none_or(|value| value.visible),
             )
             .map_err(|error| error.to_string())?;
-        let source = captured_layer.and_then(|value| value.source_dataset.as_deref());
         for channel in &layer.channels {
-            let captured = scene.channels.iter().find(|value| {
-                source.is_none_or(|source| source == value.dataset_id)
-                    && (value.layer_key == instance_key
-                        || !scene.channels.iter().any(|c| c.layer_key == instance_key))
-                    && match (&value.channel_name, &channel.label) {
-                        (Some(left), Some(right)) => left == right,
-                        _ => value.source_index_fallback == channel.source_index,
-                    }
-            });
-            let Some(captured) = captured else { continue };
+            let Some(captured) = captured_channel(scene, layer, layer_index, channel) else {
+                continue;
+            };
             session
                 .set_channel_state(
                     LayerId(layer.layer_id),

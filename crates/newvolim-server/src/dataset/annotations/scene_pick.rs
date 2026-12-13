@@ -31,8 +31,145 @@ fn channel_label(name: &str, channel: &newvolim_portable::session::ChannelSummar
     )
 }
 
-/// 2D pick: image channels drawn on the plane (visible layer, enabled channel with opacity)
-/// whose placed volume holds tissue at the clicked point.
+/// 2D pick, in probe voxels: displayed signal this close to the click on the plane counts,
+/// so a click just beside a thin edge or a small blob still finds its image.
+const PLANE_NEAR_STEPS: f64 = 2.0;
+/// 2D pick, in probe voxels: how far to look on the plane for tissue surrounding the click.
+/// Vessel lumens and ducts are dark (often exactly zero after masking), so a click inside one
+/// finds the image only by the tissue around it.
+const PLANE_ENCLOSURE_STEPS: usize = 64;
+/// In-plane directions searched around a 2D pick.
+const PLANE_DIRECTIONS: usize = 16;
+/// Directions that must meet tissue for the click to count as enclosed. A few may stay open:
+/// a vessel cut lengthwise or a notch at the tissue border is not closed on every side.
+const PLANE_ENCLOSED_DIRECTIONS: usize = 12;
+
+/// How a 2D pick met an image channel, best first. Only the best kind found is reported, so a
+/// click on one image's tissue does not also list a neighbour whose tissue merely surrounds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PlaneContact {
+    /// Displayed signal at the clicked point.
+    AtPoint,
+    /// Displayed signal within [`PLANE_NEAR_STEPS`] on the plane.
+    Near,
+    /// The point lies in a dark hole that the image's tissue surrounds on the plane.
+    Enclosed,
+}
+
+/// Placed level-0 voxel-edge coordinate of a world point, following the layer's B-spline
+/// displacement when it has one (the same pull-back the 2D renderer draws; see `plane_warp`).
+fn layer_voxel(
+    transform: newvolim_scene::LayerTransform,
+    deformation: Option<&newvolim_protocol::BSplineDisplacementV1>,
+    world: [f64; 3],
+) -> [f64; 3] {
+    let Some(field) = deformation else {
+        return transform.world_to_voxel(world);
+    };
+    let Ok(axes) = field.field_axes() else {
+        return transform.world_to_voxel(world);
+    };
+    let local = transform.placement.inverse_point(world);
+    let half: [f64; 3] = transform.scale.map(|value| value * 0.5);
+    let mut physical: [f64; 3] = std::array::from_fn(|d| local[d] - half[d]);
+    let at: [f64; 3] =
+        std::array::from_fn(|d| axes.get(d).map_or(0.0, |axis| physical[*axis]));
+    let displacement = field.displacement3(at);
+    for (component, axis) in axes.iter().enumerate() {
+        physical[*axis] += displacement[component];
+    }
+    std::array::from_fn(|d| (physical[d] + half[d] - transform.translation[d]) / transform.scale[d])
+}
+
+/// Unit in-plane directions spanned by the pane's two world axes.
+fn plane_directions(axes: [[f64; 3]; 2]) -> Option<Vec<[f64; 3]>> {
+    let norm = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let a = axes[0];
+    let length_a = norm(a);
+    if !(length_a > 0.0) || !length_a.is_finite() {
+        return None;
+    }
+    let a: [f64; 3] = a.map(|x| x / length_a);
+    // Orthogonalise the vertical axis against the horizontal one.
+    let dot: f64 = (0..3).map(|d| axes[1][d] * a[d]).sum();
+    let b: [f64; 3] = std::array::from_fn(|d| axes[1][d] - dot * a[d]);
+    let length_b = norm(b);
+    if !(length_b > 0.0) || !length_b.is_finite() {
+        return None;
+    }
+    let b: [f64; 3] = b.map(|x| x / length_b);
+    Some(
+        (0..PLANE_DIRECTIONS)
+            .map(|k| {
+                let angle = std::f64::consts::TAU * k as f64 / PLANE_DIRECTIONS as f64;
+                std::array::from_fn(|d| angle.cos() * a[d] + angle.sin() * b[d])
+            })
+            .collect(),
+    )
+}
+
+/// Polarity-free contact of one channel with a 2D pick: signal at the point, near it, or
+/// tissue around a dark hole containing it. `None` when the channel shows nothing there.
+fn plane_contact(
+    probe: &mut super::tissue_probe::TissueProbe<'_>,
+    transform: newvolim_scene::LayerTransform,
+    deformation: Option<&newvolim_protocol::BSplineDisplacementV1>,
+    world: [f64; 3],
+    directions: Option<&[[f64; 3]]>,
+) -> Result<Option<PlaneContact>, AnnotationError> {
+    let local = layer_voxel(transform, deformation, world);
+    if probe.tissue_at_edge_coordinate(local)? {
+        return Ok(Some(PlaneContact::AtPoint));
+    }
+    let Some(directions) = directions else {
+        return Ok(None);
+    };
+    // One probe voxel in world units (smallest physical voxel edge times the level factor).
+    let voxel_um = transform
+        .scale
+        .iter()
+        .copied()
+        .map(f64::abs)
+        .fold(f64::INFINITY, f64::min);
+    let step = probe.level0_step() * voxel_um;
+    if !(step > 0.0) || !step.is_finite() {
+        return Ok(None);
+    }
+    if !probe.reaches(local, probe.level0_step() * PLANE_ENCLOSURE_STEPS as f64) {
+        return Ok(None);
+    }
+    let mut tissue_at = |direction: &[f64; 3], distance: f64| {
+        let point: [f64; 3] = std::array::from_fn(|d| world[d] + direction[d] * distance * step);
+        probe.tissue_at_edge_coordinate(layer_voxel(transform, deformation, point))
+    };
+    // Edge tolerance: half steps out to PLANE_NEAR_STEPS in every direction.
+    let near_samples = (PLANE_NEAR_STEPS * 2.0) as usize;
+    for i in 1..=near_samples {
+        for direction in directions {
+            if tissue_at(direction, i as f64 * 0.5)? {
+                return Ok(Some(PlaneContact::Near));
+            }
+        }
+    }
+    // Enclosure: whole steps further out; stop once too many directions stay open.
+    let mut enclosed = 0;
+    for (index, direction) in directions.iter().enumerate() {
+        for i in (PLANE_NEAR_STEPS as usize + 1)..=PLANE_ENCLOSURE_STEPS {
+            if tissue_at(direction, i as f64)? {
+                enclosed += 1;
+                break;
+            }
+        }
+        let remaining = directions.len() - index - 1;
+        if enclosed + remaining < PLANE_ENCLOSED_DIRECTIONS {
+            return Ok(None);
+        }
+    }
+    Ok((enclosed >= PLANE_ENCLOSED_DIRECTIONS).then_some(PlaneContact::Enclosed))
+}
+
+/// 2D pick: image channels drawn on the plane (visible layer, channel shown in 2D with
+/// opacity) whose placed volume shows tissue at, beside or around the clicked point.
 fn pick_plane(
     mut session: LocalSession,
     request: SceneObjectPickRequest,
@@ -40,36 +177,62 @@ fn pick_plane(
 ) -> Result<SceneObjectPickResponse, AnnotationError> {
     crate::movie_job::apply_scene(&mut session, &request.scene)
         .map_err(AnnotationError::bad_request)?;
-    let mut hits = Vec::new();
-    for image in session
-        .layer_channels()
-        .into_iter()
-        .filter(|l| l.visible && !request.excluded_instances.contains(&l.instance_id))
-    {
+    let directions = request.plane_world_axes.and_then(plane_directions);
+    let mut found = Vec::new();
+    for (layer_index, image) in session.layer_channels().into_iter().enumerate() {
+        if !image.visible || request.excluded_instances.contains(&image.instance_id) {
+            continue;
+        }
         let transform: newvolim_scene::LayerTransform =
             super::binding::scene_layer_transform(image.transform);
-        let local = transform.world_to_voxel(world);
-        for channel in image.channels.iter().filter(|c| c.enabled && c.opacity > 0.) {
+        let deformation = image
+            .deformation
+            .as_ref()
+            .filter(|value| value.displaces())
+            .map(|value| &value.field);
+        for channel in &image.channels {
+            // The 2D panes draw a channel by its slice state; hiding it only in 3D (which
+            // `apply_scene` folds into the session's channel switch) must not hide it here.
+            let captured =
+                crate::movie_job::captured_channel(&request.scene, &image, layer_index, channel);
+            let (shown, threshold) = match captured {
+                Some(state) => (state.enabled && state.opacity > 0., f64::from(state.window[0])),
+                None => (channel.enabled && channel.opacity > 0., channel.window_start),
+            };
+            if !shown {
+                continue;
+            }
             let mut probe = super::tissue_probe::TissueProbe::new(
                 &session,
                 newvolim_scene::LayerId(image.layer_id),
                 channel.source_index,
                 PLANE_PROBE_MAX_AXIS,
-                channel.window_start,
+                threshold,
             )?;
-            if probe.tissue_at_edge_coordinate(local)? {
-                hits.push(SceneObjectHit {
-                    target: SceneObjectTarget::ImageChannel {
-                        layer_id: image.layer_id,
-                        channel: channel.source_index,
+            if let Some(contact) =
+                plane_contact(&mut probe, transform, deformation, world, directions.as_deref())?
+            {
+                found.push((
+                    contact,
+                    SceneObjectHit {
+                        target: SceneObjectTarget::ImageChannel {
+                            layer_id: image.layer_id,
+                            channel: channel.source_index,
+                        },
+                        label: channel_label(&image.name, channel),
+                        distance: 0.,
+                        surface_position: None,
                     },
-                    label: channel_label(&image.name, channel),
-                    distance: 0.,
-                    surface_position: None,
-                });
+                ));
             }
         }
     }
+    let best = found.iter().map(|(contact, _)| *contact).min();
+    let mut hits: Vec<_> = found
+        .into_iter()
+        .filter(|(contact, _)| Some(*contact) == best)
+        .map(|(_, hit)| hit)
+        .collect();
     hits.sort_by(|a, b| a.label.cmp(&b.label));
     Ok(SceneObjectPickResponse { hits })
 }
@@ -326,7 +489,29 @@ fn box_span(origin: [f64; 3], direction: [f64; 3], shape: [f64; 3]) -> Option<(f
 
 #[cfg(test)]
 mod tests {
-    use super::box_entry;
+    use super::{box_entry, layer_voxel, plane_directions, PLANE_DIRECTIONS};
+    #[test]
+    fn plane_directions_are_unit_and_in_plane() {
+        // An XZ pane of an anisotropic reference: one voxel is 80 um in x and 160 um in z.
+        let directions = plane_directions([[80., 0., 0.], [0., 0., 160.]]).unwrap();
+        assert_eq!(directions.len(), PLANE_DIRECTIONS);
+        for d in directions {
+            assert!((d.iter().map(|v| v * v).sum::<f64>() - 1.).abs() < 1e-12);
+            assert!(d[1].abs() < 1e-12);
+        }
+        assert!(plane_directions([[0.; 3], [0., 1., 0.]]).is_none());
+    }
+    #[test]
+    fn undeformed_layer_voxel_is_the_affine_inverse() {
+        let transform = newvolim_scene::LayerTransform {
+            scale: [80., 80., 80.],
+            translation: [-1000., 200., 0.],
+            placement: Default::default(),
+        };
+        let world = [600., 1000., 4040.];
+        assert_eq!(layer_voxel(transform, None, world), transform.world_to_voxel(world));
+        assert_eq!(layer_voxel(transform, None, world), [20., 10., 50.5]);
+    }
     #[test]
     fn volume_domain_uses_voxel_centres_and_preserves_ray_distance() {
         assert_eq!(

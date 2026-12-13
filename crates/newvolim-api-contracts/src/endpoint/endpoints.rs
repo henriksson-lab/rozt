@@ -306,6 +306,11 @@ pub struct SceneObjectPickRequest {
     /// channels are listed where they hold displayed tissue at that point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_world_xyz: Option<[f64; 3]>,
+    /// 2D pick: world displacement of one reference voxel along the pane's horizontal and
+    /// vertical axes. With it, a click on a dark lumen or just beside an edge still finds the
+    /// image whose tissue surrounds or touches the point on the displayed plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_world_axes: Option<[[f64; 3]; 2]>,
     /// Image instance IDs the viewer marked "exclude from picking"; their channels are never
     /// reported as hits, in 2D or 3D.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
