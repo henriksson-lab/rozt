@@ -16,17 +16,52 @@ from the layer at ``p + D(p)``.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
+import zlib
 from pathlib import Path
 
 import numpy as np
 
 TYPE = "bspline_displacement_v1"
-# Highest min_reader_version understood here (2: summed "levels").
-READER_VERSION = 2
+# Highest min_reader_version understood here (2: summed "levels"; 3: encoded "ctrl_um" grids).
+READER_VERSION = 3
+# Encoded ctrl_um grids: {"encoding": ..., "shape": [component, (nz,) ny, nx], "data": base64 of the
+# zlib-compressed, byte-shuffled little-endian values}. ROZT writes f64 for grids of >= 64 values.
+GRID_ENCODINGS = {"f64le_shuffle_zlib_base64": "<f8", "f32le_shuffle_zlib_base64": "<f4"}
+MAX_CONTROL_VALUES = 3 * 256 * 256
 # ROZT's fold limit for edited grids (BSPLINE_MAX_JACOBIAN_ENTRY in newvolim-protocol).
 MAX_JACOBIAN_ENTRY = 0.25
+
+
+def ctrl_array(ctrl_um):
+    """A ``ctrl_um`` value (nested lists or an encoded grid) as a float64 array."""
+    if not isinstance(ctrl_um, dict):
+        return np.asarray(ctrl_um, dtype=np.float64)
+    dtype = GRID_ENCODINGS.get(ctrl_um.get("encoding"))
+    if dtype is None:
+        raise ValueError("unsupported ctrl_um encoding %r" % ctrl_um.get("encoding"))
+    shape = [int(n) for n in ctrl_um["shape"]]
+    count = int(np.prod(shape))
+    if len(shape) not in (3, 4) or count > MAX_CONTROL_VALUES:
+        raise ValueError("bad encoded ctrl_um shape %r" % shape)
+    width = np.dtype(dtype).itemsize
+    inflater = zlib.decompressobj()
+    raw = inflater.decompress(base64.b64decode(ctrl_um["data"], validate=True), count * width)
+    if len(raw) != count * width or inflater.unconsumed_tail or not inflater.eof:
+        raise ValueError("encoded ctrl_um data does not match its shape")
+    values = np.frombuffer(raw, dtype=np.uint8).reshape(width, count).T.copy().view(dtype)
+    return values.astype(np.float64).reshape(shape)
+
+
+def encode_ctrl(ctrl, level=6):
+    """The encoded ``ctrl_um`` form of an array (lossless float64). Documents holding one need
+    ``min_reader_version`` 3."""
+    ctrl = np.ascontiguousarray(ctrl, dtype="<f8")
+    shuffled = ctrl.reshape(-1).view(np.uint8).reshape(-1, 8).T.tobytes()
+    return {"encoding": "f64le_shuffle_zlib_base64", "shape": [int(n) for n in ctrl.shape],
+            "data": base64.b64encode(zlib.compress(shuffled, level)).decode("ascii")}
 
 
 def b3(u):
@@ -90,13 +125,13 @@ class BSplineDisplacement:
             raise ValueError("unsupported knot_origin_offset")
         if int(value.get("min_reader_version", 1)) > READER_VERSION:
             raise ValueError("document needs a newer reader (min_reader_version %s)" % value["min_reader_version"])
-        ctrl = np.asarray(value["ctrl_um"], dtype=np.float64)
+        ctrl = ctrl_array(value["ctrl_um"])
         if list(ctrl.shape[1:]) != list(value["shape"]):
             raise ValueError("ctrl_um does not match shape")
         axes = value.get("axes", ["x", "y"])
         field = cls(value["origin_um"], value["spacing_um"], ctrl, axes)
         # Further grids over the same axes are summed with the base grid.
-        field.levels = [cls(level["origin_um"], level["spacing_um"], level["ctrl_um"], axes)
+        field.levels = [cls(level["origin_um"], level["spacing_um"], ctrl_array(level["ctrl_um"]), axes)
                         for level in value.get("levels", [])]
         return field
 
@@ -212,7 +247,7 @@ def add_axis(document, axis, low, high, spacing):
     `[low, high]` plus a spare knot, the grid copied to every layer, zero third component."""
     out = json.loads(json.dumps(document))
     nz = int(math.ceil((high - low) / spacing)) + 3
-    ctrl = np.asarray(document["ctrl_um"], dtype=np.float64)
+    ctrl = ctrl_array(document["ctrl_um"])
     stacked = np.repeat(ctrl[:, None], nz, axis=1)
     out["ctrl_um"] = np.concatenate([stacked, np.zeros((1,) + stacked.shape[1:])]).tolist()
     out["axes"] = list(document.get("axes", ["x", "y"])) + [axis]
@@ -244,6 +279,11 @@ def _self_test():
                                np.concatenate([np.repeat(ctrl[:, None], 6, axis=1), np.zeros((1, 6, 3, 4))]),
                                axes=("x", "y", "z"))
     assert np.allclose(deep(1875.0, 2500.0, 300.0)[:2], d) and deep(1875.0, 2500.0, 300.0)[2] == 0
+    # Encoded grids decode bit for bit; ROZT's fixture (protocol bspline tests) decodes too.
+    assert np.array_equal(ctrl_array(encode_ctrl(deep.ctrl)), deep.ctrl)
+    fixture = {"encoding": "f64le_shuffle_zlib_base64", "shape": [2, 5, 8], "data":
+               "eJxjYBgFQxA0EIAODQcgmIOF4ceHBwwPPvxgYOHgERASEZOQkpFTUFRSVlFVU9fQ1NLW0dXTNzAwNDQyMjY2MTE1NTMzN7ewsLS0srK2trGxtbWzs7d3AAJHIHByOnDgwP79+xnsIWKUAwC19DRX"}
+    assert np.array_equal(ctrl_array(fixture).ravel(), np.arange(80) * 0.5 - 3.0)
     return d
 
 

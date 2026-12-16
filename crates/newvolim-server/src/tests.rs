@@ -3738,6 +3738,88 @@ async fn page_dir_serves_the_built_page_beside_the_api() {
     assert_eq!(status, StatusCode::NOT_FOUND, "no page without --page-dir");
 }
 
+/// JSON request bodies may arrive gzip- or zstd-encoded: they are inflated before the handler
+/// parses them, the route's body limit counts decompressed bytes (a small compressed body that
+/// inflates past it is refused with 413), and unknown encodings are refused with 415.
+#[tokio::test]
+async fn compressed_json_request_bodies_are_inflated_within_the_route_limit() {
+    use std::io::Write as _;
+    let (render_queue, _receiver) = mpsc::channel(1);
+    let (jobs, auth) = test_services();
+    let state = AppState {
+        catalog: test_catalog(HashMap::new(), HashMap::new()),
+        catalog_scan: CatalogScanCoordinator::default(),
+        registry_config: RegistryConfig::default(),
+        render_queue,
+        source_chunks: crate::render::source_chunks::SourceChunkService::for_tests(),
+        blocking_work: crate::server_services::BlockingWorkLimiter::new(8).unwrap(),
+        next_session_id: Arc::new(AtomicU64::new(1)),
+        sessions: SessionStore::default(),
+        annotations: AnnotationStore::default(),
+        features: FeatureStore::default(),
+        uploads: test_uploads(),
+        jobs,
+        auth,
+        model_catalog: ModelCatalog::default(),
+        sam: None,
+        sam_masks: SamMaskStore::default(),
+        annotation_snapshots: AnnotationSnapshotStore::default(),
+        movies: MovieStore::default(),
+        views: ViewStore::default(),
+        search_status: crate::search_status::SearchStatusStore::default(),
+        fittings: crate::fittings::FittingStore::default(),
+    };
+    let app = app_router(state, Vec::new(), None);
+    let gzip = |bytes: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    let post = |uri: &'static str, encoding: Option<&'static str>, body: Vec<u8>| {
+        let app = app.clone();
+        async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(encoding) = encoding {
+                request = request.header(header::CONTENT_ENCODING, encoding);
+            }
+            let response = app.oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    // A JSON body the restore handler parses but rejects for its content (not a snapshot).
+    let restore = "/v1/datasets/cells3d/layers/restore";
+    let (plain_status, plain_body) = post(restore, None, b"{}".to_vec()).await;
+    assert!(plain_status.is_client_error(), "{plain_status} {plain_body}");
+    let (status, body) = post(restore, Some("gzip"), gzip(b"{}")).await;
+    assert_eq!((status, &body), (plain_status, &plain_body), "gzip reads like the plain body");
+    let (status, body) = post(restore, Some("zstd"), zstd::encode_all(&b"{}"[..], 3).unwrap()).await;
+    assert_eq!((status, &body), (plain_status, &plain_body), "zstd reads like the plain body");
+    let (status, _) = post(restore, Some("br"), b"{}".to_vec()).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let (status, _) = post(restore, Some("gzip"), b"not gzip".to_vec()).await;
+    assert!(status.is_client_error(), "{status}");
+
+    // Restore admits 32 MiB of decompressed JSON: 8 MiB (padding the same document) passes the
+    // limit, 40 MiB (a ~40 KB gzip body) does not.
+    let padded = |mebibytes: usize| {
+        let mut json = vec![b' '; mebibytes << 20];
+        json.extend_from_slice(b"{}");
+        gzip(&json)
+    };
+    let (status, body) = post(restore, Some("gzip"), padded(8)).await;
+    assert_eq!(status, plain_status, "within the restore limit: {body}");
+    assert!(body.contains("schemaVersion"), "the inflated body was parsed: {body}");
+    let bomb = padded(40);
+    assert!(bomb.len() < 200 << 10, "{}", bomb.len());
+    let (status, _) = post(restore, Some("gzip"), bomb).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 /// The settings route reads and writes the session's depth scale, refuses a scale outside
 /// the session's bounds without changing it, and the scale then reaches the browser plan.
 #[tokio::test]

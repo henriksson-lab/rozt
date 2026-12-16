@@ -31,8 +31,22 @@ pub const BSPLINE_MAX_CONTROL_POINTS: usize = 256 * 256;
 /// coefficient differences, whose weights sum to at most one), so `||J||_2 <= ||J||_F <= 0.5` and
 /// `x -> x + D(x)` is injective with margin. Control points outside the grid count as zero.
 pub const BSPLINE_MAX_JACOBIAN_ENTRY: f64 = 0.25;
-/// Highest `min_reader_version` this implementation renders (2: summed `levels`).
-pub const BSPLINE_READER_VERSION: u32 = 2;
+/// Highest `min_reader_version` this implementation renders (2: summed `levels`; 3: `ctrl_um`
+/// may be an encoded binary grid, see [`ControlGrid`]).
+pub const BSPLINE_READER_VERSION: u32 = 3;
+/// `min_reader_version` of a document whose only newer feature is `levels`.
+pub const BSPLINE_LEVELS_READER_VERSION: u32 = 2;
+/// `min_reader_version` of a document with an encoded `ctrl_um` grid.
+pub const BSPLINE_ENCODED_GRID_READER_VERSION: u32 = 3;
+/// `ctrl_um` encoding: little-endian f64 values in `[component][(z)][y][x]` order, byte-shuffled
+/// (all first bytes, then all second bytes, ...), zlib-compressed (RFC 1950), standard base64.
+/// Lossless; written for grids of at least [`BSPLINE_ENCODED_GRID_MIN_VALUES`] values.
+pub const BSPLINE_GRID_ENCODING_F64: &str = "f64le_shuffle_zlib_base64";
+/// As [`BSPLINE_GRID_ENCODING_F64`] with little-endian f32 values (read only; for producers that
+/// quantise).
+pub const BSPLINE_GRID_ENCODING_F32: &str = "f32le_shuffle_zlib_base64";
+/// Smaller grids stay nested JSON arrays (readable, and older readers still open the document).
+pub const BSPLINE_ENCODED_GRID_MIN_VALUES: usize = 64;
 /// Largest number of grids (base plus `levels`) in one field; renderers evaluate at most this many.
 pub const BSPLINE_MAX_GRIDS: usize = 4;
 
@@ -74,6 +88,7 @@ pub const IDENTITY_DISPLACEMENT_UM: f64 = 1e-6;
 /// component per axis. `origin_um` and `spacing_um` follow `axes`; `shape` and the nesting of
 /// `ctrl_um` list the last axis first (`[ny, nx]` / `[nz, ny, nx]`).
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(remote = "Self")]
 pub struct BSplineDisplacementV1 {
     #[serde(rename = "type")]
     pub kind: String,
@@ -98,7 +113,9 @@ pub struct BSplineDisplacementV1 {
     /// so that readers that only evaluate the base grid reject the document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub levels: Vec<BSplineLevel>,
-    /// Lowest reader version that renders this document correctly (absent: 1).
+    /// Lowest reader version that renders this document correctly (absent: 1). In memory this is
+    /// the requirement of the content (2 with `levels`); writing adds the requirement of the grid
+    /// encoding (3 when a `ctrl_um` is encoded), and reading drops it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_reader_version: Option<u32>,
     #[serde(flatten)]
@@ -116,6 +133,39 @@ pub struct BSplineLevel {
     pub ctrl_um: ControlGrid,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl BSplineDisplacementV1 {
+    /// Whether writing this document encodes at least one control grid.
+    fn writes_encoded_grid(&self) -> bool {
+        self.ctrl_um.writes_encoded() || self.levels.iter().any(|level| level.ctrl_um.writes_encoded())
+    }
+}
+
+impl Serialize for BSplineDisplacementV1 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.writes_encoded_grid()
+            && self.min_reader_version.unwrap_or(1) < BSPLINE_ENCODED_GRID_READER_VERSION
+        {
+            let mut wire = self.clone();
+            wire.min_reader_version = Some(BSPLINE_ENCODED_GRID_READER_VERSION);
+            BSplineDisplacementV1::serialize(&wire, serializer)
+        } else {
+            BSplineDisplacementV1::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BSplineDisplacementV1 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut field = BSplineDisplacementV1::deserialize(deserializer)?;
+        // Version 3 only announces the grid encoding, which is gone once decoded.
+        if field.min_reader_version == Some(BSPLINE_ENCODED_GRID_READER_VERSION) {
+            field.min_reader_version =
+                (!field.levels.is_empty()).then_some(BSPLINE_LEVELS_READER_VERSION);
+        }
+        Ok(field)
+    }
 }
 
 /// Displacement of one grid at a point along the field axes.
@@ -153,8 +203,12 @@ fn evaluate_grid(dims: usize, origin: &[f64], spacing: &[f64], ctrl: &ControlGri
 }
 
 /// Control coefficients of a 2- or 3-axis grid, stored flat as `[component][k][i][j]`
-/// (`k` along the third axis, `i` the second, `j` the first). On the wire it is the nested array
-/// `[component][i][j]` (two axes) or `[component][k][i][j]` (three axes).
+/// (`k` along the third axis, `i` the second, `j` the first). On the wire it is either the nested
+/// array `[component][i][j]` (two axes) or `[component][k][i][j]` (three axes), or (reader
+/// version 3) an encoded object
+/// `{"encoding": "f64le_shuffle_zlib_base64", "shape": [component, (k,) i, j], "data": "..."}`
+/// holding the same values in the same order (see [`BSPLINE_GRID_ENCODING_F64`]). Writers encode
+/// grids of at least [`BSPLINE_ENCODED_GRID_MIN_VALUES`] values; readers accept both forms.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ControlGrid {
     components: usize,
@@ -198,8 +252,106 @@ impl ControlGrid {
     }
 }
 
+/// The encoded wire form of a [`ControlGrid`].
+#[derive(Deserialize, Serialize)]
+struct EncodedControlGrid {
+    encoding: String,
+    /// `[component, i, j]` (two axes) or `[component, k, i, j]` (three axes).
+    shape: Vec<u64>,
+    data: String,
+}
+
+impl ControlGrid {
+    /// The nesting depth of the wire form: 4 for three components, 3 otherwise.
+    fn wire_shape(&self) -> Vec<u64> {
+        let [nx, ny, nz] = self.counts.map(|n| n as u64);
+        if self.components == 3 {
+            vec![3, nz, ny, nx]
+        } else {
+            vec![self.components as u64, ny, nx]
+        }
+    }
+
+    fn writes_encoded(&self) -> bool {
+        self.values.len() >= BSPLINE_ENCODED_GRID_MIN_VALUES
+    }
+
+    fn encode(&self) -> EncodedControlGrid {
+        use base64::Engine as _;
+        let count = self.values.len();
+        let mut shuffled = vec![0u8; count * 8];
+        for (index, value) in self.values.iter().enumerate() {
+            for (byte, b) in value.to_le_bytes().into_iter().enumerate() {
+                shuffled[byte * count + index] = b;
+            }
+        }
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&shuffled, 9);
+        EncodedControlGrid {
+            encoding: BSPLINE_GRID_ENCODING_F64.into(),
+            shape: self.wire_shape(),
+            data: base64::engine::general_purpose::STANDARD.encode(packed),
+        }
+    }
+
+    fn decode(encoded: &EncodedControlGrid) -> Result<Self, String> {
+        use base64::Engine as _;
+        let width = match encoded.encoding.as_str() {
+            BSPLINE_GRID_ENCODING_F64 => 8,
+            BSPLINE_GRID_ENCODING_F32 => 4,
+            other => return Err(format!("unsupported ctrl_um encoding {other:?}")),
+        };
+        // Bound the inflated size before inflating (no decompression bombs): at most three
+        // components of the largest admitted grid.
+        let count = encoded
+            .shape
+            .iter()
+            .try_fold(1u64, |acc, n| acc.checked_mul(*n))
+            .filter(|count| *count <= 3 * BSPLINE_MAX_CONTROL_POINTS as u64)
+            .ok_or("an encoded ctrl_um is larger than the largest admitted grid")? as usize;
+        let shape: Vec<usize> = encoded.shape.iter().map(|n| *n as usize).collect();
+        let (components, counts) = match shape[..] {
+            [c, ny, nx] => (c, [nx, ny, 1]),
+            [c, nz, ny, nx] => (c, [nx, ny, nz]),
+            _ => return Err("an encoded ctrl_um needs shape [component, (z,) y, x]".into()),
+        };
+        let packed = base64::engine::general_purpose::STANDARD
+            .decode(encoded.data.as_bytes())
+            .map_err(|error| format!("ctrl_um data is not base64: {error}"))?;
+        let shuffled = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed, count * width)
+            .map_err(|error| format!("ctrl_um data is not a zlib stream of the declared size: {error:?}"))?;
+        if shuffled.len() != count * width {
+            return Err(format!(
+                "ctrl_um data holds {} bytes, shape needs {}",
+                shuffled.len(),
+                count * width
+            ));
+        }
+        let values = (0..count)
+            .map(|index| {
+                if width == 8 {
+                    f64::from_le_bytes(std::array::from_fn(|byte| shuffled[byte * count + index]))
+                } else {
+                    f32::from_le_bytes(std::array::from_fn(|byte| shuffled[byte * count + index])) as f64
+                }
+            })
+            .collect();
+        Ok(Self { components, counts, values })
+    }
+}
+
 impl Serialize for ControlGrid {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.writes_encoded() {
+            self.encode().serialize(serializer)
+        } else {
+            self.serialize_nested(serializer)
+        }
+    }
+}
+
+impl ControlGrid {
+    /// The nested-array wire form (version 1/2 readers).
+    fn serialize_nested<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let [nx, ny, nz] = self.counts;
         let row = |c: usize, k: usize, i: usize| -> Vec<f64> { (0..nx).map(|j| self.get(c, k, i, j)).collect() };
         let plane = |c: usize, k: usize| -> Vec<Vec<f64>> { (0..ny).map(|i| row(c, k, i)).collect() };
@@ -212,12 +364,21 @@ impl Serialize for ControlGrid {
             value.serialize(serializer)
         }
     }
+
+    /// The nested-array form as JSON, whatever the size (what older writers produce).
+    pub fn to_nested_json(&self) -> serde_json::Value {
+        self.serialize_nested(serde_json::value::Serializer).expect("a control grid serializes")
+    }
 }
 
 impl<'de> Deserialize<'de> for ControlGrid {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let value = serde_json::Value::deserialize(deserializer)?;
+        if value.is_object() {
+            let encoded: EncodedControlGrid = serde_json::from_value(value).map_err(D::Error::custom)?;
+            return ControlGrid::decode(&encoded).map_err(D::Error::custom);
+        }
         let depth = {
             let mut depth = 0;
             let mut at = &value;
@@ -253,8 +414,21 @@ impl JsonSchema for ControlGrid {
         "BSplineControlGrid".into()
     }
 
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        <Vec<serde_json::Value>>::json_schema(generator)
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "oneOf": [
+                { "type": "array", "description": "nested [component][(z)][y][x] micrometres" },
+                {
+                    "type": "object",
+                    "required": ["encoding", "shape", "data"],
+                    "properties": {
+                        "encoding": { "enum": [BSPLINE_GRID_ENCODING_F64, BSPLINE_GRID_ENCODING_F32] },
+                        "shape": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                        "data": { "type": "string", "contentEncoding": "base64" }
+                    }
+                }
+            ]
+        })
     }
 }
 
@@ -538,7 +712,7 @@ impl BSplineDisplacementV1 {
     }
 
     fn set_levels(&mut self, levels: Vec<BSplineLevel>) {
-        self.min_reader_version = (!levels.is_empty()).then_some(BSPLINE_READER_VERSION);
+        self.min_reader_version = (!levels.is_empty()).then_some(BSPLINE_LEVELS_READER_VERSION);
         self.levels = levels;
     }
 
@@ -1871,7 +2045,14 @@ mod tests {
         let field = example().with_added_axis(2, 0.0, 900.0, 300.0).unwrap();
         field.validate().unwrap();
         assert_eq!((field.dims(), field.shape.clone(), field.counts()), (3, vec![6, 3, 4], [4, 3, 6]));
-        let wire = serde_json::to_value(&field).unwrap();
+        let mut wire = serde_json::to_value(&field).unwrap();
+        assert_eq!(wire["ctrl_um"]["shape"], serde_json::json!([3, 6, 3, 4]));
+        assert_eq!(wire["min_reader_version"], 3);
+        let back: BSplineDisplacementV1 = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back, field);
+        // The nested form (older writers) reads the same.
+        wire["ctrl_um"] = field.ctrl_um.to_nested_json();
+        wire.as_object_mut().unwrap().remove("min_reader_version");
         assert_eq!(wire["ctrl_um"].as_array().unwrap().len(), 3);
         assert_eq!(wire["ctrl_um"][0].as_array().unwrap().len(), 6);
         assert_eq!(wire["axes"], serde_json::json!(["x", "y", "z"]));
@@ -1936,20 +2117,120 @@ mod tests {
         assert!(clamped && !admitted.exceeds_fold_limit());
     }
 
+    /// `numpy.arange(80) * 0.5 - 3` as `[2][5][8]`, encoded by Python (`zlib.compress` of the
+    /// byte-shuffled little-endian values, `base64.b64encode`) at f64 and at f32.
+    const PYTHON_F64_GRID: &str = "eJxjYBgFQxA0EIAODQcgmIOF4ceHBwwPPvxgYOHgERASEZOQkpFTUFRSVlFVU9fQ1NLW0dXTNzAwNDQyMjY2MTE1NTMzN7ewsLS0srK2trGxtbWzs7d3AAJHIHByOnDgwP79+xnsIWKUAwC19DRX";
+    const PYTHON_F32_GRID: &str = "eJxjYBjcwEGB4UADkG44wKDgkNAwYcGGAxcefGDgEJBQ0DCwcPAIiEjIKKhoaOnomTBlxpwFS1as2bBlx54DR06cuXDlxp0HT168+fDlxx8GJhY2Di4ePgGhAwcO7N+/n8He3t4BCTiSCJzgAAAW7zw5";
+
+    #[test]
+    fn encoded_grids_round_trip_exactly_and_are_smaller() {
+        let mut seed = 3;
+        for field in [random_field_3d(&mut seed, 150.0), {
+            // Whole-micrometre fields like the stitching exports.
+            let mut f = random_field_3d(&mut seed, 300.0);
+            f.ctrl_um.values_mut().iter_mut().for_each(|v| *v = v.round());
+            f
+        }] {
+            let text = serde_json::to_string(&field).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["ctrl_um"]["encoding"], BSPLINE_GRID_ENCODING_F64);
+            let back: BSplineDisplacementV1 = serde_json::from_str(&text).unwrap();
+            assert_eq!(back, field, "f64 values survive bit for bit");
+            assert_eq!(back.min_reader_version, None, "the encoding is not a content requirement");
+            back.validate().unwrap();
+            let mut nested = value.clone();
+            nested["ctrl_um"] = field.ctrl_um.to_nested_json();
+            let nested_text = serde_json::to_string(&nested).unwrap();
+            assert!(text.len() < nested_text.len(), "{} vs {}", text.len(), nested_text.len());
+            // msgpack carries the same document.
+            let packed = rmp_serde::to_vec_named(&field).unwrap();
+            assert_eq!(rmp_serde::from_slice::<BSplineDisplacementV1>(&packed).unwrap(), field);
+        }
+        // Small grids stay nested arrays without a version bump.
+        let small = serde_json::to_value(example()).unwrap();
+        assert!(small["ctrl_um"].is_array() && small.get("min_reader_version").is_none());
+    }
+
+    #[test]
+    fn python_encoded_grids_decode_at_f64_and_f32() {
+        for (data, encoding) in [(PYTHON_F64_GRID, BSPLINE_GRID_ENCODING_F64), (PYTHON_F32_GRID, BSPLINE_GRID_ENCODING_F32)] {
+            let grid: ControlGrid = serde_json::from_value(serde_json::json!({
+                "encoding": encoding, "shape": [2, 5, 8], "data": data,
+            }))
+            .unwrap();
+            assert_eq!((grid.components(), grid.counts()), (2, [8, 5, 1]));
+            for (index, value) in grid.values().iter().enumerate() {
+                assert_eq!(*value, index as f64 * 0.5 - 3.0);
+            }
+            assert_eq!(grid.get(1, 0, 4, 7), 79.0 * 0.5 - 3.0);
+            // Rust's encoding of the same grid decodes to the same values.
+            let again: ControlGrid = serde_json::from_value(serde_json::to_value(&grid).unwrap()).unwrap();
+            assert_eq!(again, grid);
+        }
+    }
+
+    #[test]
+    fn malformed_encoded_grids_are_rejected() {
+        let grid = |encoding: &str, shape: serde_json::Value, data: &str| {
+            serde_json::from_value::<ControlGrid>(serde_json::json!({"encoding": encoding, "shape": shape, "data": data}))
+        };
+        let f64 = BSPLINE_GRID_ENCODING_F64;
+        assert!(grid(f64, serde_json::json!([2, 5, 8]), PYTHON_F64_GRID).is_ok());
+        assert!(grid(f64, serde_json::json!([2, 5, 7]), PYTHON_F64_GRID).is_err(), "too much data");
+        assert!(grid(f64, serde_json::json!([2, 5, 9]), PYTHON_F64_GRID).is_err(), "too little data");
+        assert!(grid(f64, serde_json::json!([80]), PYTHON_F64_GRID).is_err(), "rank");
+        assert!(grid("f64le_base64", serde_json::json!([2, 5, 8]), PYTHON_F64_GRID).is_err(), "encoding");
+        assert!(grid(f64, serde_json::json!([2, 5, 8]), "not base64!").is_err());
+        assert!(grid(f64, serde_json::json!([2, 5, 8]), &PYTHON_F64_GRID[..40]).is_err(), "truncated");
+        assert!(grid(f64, serde_json::json!([3, 1000, 1000, 1000]), PYTHON_F64_GRID).is_err(), "too large");
+        assert!(grid(f64, serde_json::json!([3, usize::MAX, 2, 2]), PYTHON_F64_GRID).is_err(), "overflow");
+        // A zlib bomb: a small stream inflating far beyond the declared shape stops at the shape.
+        let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 64 << 20], 9);
+        use base64::Engine as _;
+        let bomb = base64::engine::general_purpose::STANDARD.encode(bomb);
+        assert!(grid(f64, serde_json::json!([2, 5, 8]), &bomb).is_err());
+    }
+
+    #[test]
+    fn version_two_nested_documents_still_read_and_rewrite_encoded() {
+        // A whole-micrometre three-axis field with a level, as the stitching pipeline writes it.
+        let mut seed = 9;
+        let mut field = random_field_3d(&mut seed, 200.0).with_region_level(&[1500.0, 2200.0, 0.0], &[2300.0, 2700.0, 900.0]).unwrap();
+        field.ctrl_um.values_mut().iter_mut().for_each(|v| *v = v.round());
+        field.extra.insert("provenance".into(), serde_json::json!("test"));
+        let mut old = serde_json::to_value(&field).unwrap();
+        old["ctrl_um"] = field.ctrl_um.to_nested_json();
+        old["levels"][0]["ctrl_um"] = field.levels[0].ctrl_um.to_nested_json();
+        old["min_reader_version"] = serde_json::json!(2);
+        let read: BSplineDisplacementV1 = serde_json::from_value(old).unwrap();
+        assert_eq!(read, field);
+        assert_eq!(read.min_reader_version, Some(BSPLINE_LEVELS_READER_VERSION));
+        let rewritten = serde_json::to_value(&read).unwrap();
+        assert_eq!(rewritten["min_reader_version"], 3);
+        assert_eq!(rewritten["provenance"], "test");
+        assert_eq!(rewritten["levels"][0]["ctrl_um"]["encoding"], BSPLINE_GRID_ENCODING_F64);
+        assert_eq!(serde_json::from_value::<BSplineDisplacementV1>(rewritten).unwrap(), field);
+    }
+
     #[test]
     fn levels_sum_round_trip_and_share_the_fold_limit() {
         let mut seed = 51;
         let field = random_field(&mut seed, 30.0);
         let region = field.with_region_level(&[1500.0, 2200.0], &[2300.0, 2700.0]).unwrap();
-        assert_eq!(region.min_reader_version, Some(BSPLINE_READER_VERSION));
+        assert_eq!(region.min_reader_version, Some(BSPLINE_LEVELS_READER_VERSION));
         assert!(field.max_difference(&region) < 1e-12, "a new level is zero");
         let wire = serde_json::to_value(&region).unwrap();
         assert_eq!(wire["levels"].as_array().unwrap().len(), 1);
-        assert_eq!(wire["min_reader_version"], 2);
+        assert_eq!(wire["min_reader_version"], 3, "the level grid is written encoded");
         let back: BSplineDisplacementV1 = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(back, region);
+        let mut nested = wire.clone();
+        nested["ctrl_um"] = region.ctrl_um.to_nested_json();
+        nested["levels"][0]["ctrl_um"] = region.levels[0].ctrl_um.to_nested_json();
+        nested["min_reader_version"] = serde_json::json!(2);
+        assert_eq!(serde_json::from_value::<BSplineDisplacementV1>(nested).unwrap(), region);
         let mut future = wire;
-        future["min_reader_version"] = serde_json::json!(3);
+        future["min_reader_version"] = serde_json::json!(BSPLINE_READER_VERSION + 1);
         assert!(serde_json::from_value::<BSplineDisplacementV1>(future).unwrap().validate().is_err());
         // Edit the level through the base position; the sum is the base plus the level.
         let mut swapped = region.with_base_swapped(0).unwrap();
