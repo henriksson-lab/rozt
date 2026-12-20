@@ -29,8 +29,17 @@ pub use jacobian::bspline_derivative_weights;
 pub const BSPLINE_DISPLACEMENT_V1: &str = "bspline_displacement_v1";
 pub const BSPLINE_FRAME_LAYER_PHYSICAL_UM: &str = "layer_physical_um";
 pub const BSPLINE_BASIS_UNIFORM_CUBIC: &str = "uniform_cubic_bspline";
-/// Upper bound on stored control points; it keeps a shader texture and SVG overlay small.
-pub const BSPLINE_MAX_CONTROL_POINTS: usize = 256 * 256;
+/// Upper bound on the control points of one grid (base or level).
+pub const BSPLINE_MAX_CONTROL_POINTS: usize = 512 * 512;
+/// Upper bound on the knots along any one axis of a grid. Renderers hold a grid as one 3D float
+/// texture (WebGL2 guarantees only 256 texels per axis; desktop GPUs offer 2048 or more, and the
+/// viewer checks the real limit before uploading), and the least-squares refits factor one
+/// `n x n` normal matrix per axis.
+pub const BSPLINE_MAX_KNOTS_PER_AXIS: usize = 1024;
+/// Upper bound on the control points of a whole field (base plus every level). At three
+/// components of 8 incompressible bytes the encoded document stays below 17 MB (base64 of
+/// `3 * 8 * 2^19` bytes), inside the 32 MiB deformation and snapshot request limits.
+pub const BSPLINE_MAX_TOTAL_CONTROL_POINTS: usize = 1 << 19;
 /// Fold limit for edited fields (`L_ENTRY`): every neighbour coefficient difference, divided by
 /// the knot spacing along that neighbour direction, must be at most this. It bounds every
 /// Jacobian entry `|dD_i/dx_j|` (the derivative of a cubic B-spline is a quadratic B-spline of
@@ -54,7 +63,7 @@ pub const BSPLINE_GRID_ENCODING_F32: &str = "f32le_shuffle_zlib_base64";
 /// Smaller grids stay nested JSON arrays (readable, and older readers still open the document).
 pub const BSPLINE_ENCODED_GRID_MIN_VALUES: usize = 64;
 /// Largest number of grids (base plus `levels`) in one field; renderers evaluate at most this many.
-pub const BSPLINE_MAX_GRIDS: usize = 4;
+pub const BSPLINE_MAX_GRIDS: usize = 8;
 
 /// One neighbour pair of a control grid that exceeds [`BSPLINE_MAX_JACOBIAN_ENTRY`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -547,6 +556,9 @@ impl BSplineDisplacementV1 {
                 "control grid shape must be nonempty with at most {BSPLINE_MAX_CONTROL_POINTS} points"
             ));
         }
+        if counts.iter().any(|n| *n > BSPLINE_MAX_KNOTS_PER_AXIS) {
+            return Err(format!("a control grid has at most {BSPLINE_MAX_KNOTS_PER_AXIS} knots along each axis"));
+        }
         if self.ctrl_um.components() != dims
             || self.ctrl_um.counts() != counts
             || self.ctrl_um.values().iter().any(|v| !v.is_finite())
@@ -562,11 +574,22 @@ impl BSplineDisplacementV1 {
         if 1 + self.levels.len() > BSPLINE_MAX_GRIDS {
             return Err(format!("a deformation has at most {BSPLINE_MAX_GRIDS} grids (base plus levels)"));
         }
+        if self.total_control_points() > BSPLINE_MAX_TOTAL_CONTROL_POINTS {
+            return Err(format!(
+                "a deformation has at most {BSPLINE_MAX_TOTAL_CONTROL_POINTS} control points over all its grids"
+            ));
+        }
         for index in 0..self.levels.len() {
             let level = self.level_only(index).ok_or("missing level")?;
             level.validate().map_err(|error| format!("level {}: {error}", index + 1))?;
         }
         Ok(())
+    }
+
+    /// Control points (knots) of the base grid and every level.
+    pub fn total_control_points(&self) -> usize {
+        let knots = |shape: &[u32]| shape.iter().map(|n| *n as usize).product::<usize>();
+        knots(&self.shape) + self.levels.iter().map(|level| knots(&level.shape)).sum::<usize>()
     }
 
     /// Scene axis indices (`x` = 0, `y` = 1, `z` = 2) of the field's two or three axes.
@@ -1285,22 +1308,26 @@ impl BSplineDisplacementV1 {
                 let index = |s: [usize; 3], at: [usize; 3]| (at[2] * s[1] + at[1]) * s[0] + at[0];
                 let mut lines = shape;
                 lines[axis] = 1;
-                for k in 0..lines[2] {
-                    for i in 0..lines[1] {
-                        for j in 0..lines[0] {
-                            let line: Vec<f64> = (0..shape[axis])
-                                .map(|n| {
-                                    let mut at = [j, i, k];
-                                    at[axis] = n;
-                                    data[index(shape, at)]
-                                })
-                                .collect();
-                            for (n, value) in least_squares(&bases[axis], &line).into_iter().enumerate() {
-                                let mut at = [j, i, k];
+                let starts: Vec<[usize; 3]> = (0..lines[2])
+                    .flat_map(|k| (0..lines[1]).flat_map(move |i| (0..lines[0]).map(move |j| [j, i, k])))
+                    .collect();
+                let values: Vec<Vec<f64>> = starts
+                    .iter()
+                    .map(|start| {
+                        (0..shape[axis])
+                            .map(|n| {
+                                let mut at = *start;
                                 at[axis] = n;
-                                next[index(new_shape, at)] = value;
-                            }
-                        }
+                                data[index(shape, at)]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                for (start, solved) in starts.iter().zip(least_squares_many(&bases[axis], &values)) {
+                    for (n, value) in solved.into_iter().enumerate() {
+                        let mut at = *start;
+                        at[axis] = n;
+                        next[index(new_shape, at)] = value;
                     }
                 }
                 data = next;
@@ -1609,18 +1636,32 @@ impl BSplineDisplacementV1 {
 
 /// Least-squares solution of `basis * x = values` (rows are samples) by the normal equations
 /// with Gaussian elimination; the B-spline normal matrix is symmetric positive definite.
+#[cfg(test)]
 fn least_squares(basis: &[Vec<f64>], values: &[f64]) -> Vec<f64> {
+    least_squares_many(basis, std::slice::from_ref(&values.to_vec())).pop().unwrap_or_default()
+}
+
+/// [`least_squares`] for many right-hand sides at once: the normal matrix is formed and
+/// eliminated once (`O(n^3)`), each right-hand side costs `O(n^2)`. Pivots depend only on the
+/// matrix, and every right-hand side sees the same operations in the same order as when solved
+/// alone, so the results are bit-identical to one solve per line.
+fn least_squares_many(basis: &[Vec<f64>], lines: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let n = basis.first().map_or(0, Vec::len);
-    let mut a = vec![vec![0.0; n + 1]; n];
-    for (row, value) in basis.iter().zip(values) {
-        for p in 0..n {
-            if row[p] == 0.0 {
-                continue;
-            }
-            for q in 0..n {
+    let m = lines.len();
+    let mut a = vec![vec![0.0; n]; n];
+    // b[p][line]: one row of right-hand sides per unknown, swapped and reduced with `a`.
+    let mut b = vec![vec![0.0; m]; n];
+    for (s, row) in basis.iter().enumerate() {
+        // B-spline basis values are non-negative, so a zero entry only ever adds +0.0 to a
+        // non-negative sum: skipping it changes no bit (a row has at most four nonzeros).
+        let nonzero: Vec<usize> = (0..n).filter(|&q| row[q] != 0.0).collect();
+        for &p in &nonzero {
+            for &q in &nonzero {
                 a[p][q] += row[p] * row[q];
             }
-            a[p][n] += row[p] * value;
+            for (line, values) in lines.iter().enumerate() {
+                b[p][line] += row[p] * values[s];
+            }
         }
     }
     for p in 0..n {
@@ -1629,6 +1670,7 @@ fn least_squares(basis: &[Vec<f64>], values: &[f64]) -> Vec<f64> {
     for col in 0..n {
         let pivot = (col..n).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs())).unwrap_or(col);
         a.swap(col, pivot);
+        b.swap(col, pivot);
         let diagonal = a[col][col];
         if diagonal.abs() < 1e-300 {
             continue;
@@ -1637,14 +1679,26 @@ fn least_squares(basis: &[Vec<f64>], values: &[f64]) -> Vec<f64> {
             if row != col {
                 let factor = a[row][col] / diagonal;
                 if factor != 0.0 {
-                    for k in col..=n {
+                    for k in col..n {
                         a[row][k] -= factor * a[col][k];
+                    }
+                    let (pivot_row, target) = if row < col {
+                        let (head, tail) = b.split_at_mut(col);
+                        (&tail[0], &mut head[row])
+                    } else {
+                        let (head, tail) = b.split_at_mut(row);
+                        (&head[col], &mut tail[0])
+                    };
+                    for (t, v) in target.iter_mut().zip(pivot_row) {
+                        *t -= factor * v;
                     }
                 }
             }
         }
     }
-    (0..n).map(|p| if a[p][p].abs() < 1e-300 { 0.0 } else { a[p][n] / a[p][p] }).collect()
+    (0..m)
+        .map(|line| (0..n).map(|p| if a[p][p].abs() < 1e-300 { 0.0 } else { b[p][line] / a[p][p] }).collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -2212,5 +2266,164 @@ mod tests {
         let field = example();
         assert_eq!(field.displacement([-1.0e6, 2400.0]), [0.0, 0.0]);
         assert_eq!(field.displacement([2000.0, 1.0e6]), [0.0, 0.0]);
+    }
+
+    /// The original one-line solver, kept to check that the batched one is bit-identical.
+    fn least_squares_reference(basis: &[Vec<f64>], values: &[f64]) -> Vec<f64> {
+        let n = basis.first().map_or(0, Vec::len);
+        let mut a = vec![vec![0.0; n + 1]; n];
+        for (row, value) in basis.iter().zip(values) {
+            for p in 0..n {
+                if row[p] == 0.0 {
+                    continue;
+                }
+                for q in 0..n {
+                    a[p][q] += row[p] * row[q];
+                }
+                a[p][n] += row[p] * value;
+            }
+        }
+        for p in 0..n {
+            a[p][p] += 1e-12;
+        }
+        for col in 0..n {
+            let pivot = (col..n).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs())).unwrap_or(col);
+            a.swap(col, pivot);
+            let diagonal = a[col][col];
+            if diagonal.abs() < 1e-300 {
+                continue;
+            }
+            for row in 0..n {
+                if row != col {
+                    let factor = a[row][col] / diagonal;
+                    if factor != 0.0 {
+                        for k in col..=n {
+                            a[row][k] -= factor * a[col][k];
+                        }
+                    }
+                }
+            }
+        }
+        (0..n).map(|p| if a[p][p].abs() < 1e-300 { 0.0 } else { a[p][n] / a[p][p] }).collect()
+    }
+
+    #[test]
+    fn batched_least_squares_is_bit_identical_to_one_solve_per_line() {
+        let mut seed = 21;
+        for (samples, knots) in [(40usize, 9usize), (13, 13), (200, 60)] {
+            let basis: Vec<Vec<f64>> = (0..samples)
+                .map(|s| (0..knots).map(|j| bspline_basis(s as f64 * (knots - 3) as f64 / samples as f64 - j as f64 + 1.0)).collect())
+                .collect();
+            let lines: Vec<Vec<f64>> = (0..17).map(|_| (0..samples).map(|_| 100.0 * pseudo_random(&mut seed)).collect()).collect();
+            let batched = least_squares_many(&basis, &lines);
+            for (line, solved) in lines.iter().zip(&batched) {
+                let alone = least_squares_reference(&basis, line);
+                assert_eq!(solved.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), alone.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            }
+            assert_eq!(least_squares(&basis, &lines[3]), least_squares_reference(&basis, &lines[3]));
+        }
+    }
+
+    /// A three-axis field of `grids` grids, each `[nz, ny, nx]` knots, random f64 controls.
+    fn many_grids(seed: &mut u64, grids: usize, shape: [u32; 3]) -> BSplineDisplacementV1 {
+        let counts = [shape[2] as usize, shape[1] as usize, shape[0] as usize];
+        let grid = |seed: &mut u64| {
+            let mut ctrl = ControlGrid::zeros(3, counts);
+            ctrl.values_mut().iter_mut().for_each(|v| *v = 40.0 * pseudo_random(seed));
+            ctrl
+        };
+        let mut field = random_field_3d(seed, 10.0);
+        field.origin_um = vec![0.0, 0.0, 0.0];
+        field.spacing_um = vec![50.0, 50.0, 100.0];
+        field.shape = shape.to_vec();
+        field.ctrl_um = grid(seed);
+        let levels = (1..grids)
+            .map(|l| BSplineLevel {
+                origin_um: vec![10.0 * l as f64, 20.0, 0.0],
+                spacing_um: vec![25.0, 25.0, 50.0],
+                shape: shape.to_vec(),
+                ctrl_um: grid(seed),
+                extra: Default::default(),
+            })
+            .collect();
+        field.set_levels(levels);
+        field
+    }
+
+    #[test]
+    fn grid_and_control_point_limits() {
+        let mut seed = 5;
+        let ok = many_grids(&mut seed, BSPLINE_MAX_GRIDS, [4, 20, 20]);
+        ok.validate().unwrap();
+        assert!(many_grids(&mut seed, BSPLINE_MAX_GRIDS + 1, [4, 20, 20]).validate().is_err());
+        // An eighth grid can be added through the editor, a ninth not.
+        let seven = many_grids(&mut seed, BSPLINE_MAX_GRIDS - 1, [4, 20, 20]);
+        let eight = seven.with_region_level(&[100.0, 100.0, 0.0], &[300.0, 300.0, 200.0]).unwrap();
+        assert_eq!(eight.levels.len() + 1, BSPLINE_MAX_GRIDS);
+        assert!(eight.with_region_level(&[100.0, 100.0, 0.0], &[300.0, 300.0, 200.0]).is_err());
+        // Per grid: at most BSPLINE_MAX_CONTROL_POINTS, at most BSPLINE_MAX_KNOTS_PER_AXIS per axis.
+        let n = BSPLINE_MAX_KNOTS_PER_AXIS as u32;
+        many_grids(&mut seed, 1, [1, 256, n]).validate().unwrap();
+        assert!(many_grids(&mut seed, 1, [1, 2, n + 1]).validate().is_err(), "axis cap");
+        assert!(many_grids(&mut seed, 1, [2, 512, 257]).validate().is_err(), "grid cap");
+        // Over all grids: at most BSPLINE_MAX_TOTAL_CONTROL_POINTS.
+        let full = many_grids(&mut seed, 8, [4, 128, 128]);
+        assert_eq!(full.total_control_points(), BSPLINE_MAX_TOTAL_CONTROL_POINTS);
+        full.validate().unwrap();
+        assert!(many_grids(&mut seed, 8, [4, 128, 129]).validate().is_err(), "total cap");
+    }
+
+    /// The largest admitted field with incompressible random f64 controls: the encoded document
+    /// (what the viewer PUTs and snapshots carry) stays inside the 32 MiB request limits and
+    /// decodes bit for bit; decoding refuses a grid larger than the per-grid cap.
+    #[test]
+    fn largest_field_payload_fits_the_request_limits() {
+        let mut seed = 77;
+        let full = many_grids(&mut seed, 8, [4, 128, 128]);
+        full.validate().unwrap();
+        let started = std::time::Instant::now();
+        let text = serde_json::to_string(&full).unwrap();
+        let encode_s = started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
+        let back: BSplineDisplacementV1 = serde_json::from_str(&text).unwrap();
+        let decode_s = started.elapsed().as_secs_f64();
+        assert_eq!(back, full);
+        let worst = (4 * (3 * 8 * BSPLINE_MAX_TOTAL_CONTROL_POINTS)).div_ceil(3);
+        eprintln!(
+            "largest field: {} bytes encoded (bound {worst}), nested {} bytes; encode {encode_s:.2} s, decode {decode_s:.2} s",
+            text.len(),
+            {
+                let mut nested: serde_json::Value = serde_json::from_str(&text).unwrap();
+                nested["ctrl_um"] = full.ctrl_um.to_nested_json();
+                for (l, level) in full.levels.iter().enumerate() {
+                    nested["levels"][l]["ctrl_um"] = level.ctrl_um.to_nested_json();
+                }
+                serde_json::to_string(&nested).unwrap().len()
+            }
+        );
+        assert!(text.len() < worst + 64 * 1024, "{} bytes", text.len());
+        assert!(text.len() < 32 * 1024 * 1024);
+        let too_big = serde_json::json!({
+            "encoding": BSPLINE_GRID_ENCODING_F64,
+            "shape": [3, 1, 513, 512],
+            "data": "",
+        });
+        assert!(serde_json::from_value::<ControlGrid>(too_big).is_err());
+    }
+
+    /// Refits (coarsen, rigid refit) on a grid with the most knots along one axis stay fast: one
+    /// factorisation per axis, not one per line.
+    #[test]
+    fn refits_of_long_axes_stay_fast() {
+        let mut seed = 31;
+        let n = BSPLINE_MAX_KNOTS_PER_AXIS as u32;
+        let mut field = many_grids(&mut seed, 1, [1, 16, n]);
+        field.ctrl_um.values_mut().iter_mut().for_each(|v| *v *= 0.01);
+        let started = std::time::Instant::now();
+        let (coarse, error) = field.coarsened();
+        let seconds = started.elapsed().as_secs_f64();
+        eprintln!("coarsen of a {n} x 16 x 1 grid: {seconds:.2} s, error {error:.3}");
+        coarse.validate().unwrap();
+        assert!(seconds < 60.0, "{seconds} s");
     }
 }

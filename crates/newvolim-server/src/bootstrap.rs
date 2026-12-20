@@ -199,6 +199,10 @@ const FITTING_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// Request body limit (decompressed JSON) of routes that carry whole viewer snapshots: whole-organ
 /// views hold one deformation document per layer (76 three-axis B-spline fields).
 const SNAPSHOT_BODY_LIMIT: usize = 32 * 1024 * 1024;
+/// Request body limit (decompressed JSON) of a layer deformation edit: the largest admitted field
+/// (`BSPLINE_MAX_TOTAL_CONTROL_POINTS` knots, three incompressible f64 components, encoded) is
+/// below 17 MB.
+pub(crate) const DEFORMATION_BODY_LIMIT: usize = 32 * 1024 * 1024;
 const REVALIDATE_CACHE_CONTROL: HeaderValue = HeaderValue::from_static("no-cache");
 const IMMUTABLE_CACHE_CONTROL: HeaderValue =
     HeaderValue::from_static("public, max-age=31536000, immutable");
@@ -1278,7 +1282,10 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::DisplayLayerOrder, _, _>(move_dataset_layer)
         .bound_json_route::<endpoints::DisplayLayerTransform, _, _>(set_dataset_layer_transform)
         .bound_json_route::<endpoints::DisplayLayerPlacement, _, _>(set_dataset_layer_placement)
-        .bound_json_route::<endpoints::DisplayLayerDeformation, _, _>(set_dataset_layer_deformation)
+        .bound_json_limited_route::<endpoints::DisplayLayerDeformation, _, _>(
+            set_dataset_layer_deformation,
+            DEFORMATION_BODY_LIMIT,
+        )
         .bound_json_route::<endpoints::DisplayLayerDeformationReload, _, _>(
             reload_dataset_layer_deformation,
         )

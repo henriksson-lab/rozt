@@ -2921,7 +2921,7 @@ impl PlaneGlRenderer {
             if self.warp_fields.contains_key(&field.key) {
                 continue;
             }
-            let resident = warp_gl::upload_field(&self.gl, &field)?;
+            let resident = warp_gl::upload_field(&self.gl, &field, self.max_3d_texture_size)?;
             TELEMETRY.with(|value| {
                 let mut value = value.borrow_mut();
                 value.warp_field_uploads += 1;
