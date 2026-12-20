@@ -5532,6 +5532,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "newvolim-bspline"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "newvolim-cache"
 version = "0.1.0"
 
@@ -5630,6 +5639,7 @@ dependencies = [
 name = "newvolim-protocol"
 version = "0.1.0"
 dependencies = [
+ "newvolim-bspline",
  "rmp-serde",
  "schemars 1.2.2",
  "serde",
