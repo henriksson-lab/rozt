@@ -190,11 +190,15 @@ use tokio::sync::mpsc;
 use tower_http::{
     compression::{CompressionLayer, CompressionLevel},
     cors::CorsLayer,
+    decompression::RequestDecompressionLayer,
     services::ServeDir,
 };
 
 /// Request body limit of whole fittings and link sets (about 400 000 links).
 const FITTING_BODY_LIMIT: usize = 128 * 1024 * 1024;
+/// Request body limit (decompressed JSON) of routes that carry whole viewer snapshots: whole-organ
+/// views hold one deformation document per layer (76 three-axis B-spline fields).
+const SNAPSHOT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 const REVALIDATE_CACHE_CONTROL: HeaderValue = HeaderValue::from_static("no-cache");
 const IMMUTABLE_CACHE_CONTROL: HeaderValue =
     HeaderValue::from_static("public, max-age=31536000, immutable");
@@ -1159,19 +1163,22 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::AnnotationSnapshotsList, _, _>(list_annotation_snapshots)
         .bound_json_route::<endpoints::AnnotationSnapshotsCreate, _, _>(create_annotation_snapshot)
         .bound_json_route::<endpoints::MoviesList, _, _>(list_movies)
-        .bound_json_route::<endpoints::MoviesCreate, _, _>(create_movie)
+        .bound_json_limited_route::<endpoints::MoviesCreate, _, _>(create_movie, SNAPSHOT_BODY_LIMIT)
         .bound_json_route::<endpoints::MoviesGet, _, _>(get_movie)
-        .bound_json_route::<endpoints::MoviesUpdate, _, _>(update_movie)
+        .bound_json_limited_route::<endpoints::MoviesUpdate, _, _>(update_movie, SNAPSHOT_BODY_LIMIT)
         .bound_json_route::<endpoints::MoviesDelete, _, _>(delete_movie)
         .bound_transport_route::<endpoints::MoviesThumbnail, _, _>(movie_keyframe_thumbnail)
         .bound_json_route::<endpoints::BookmarksList, _, _>(list_bookmarks)
-        .bound_json_route::<endpoints::BookmarksCreate, _, _>(create_bookmark)
+        .bound_json_limited_route::<endpoints::BookmarksCreate, _, _>(create_bookmark, SNAPSHOT_BODY_LIMIT)
         .bound_json_route::<endpoints::BookmarksGet, _, _>(get_bookmark)
-        .bound_json_route::<endpoints::BookmarksUpdate, _, _>(update_bookmark)
+        .bound_json_limited_route::<endpoints::BookmarksUpdate, _, _>(update_bookmark, SNAPSHOT_BODY_LIMIT)
         .bound_json_route::<endpoints::BookmarksDelete, _, _>(delete_bookmark)
         .bound_json_route::<endpoints::BookmarksShare, _, _>(share_bookmark)
         .bound_json_route::<endpoints::SharedViewsList, _, _>(list_shared_views)
-        .bound_json_route::<endpoints::SharedViewsCreate, _, _>(share_current_view)
+        .bound_json_limited_route::<endpoints::SharedViewsCreate, _, _>(
+            share_current_view,
+            SNAPSHOT_BODY_LIMIT,
+        )
         .bound_json_route::<endpoints::SharedViewsGet, _, _>(get_shared_view)
         .bound_json_route::<endpoints::SharedViewsRevoke, _, _>(revoke_shared_view)
         .bound_json_route::<endpoints::SamWorkAreaList, _, _>(list_sam_work_areas)
@@ -1276,7 +1283,10 @@ pub(super) fn app_router(
             reload_dataset_layer_deformation,
         )
         .bound_json_route::<endpoints::DisplayLayerDeformations, _, _>(dataset_layer_deformations)
-        .bound_json_route::<endpoints::DisplayComparisonRestore, _, _>(restore_image_comparison)
+        .bound_json_limited_route::<endpoints::DisplayComparisonRestore, _, _>(
+            restore_image_comparison,
+            SNAPSHOT_BODY_LIMIT,
+        )
         .bound_transport_route::<endpoints::DisplayInstanceOverlays, _, _>(
             dataset_instance_overlays,
         )
@@ -1400,6 +1410,10 @@ pub(super) fn app_router(
             isolate_view_recipe,
         ))
         .with_state(state)
+        // Request bodies may be gzip- or zstd-encoded (the UI compresses large JSON bodies). They
+        // are inflated as a stream while handlers read them, so each route's body limit applies to
+        // the decompressed size and a decompression bomb stops there (413). Other encodings: 415.
+        .layer(RequestDecompressionLayer::new().gzip(true).zstd(true))
         .layer(
             CorsLayer::new()
                 .allow_origin(cors_origins)
@@ -1412,6 +1426,7 @@ pub(super) fn app_router(
                 ])
                 .allow_headers([
                     header::CONTENT_TYPE,
+                    header::CONTENT_ENCODING,
                     HeaderName::from_static("x-rozt-view"),
                     HeaderName::from_static(crate::views::auth::CSRF_HEADER_NAME),
                 ])

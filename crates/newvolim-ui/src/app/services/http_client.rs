@@ -114,6 +114,50 @@ fn csrf_token() -> Option<String> {
         .find_map(|item| item.strip_prefix("rozt_csrf=").map(str::to_owned))
 }
 
+/// JSON request bodies of at least this many bytes are sent gzip-compressed
+/// (`Content-Encoding: gzip`; the server inflates them before its body limit applies).
+const COMPRESSED_REQUEST_MIN_BYTES: usize = 16 * 1024;
+
+/// gzip at a middling level: view snapshots of a few MB compress in tens of milliseconds.
+fn gzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(bytes.len() / 4),
+        flate2::Compression::new(5),
+    );
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}
+
+/// The JSON body of a request; large bodies are gzip-compressed.
+fn json_request_body(body: &(impl serde::Serialize + ?Sized)) -> Result<(Vec<u8>, bool), String> {
+    let bytes = serde_json::to_vec(body).map_err(|error| error.to_string())?;
+    if bytes.len() < COMPRESSED_REQUEST_MIN_BYTES {
+        return Ok((bytes, false));
+    }
+    let packed = gzip(&bytes).map_err(|error| error.to_string())?;
+    Ok(if packed.len() < bytes.len() { (packed, true) } else { (bytes, false) })
+}
+
+trait JsonBody {
+    fn json_body(
+        self,
+        body: &(impl serde::Serialize + ?Sized),
+    ) -> Result<gloo_net::http::Request, String>;
+}
+
+impl JsonBody for gloo_net::http::RequestBuilder {
+    fn json_body(
+        self,
+        body: &(impl serde::Serialize + ?Sized),
+    ) -> Result<gloo_net::http::Request, String> {
+        let (bytes, compressed) = json_request_body(body)?;
+        let request = self.header("Content-Type", "application/json");
+        let request = if compressed { request.header("Content-Encoding", "gzip") } else { request };
+        request.body(bytes).map_err(|error| error.to_string())
+    }
+}
+
 fn view_get(url: &str) -> gloo_net::http::RequestBuilder {
     gloo_net::http::Request::get(url).header("x-rozt-view", &view_scope())
 }
@@ -317,7 +361,7 @@ where
 {
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::post(url))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("POST", url, error))?;
     send_json::<R>("POST", request, url).await
 }
@@ -336,7 +380,7 @@ where
 {
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::put(url))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("PUT", url, error))?;
     send_json::<R>("PUT", request, url).await
 }
@@ -355,7 +399,7 @@ where
 {
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::patch(url))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("PATCH", url, error))?;
     send_json::<R>("PATCH", request, url).await
 }
@@ -376,7 +420,7 @@ where
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::patch(url))
         .abort_signal(Some(signal))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("PATCH", url, error))?;
     send_json::<R>("PATCH", request, url).await
 }
@@ -492,7 +536,7 @@ where
 {
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::post(url))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("POST", url, error))?;
     send_array_buffer::<R>("POST", request, url).await
 }
@@ -615,7 +659,7 @@ where
 {
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::post(url))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("POST", url, error))?;
     send_bytes::<R>("POST", request, url).await
 }
@@ -635,7 +679,7 @@ where
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::post(url))
         .abort_signal(Some(signal))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("POST", url, error))?;
     send_bytes::<R>("POST", request, url).await
 }
@@ -656,7 +700,7 @@ where
     let url = target.as_str();
     let request = mutation_request(gloo_net::http::Request::post(url))
         .abort_signal(Some(signal))
-        .json(body)
+        .json_body(body)
         .map_err(|error| transport_error("POST", url, error))?;
     send_json::<R>("POST", request, url).await
 }

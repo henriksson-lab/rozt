@@ -63,6 +63,8 @@ pub use coordinates::bspline::{
     bspline_basis, bspline_weights, BSplineDisplacementV1, BSplineFoldViolation, LayerDeformation,
     LayerDeformationEdit, LayerDeformationExport, LayerDeformationsResponse, SavedLayerDeformation,
     BSPLINE_DISPLACEMENT_V1, BSPLINE_MAX_GRIDS, BSPLINE_MAX_JACOBIAN_ENTRY, BSPLINE_READER_VERSION,
+    BSPLINE_ENCODED_GRID_MIN_VALUES, BSPLINE_ENCODED_GRID_READER_VERSION, BSPLINE_GRID_ENCODING_F32,
+    BSPLINE_GRID_ENCODING_F64, BSPLINE_LEVELS_READER_VERSION,
     BSplineLevel, ControlGrid, KnotIndex, IDENTITY_DISPLACEMENT_UM,
 };
 pub use coordinates::placement::{ImageAnnotationOwner, ImageInstanceOverlays, RigidPlacement};

@@ -49,8 +49,18 @@ round-tripped verbatim, so producers may add provenance additively).
   - These are further grids over the same axes, summed with the base grid
     (`D = D_base + sum D_level`); at most 4 grids in total.
   - Writers set `"min_reader_version": 2` when levels are present. Readers reject a document
-    whose `min_reader_version` exceeds what they implement (ROZT and `bspline_v1.py`: 2).
+    whose `min_reader_version` exceeds what they implement (ROZT and `bspline_v1.py`: 3).
   - The editor may store any of the grids in the base position; only the sum is meaningful.
+* **Encoded grids** (since 2026-12-16, reader version 3): any `ctrl_um` (base or level) may be
+  `{"encoding": "f64le_shuffle_zlib_base64", "shape": [components, (nz,) ny, nx], "data": "..."}`
+  instead of nested arrays: the same values in the same `[component][(z)][y][x]` order as
+  little-endian f64, byte-shuffled (all first bytes, then all second bytes, ...), zlib-compressed
+  (RFC 1950) and base64-encoded. It is lossless; `f32le_shuffle_zlib_base64` (4-byte values) is
+  also read. ROZT writes grids of at least 64 values this way and then sets
+  `"min_reader_version": 3`; smaller grids stay nested arrays. Readers keep accepting nested
+  arrays, so documents written by the pipeline need no change. `bspline_v1.py` has
+  `ctrl_array()` / `encode_ctrl()`. On whole-organ views (76 three-axis fields) the grids shrink
+  about 5x.
 * The fold limit (section 11) applies to the sum: the bounds of the base and of every level add
   up to at most 0.25.
 * Validation: finite values, positive spacing, `ctrl_um` exactly `[2][ny][nx]`,
