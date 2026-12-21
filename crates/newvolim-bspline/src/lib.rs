@@ -184,7 +184,165 @@ impl<'de> Deserialize<'de> for BSplineDisplacementV1 {
 }
 
 /// Displacement of one grid at a point along the field axes.
+///
+/// Sums `w * ctrl` over the cubic taps in the order k (third axis), i (second), j (first), with
+/// `w = (w_k * w_i) * w_j`; taps outside the grid contribute nothing (they are skipped, not added
+/// as zeros). Two- and three-axis grids take a specialised path that visits exactly the in-grid
+/// taps in the same order with the same products, so its results are bit-identical to the plain
+/// per-tap form (`evaluate_grid_generic`, kept for any other axis count; test
+/// `fast_evaluate_grid_is_bit_identical`).
 fn evaluate_grid(dims: usize, origin: &[f64], spacing: &[f64], ctrl: &ControlGrid, p: [f64; 3]) -> [f64; 3] {
+    match dims {
+        2 => evaluate_grid_d::<2>(origin, spacing, ctrl, p),
+        3 => evaluate_grid_d::<3>(origin, spacing, ctrl, p),
+        _ => evaluate_grid_generic(dims, origin, spacing, ctrl, p),
+    }
+}
+
+/// The tap positions `t` in `0..taps` whose index `start + t` lies in `0..n` (a contiguous range).
+#[inline(always)]
+fn tap_range(start: i64, taps: usize, n: usize) -> std::ops::Range<usize> {
+    let lo = start.saturating_neg().clamp(0, taps as i64) as usize;
+    let hi = (n as i64).saturating_sub(start).clamp(0, taps as i64) as usize;
+    lo..hi.max(lo)
+}
+
+#[inline(always)]
+fn evaluate_grid_d<const D: usize>(origin: &[f64], spacing: &[f64], ctrl: &ControlGrid, p: [f64; 3]) -> [f64; 3] {
+    let [nx, ny, nz] = ctrl.counts();
+    let (j0, wx) = bspline_weights((p[0] - origin[0]) / spacing[0]);
+    let (i0, wy) = bspline_weights((p[1] - origin[1]) / spacing[1]);
+    let (k0, wk, k_taps) = if D == 3 {
+        let (k0, wk) = bspline_weights((p[2] - origin[2]) / spacing[2]);
+        (k0, wk, 4)
+    } else {
+        (0, [1.0, 0.0, 0.0, 0.0], 1)
+    };
+    let mut out = [0.0; 3];
+    let (kr, ir, jr) = (tap_range(k0, k_taps, nz), tap_range(i0, 4, ny), tap_range(j0, 4, nx));
+    if kr.is_empty() || ir.is_empty() || jr.is_empty() {
+        return out;
+    }
+    let cstride = nz * ny * nx;
+    let values = ctrl.values();
+    // one slice per component: [component][k][i][j]
+    let comp: [&[f64]; D] = std::array::from_fn(|c| &values[c * cstride..(c + 1) * cstride]);
+    let wxs = &wx[jr.clone()];
+    let jstart = (j0 + jr.start as i64) as usize;
+    let mut acc = [0.0f64; D];
+    for ck in kr {
+        let k = (k0 + ck as i64) as usize;
+        let weight_k = wk[ck];
+        for a in ir.clone() {
+            let i = (i0 + a as i64) as usize;
+            let wki = weight_k * wy[a];
+            let row = (k * ny + i) * nx + jstart;
+            for c in 0..D {
+                let src = &comp[c][row..row + wxs.len()];
+                let mut s = acc[c];
+                for (weight_x, v) in wxs.iter().zip(src) {
+                    s += (wki * weight_x) * v;
+                }
+                acc[c] = s;
+            }
+        }
+    }
+    out[..D].copy_from_slice(&acc);
+    out
+}
+
+/// Points evaluated together by [`BSplineDisplacementV1::displacement3_many`].
+pub const EVAL_LANES: usize = 4;
+
+/// [`evaluate_grid_d`] at `EVAL_LANES` points at once. Every point visits its in-grid taps in the
+/// single-point order with the same products, so each lane's result has the single-point bits;
+/// the lanes only interleave, which lets the independent addition chains overlap.
+#[inline(always)]
+fn evaluate_grid_lanes<const D: usize, const C: usize>(origin: &[f64], spacing: &[f64], ctrl: &ControlGrid, ps: &[[f64; 3]; EVAL_LANES]) -> [[f64; 3]; EVAL_LANES] {
+    const L: usize = EVAL_LANES;
+    let [nx, ny, nz] = ctrl.counts();
+    let k_taps = if D == 3 { 4 } else { 1 };
+    let mut j0 = [0i64; L];
+    let mut i0 = [0i64; L];
+    let mut k0 = [0i64; L];
+    let mut wx = [[0.0; 4]; L];
+    let mut wy = [[0.0; 4]; L];
+    let mut wk = [[1.0, 0.0, 0.0, 0.0]; L];
+    // per lane and axis: bit t set = tap t inside the grid
+    let mut ok = [[0u8; 3]; L];
+    for l in 0..L {
+        let p = ps[l];
+        (j0[l], wx[l]) = bspline_weights((p[0] - origin[0]) / spacing[0]);
+        (i0[l], wy[l]) = bspline_weights((p[1] - origin[1]) / spacing[1]);
+        if D == 3 {
+            (k0[l], wk[l]) = bspline_weights((p[2] - origin[2]) / spacing[2]);
+        }
+        let bits = |r: std::ops::Range<usize>| r.fold(0u8, |m, t| m | (1 << t));
+        ok[l] = [bits(tap_range(j0[l], 4, nx)), bits(tap_range(i0[l], 4, ny)), bits(tap_range(k0[l], k_taps, nz))];
+    }
+    let cstride = nz * ny * nx;
+    let values = ctrl.values();
+    let mut acc = [[0.0f64; C]; L];
+    if cstride == 0 {
+        return [[0.0; 3]; L];
+    }
+    let comp: [&[f64]; C] = std::array::from_fn(|c| &values[c * cstride..(c + 1) * cstride]);
+    if ok.iter().all(|o| *o == ok[0]) {
+        // the same in-grid taps in every lane (the usual case): one set of ranges, no tests in the loop
+        let range = |m: u8| (m.trailing_zeros() as usize)..(8 - m.leading_zeros() as usize);
+        let (jr, ir, kr) = (range(ok[0][0]), range(ok[0][1]), range(ok[0][2]));
+        if jr.is_empty() || ir.is_empty() || kr.is_empty() {
+            return [[0.0; 3]; L];
+        }
+        // index of tap (0, 0, 0); tap (ck, a, b) is at base + (ck ny + a) nx + b (taps in range only)
+        let base: [i64; L] = std::array::from_fn(|l| (k0[l] * ny as i64 + i0[l]) * nx as i64 + j0[l]);
+        for ck in kr {
+            for a in ir.clone() {
+                let wki: [f64; L] = std::array::from_fn(|l| wk[l][ck] * wy[l][a]);
+                let row = ((ck * ny + a) * nx) as i64;
+                for b in jr.clone() {
+                    for l in 0..L {
+                        let w = wki[l] * wx[l][b];
+                        let at = (base[l] + row + b as i64) as usize;
+                        for c in 0..C {
+                            acc[l][c] += w * comp[c][at];
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = [[0.0; 3]; L];
+        for l in 0..L {
+            out[l][..C].copy_from_slice(&acc[l]);
+        }
+        return out;
+    }
+    for ck in 0..k_taps {
+        for a in 0..4 {
+            for b in 0..4 {
+                for l in 0..L {
+                    if ok[l][2] >> ck & ok[l][1] >> a & ok[l][0] >> b & 1 == 0 {
+                        continue;
+                    }
+                    let (k, i, j) = ((k0[l] + ck as i64) as usize, (i0[l] + a as i64) as usize, (j0[l] + b as i64) as usize);
+                    let at = (k * ny + i) * nx + j;
+                    let w = (wk[l][ck] * wy[l][a]) * wx[l][b];
+                    for c in 0..C {
+                        acc[l][c] += w * comp[c][at];
+                    }
+                }
+            }
+        }
+    }
+    let mut out = [[0.0; 3]; L];
+    for l in 0..L {
+        out[l][..C].copy_from_slice(&acc[l]);
+    }
+    out
+}
+
+/// [`evaluate_grid`] for any axis count, one tap at a time.
+fn evaluate_grid_generic(dims: usize, origin: &[f64], spacing: &[f64], ctrl: &ControlGrid, p: [f64; 3]) -> [f64; 3] {
     let counts = ctrl.counts();
     let tap = |d: usize| bspline_weights((p[d] - origin[d]) / spacing[d]);
     let taps = [tap(0), tap(1), if dims == 3 { tap(2) } else { (0, [1.0, 0.0, 0.0, 0.0]) }];
@@ -695,6 +853,75 @@ impl BSplineDisplacementV1 {
             out[c] += extra[c];
         }
         out
+    }
+
+    /// [`Self::displacement3`] at many points: `out[n] = displacement3(points[n])`, bit for bit.
+    /// Points are evaluated [`EVAL_LANES`] at a time with their sums interleaved: each point's
+    /// sums keep exactly the order of the single-point evaluation, but the independent chains of
+    /// several points overlap instead of waiting on one addition after another.
+    pub fn displacement3_many(&self, points: &[[f64; 3]], out: &mut [[f64; 3]]) {
+        assert_eq!(points.len(), out.len(), "displacement3_many: points and out differ in length");
+        self.many_impl(points, out, false);
+    }
+
+    /// The first two components of [`Self::displacement3`] at many points (`out[n]` =
+    /// `displacement3(points[n])[..2]`, bit for bit), without summing the third axis' component of
+    /// a three-axis field (in-plane renders); otherwise as [`Self::displacement3_many`].
+    pub fn displacement_xy_many(&self, points: &[[f64; 3]], out: &mut [[f64; 2]]) {
+        assert_eq!(points.len(), out.len(), "displacement_xy_many: points and out differ in length");
+        const B: usize = 256;
+        let mut tmp = [[0.0; 3]; B];
+        for (ps, os) in points.chunks(B).zip(out.chunks_mut(B)) {
+            let t = &mut tmp[..ps.len()];
+            self.many_impl(ps, t, true);
+            for (o, v) in os.iter_mut().zip(t.iter()) {
+                *o = [v[0], v[1]];
+            }
+        }
+    }
+
+    /// `xy`: components 0 and 1 only (the third may be left unsummed for three-axis fields)
+    fn many_impl(&self, points: &[[f64; 3]], out: &mut [[f64; 3]], xy: bool) {
+        let dims = self.dims();
+        if dims != 2 && dims != 3 {
+            for (o, p) in out.iter_mut().zip(points) {
+                *o = self.displacement3(*p);
+            }
+            return;
+        }
+        let mut pc = points.chunks_exact(EVAL_LANES);
+        let mut oc = out.chunks_exact_mut(EVAL_LANES);
+        for (ps, os) in (&mut pc).zip(&mut oc) {
+            let ps: &[[f64; 3]; EVAL_LANES] = ps.try_into().unwrap();
+            let grid = |o: &[f64], s: &[f64], c: &ControlGrid| {
+                if dims == 3 && xy {
+                    evaluate_grid_lanes::<3, 2>(o, s, c, ps)
+                } else if dims == 3 {
+                    evaluate_grid_lanes::<3, 3>(o, s, c, ps)
+                } else {
+                    evaluate_grid_lanes::<2, 2>(o, s, c, ps)
+                }
+            };
+            let mut v = grid(&self.origin_um, &self.spacing_um, &self.ctrl_um);
+            let mut extra = [[0.0; 3]; EVAL_LANES];
+            for level in &self.levels {
+                let d = grid(&level.origin_um, &level.spacing_um, &level.ctrl_um);
+                for l in 0..EVAL_LANES {
+                    for c in 0..3 {
+                        extra[l][c] += d[l][c];
+                    }
+                }
+            }
+            for l in 0..EVAL_LANES {
+                for c in 0..3 {
+                    v[l][c] += extra[l][c];
+                }
+            }
+            os.copy_from_slice(&v);
+        }
+        for (o, p) in oc.into_remainder().iter_mut().zip(pc.remainder()) {
+            *o = self.displacement3(*p);
+        }
     }
 
     /// Displacement of the levels alone (without the base grid).
@@ -1704,6 +1931,247 @@ fn least_squares_many(basis: &[Vec<f64>], lines: &[Vec<f64>]) -> Vec<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The per-tap evaluation as it was before the specialised paths (reference only).
+    fn evaluate_grid_reference(dims: usize, origin: &[f64], spacing: &[f64], ctrl: &ControlGrid, p: [f64; 3]) -> [f64; 3] {
+        let counts = ctrl.counts();
+        let tap = |d: usize| bspline_weights((p[d] - origin[d]) / spacing[d]);
+        let taps = [tap(0), tap(1), if dims == 3 { tap(2) } else { (0, [1.0, 0.0, 0.0, 0.0]) }];
+        let (k_taps, k0, wk) = if dims == 3 { (4, taps[2].0, taps[2].1) } else { (1, 0, [1.0, 0.0, 0.0, 0.0]) };
+        let (j0, wx) = taps[0];
+        let (i0, wy) = taps[1];
+        let mut out = [0.0; 3];
+        for (c_k, weight_k) in wk.iter().enumerate().take(k_taps) {
+            let k = k0 + c_k as i64;
+            if !(0..counts[2] as i64).contains(&k) {
+                continue;
+            }
+            for (a, weight_y) in wy.iter().enumerate() {
+                let i = i0 + a as i64;
+                if !(0..counts[1] as i64).contains(&i) {
+                    continue;
+                }
+                for (b, weight_x) in wx.iter().enumerate() {
+                    let j = j0 + b as i64;
+                    if !(0..counts[0] as i64).contains(&j) {
+                        continue;
+                    }
+                    let w = weight_k * weight_y * weight_x;
+                    for (c, value) in out.iter_mut().enumerate().take(dims) {
+                        *value += w * ctrl.get(c, k as usize, i as usize, j as usize);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The specialised two- / three-axis evaluation gives the reference's bits: random grids (1..7 knots per axis,
+    /// 2 or 3 components, signed zeros, non-finite controls), points inside, on and far outside the grid, NaN
+    /// coordinates; also whole fields with levels through `displacement3`.
+    #[test]
+    fn fast_evaluate_grid_is_bit_identical() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let bits = |v: [f64; 3]| v.map(f64::to_bits);
+        let mut checked = 0usize;
+        for case in 0..400 {
+            let dims = 2 + case % 2;
+            let comps = if case % 3 == 0 { 3 } else { dims };
+            let counts = [1 + (rnd() * 7.0) as usize, 1 + (rnd() * 7.0) as usize, if dims == 3 { 1 + (rnd() * 6.0) as usize } else { 1 }];
+            let mut ctrl = ControlGrid::zeros(comps, counts);
+            for v in ctrl.values_mut() {
+                let u = rnd();
+                *v = if u < 0.05 {
+                    -0.0
+                } else if u < 0.1 {
+                    0.0
+                } else {
+                    (rnd() - 0.5) * 400.0
+                };
+            }
+            if case % 50 == 7 {
+                ctrl.values_mut()[0] = f64::NAN;
+            }
+            if case % 50 == 9 {
+                let n = ctrl.values().len();
+                ctrl.values_mut()[n - 1] = f64::INFINITY;
+            }
+            let origin = [(rnd() - 0.5) * 1000.0, (rnd() - 0.5) * 1000.0, (rnd() - 0.5) * 500.0];
+            let spacing = [50.0 + rnd() * 400.0, 50.0 + rnd() * 400.0, 50.0 + rnd() * 300.0];
+            let mut pts = Vec::new();
+            let mut wants = Vec::new();
+            for q in 0..(200 + case % 7) {
+                let mut p = [0.0; 3];
+                for d in 0..3 {
+                    let ext = spacing[d] * counts[d] as f64;
+                    p[d] = match q % 10 {
+                        // far outside, on knots, inside / around
+                        0 => origin[d] + (rnd() - 0.5) * 1e7,
+                        1 => origin[d] + spacing[d] * ((rnd() * (counts[d] as f64 + 4.0)).floor() - 2.0),
+                        _ => origin[d] + (rnd() * 1.6 - 0.3) * ext,
+                    };
+                }
+                if q == 199 && case % 20 == 0 {
+                    p[case % 3] = f64::NAN;
+                }
+                let want = evaluate_grid_reference(dims, &origin, &spacing, &ctrl, p);
+                let got = evaluate_grid(dims, &origin, &spacing, &ctrl, p);
+                assert_eq!(bits(got), bits(want), "case {case} dims {dims} comps {comps} counts {counts:?} p {p:?}");
+                pts.push(p);
+                wants.push(want);
+                checked += 1;
+            }
+            // the batched form on the same grid as a one-grid field (lanes of 4 plus a remainder)
+            let names = ["x", "y", "z"];
+            let field = BSplineDisplacementV1 {
+                kind: BSPLINE_DISPLACEMENT_V1.into(),
+                frame: default_frame(),
+                axes: names[..dims].iter().map(|s| s.to_string()).collect(),
+                origin_um: origin[..dims].to_vec(),
+                spacing_um: spacing[..dims].to_vec(),
+                shape: (0..dims).rev().map(|d| counts[d] as u32).collect(),
+                ctrl_um: ctrl.clone(),
+                basis: BSPLINE_BASIS_UNIFORM_CUBIC.into(),
+                knot_origin_offset: -1,
+                levels: Vec::new(),
+                min_reader_version: None,
+                extra: Default::default(),
+            };
+            let mut many = vec![[0.0; 3]; pts.len()];
+            field.displacement3_many(&pts, &mut many);
+            for (n, (m, w)) in many.iter().zip(&wants).enumerate() {
+                // a one-grid field adds the (empty) levels' +0.0: the reference's out[c] += 0.0
+                let w = [w[0] + 0.0, w[1] + 0.0, w[2] + 0.0];
+                assert_eq!(bits(*m), bits(w), "many: case {case} point {n} {:?}", pts[n]);
+            }
+        }
+        assert!(checked >= 400 * 200);
+        // whole fields: base + levels, through displacement3
+        for dims in [2usize, 3] {
+            let names = ["x", "y", "z"];
+            let grid = |rnd: &mut dyn FnMut() -> f64, n: [usize; 3]| {
+                let mut c = ControlGrid::zeros(dims, n);
+                for v in c.values_mut() {
+                    *v = (rnd() - 0.5) * 300.0;
+                }
+                c
+            };
+            let shape = |n: [usize; 3]| (0..dims).rev().map(|d| n[d] as u32).collect::<Vec<_>>();
+            let (nb, nl) = ([6, 5, 4], [9, 8, 5]);
+            let field = BSplineDisplacementV1 {
+                kind: BSPLINE_DISPLACEMENT_V1.into(),
+                frame: default_frame(),
+                axes: names[..dims].iter().map(|s| s.to_string()).collect(),
+                origin_um: vec![-500.0, -400.0, -300.0][..dims].to_vec(),
+                spacing_um: vec![250.0, 260.0, 200.0][..dims].to_vec(),
+                shape: shape(nb),
+                ctrl_um: grid(&mut rnd, if dims == 3 { nb } else { [nb[0], nb[1], 1] }),
+                basis: BSPLINE_BASIS_UNIFORM_CUBIC.into(),
+                knot_origin_offset: -1,
+                levels: vec![BSplineLevel {
+                    origin_um: vec![-450.0, -380.0, -250.0][..dims].to_vec(),
+                    spacing_um: vec![130.0, 125.0, 110.0][..dims].to_vec(),
+                    shape: shape(nl),
+                    ctrl_um: grid(&mut rnd, if dims == 3 { nl } else { [nl[0], nl[1], 1] }),
+                    extra: Default::default(),
+                }],
+                min_reader_version: Some(2),
+                extra: Default::default(),
+            };
+            for _ in 0..2000 {
+                let p = [(rnd() - 0.3) * 1500.0, (rnd() - 0.3) * 1400.0, (rnd() - 0.3) * 900.0];
+                let mut want = evaluate_grid_reference(dims, &field.origin_um, &field.spacing_um, &field.ctrl_um, p);
+                let mut extra = [0.0; 3];
+                for l in &field.levels {
+                    let d = evaluate_grid_reference(dims, &l.origin_um, &l.spacing_um, &l.ctrl_um, p);
+                    for c in 0..3 {
+                        extra[c] += d[c];
+                    }
+                }
+                for c in 0..3 {
+                    want[c] += extra[c];
+                }
+                assert_eq!(bits(field.displacement3(p)), bits(want), "dims {dims} p {p:?}");
+            }
+            let pts: Vec<[f64; 3]> = (0..2003).map(|_| [(rnd() - 0.3) * 1500.0, (rnd() - 0.3) * 1400.0, (rnd() - 0.3) * 900.0]).collect();
+            let mut many = vec![[0.0; 3]; pts.len()];
+            field.displacement3_many(&pts, &mut many);
+            for (m, p) in many.iter().zip(&pts) {
+                assert_eq!(bits(*m), bits(field.displacement3(*p)), "many: dims {dims} p {p:?}");
+            }
+            let mut xy = vec![[0.0; 2]; pts.len()];
+            field.displacement_xy_many(&pts, &mut xy);
+            for (m, p) in xy.iter().zip(&pts) {
+                let d = field.displacement3(*p);
+                assert_eq!([m[0].to_bits(), m[1].to_bits()], [d[0].to_bits(), d[1].to_bits()], "xy: dims {dims} p {p:?}");
+            }
+        }
+    }
+
+    /// timing of the three evaluations on a scoring-sized three-axis field (base + one level, 20 x 25 x 4 knots
+    /// each), one thread: `cargo test --release -p newvolim-bspline eval_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn eval_speed() {
+        let mut s = 12345u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let n = [20usize, 25, 4];
+        let mut grid = || {
+            let mut c = ControlGrid::zeros(3, n);
+            for v in c.values_mut() {
+                *v = (rnd() - 0.5) * 300.0;
+            }
+            c
+        };
+        let (g0, g1) = (grid(), grid());
+        let field = BSplineDisplacementV1 {
+            kind: BSPLINE_DISPLACEMENT_V1.into(),
+            frame: default_frame(),
+            axes: vec!["x".into(), "y".into(), "z".into()],
+            origin_um: vec![-1000.0, -1000.0, -300.0],
+            spacing_um: vec![1000.0, 1000.0, 400.0],
+            shape: vec![4, 25, 20],
+            ctrl_um: g0.clone(),
+            basis: BSPLINE_BASIS_UNIFORM_CUBIC.into(),
+            knot_origin_offset: -1,
+            levels: vec![BSplineLevel { origin_um: vec![-900.0, -900.0, -300.0], spacing_um: vec![1000.0, 1000.0, 400.0], shape: vec![4, 25, 20], ctrl_um: g1.clone(), extra: Default::default() }],
+            min_reader_version: Some(2),
+            extra: Default::default(),
+        };
+        let pts: Vec<[f64; 3]> = (0..1_000_000).map(|i| [(i % 1000) as f64 * 16.0, (i / 1000) as f64 * 20.0, 500.0]).collect();
+        let time = |name: &str, f: &dyn Fn() -> f64| {
+            let t = std::time::Instant::now();
+            let x = f();
+            println!("{name}: {:.1} ns/point (checksum {x})", t.elapsed().as_nanos() as f64 / pts.len() as f64);
+        };
+        time("reference", &|| {
+            pts.iter()
+                .map(|&p| {
+                    let a = evaluate_grid_reference(3, &field.origin_um, &field.spacing_um, &g0, p);
+                    let b = evaluate_grid_reference(3, &field.levels[0].origin_um, &field.levels[0].spacing_um, &g1, p);
+                    a[0] + b[0] + a[1] + b[1]
+                })
+                .sum()
+        });
+        time("displacement3", &|| pts.iter().map(|&p| field.displacement3(p)).map(|d| d[0] + d[1]).sum());
+        time("displacement3_many", &|| {
+            let mut out = vec![[0.0; 3]; pts.len()];
+            field.displacement3_many(&pts, &mut out);
+            out.iter().map(|d| d[0] + d[1]).sum()
+        });
+        time("displacement_xy_many", &|| {
+            let mut out = vec![[0.0; 2]; pts.len()];
+            field.displacement_xy_many(&pts, &mut out);
+            out.iter().map(|d| d[0] + d[1]).sum()
+        });
+    }
 
     #[test]
     fn an_all_zero_field_is_the_identity_and_any_control_breaks_it() {
