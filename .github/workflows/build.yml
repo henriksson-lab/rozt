@@ -1,10 +1,4 @@
 # Compile check on Linux, macOS and Windows. Desktop bundles are built by desktop.yml.
-#
-# ROZT builds against sibling checkouts by relative path, so this workflow lays them out the same way:
-#   $GITHUB_WORKSPACE/rozt              this repository
-#   $GITHUB_WORKSPACE/rozt/palace-dev   henriksson-lab/palace-dev (nested, versioned separately)
-#   $GITHUB_WORKSPACE/blockflow         henriksson-lab/blockflow
-# Sibling repositories are taken at their default branch head.
 name: build
 
 on:
@@ -33,14 +27,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: rozt
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/palace-dev
-          path: rozt/palace-dev
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/blockflow
-          path: blockflow
 
       - name: Placeholder UI bundle for the desktop app
         # The desktop crate bundles crates/newvolim-ui/dist (gitignored) as a resource; tauri-build
@@ -76,7 +62,7 @@ jobs:
       - name: Check workspace (without the server)
         working-directory: rozt
         shell: bash
-        run: cargo check --release --workspace --exclude newvolim-server --all-targets
+        run: cargo check --locked --release --workspace --exclude newvolim-server --all-targets
       - name: Check server
         working-directory: rozt
         shell: bash
@@ -85,7 +71,7 @@ jobs:
         run: |
           targets=--all-targets
           if [ "$RUNNER_OS" = Windows ]; then targets="--lib --bins"; fi
-          cargo check --release -p newvolim-server $targets
+          cargo check --locked --release -p newvolim-server $targets
       - name: Test bead workflow adapter
         if: runner.os == 'Linux'
         working-directory: rozt
@@ -93,4 +79,4 @@ jobs:
       - name: Check browser UI (wasm32)
         if: runner.os == 'Linux'
         working-directory: rozt
-        run: cargo check --release -p newvolim-ui --target wasm32-unknown-unknown
+        run: cargo check --locked --release -p newvolim-ui --target wasm32-unknown-unknown

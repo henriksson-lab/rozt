@@ -9,7 +9,7 @@ description = "The demand-driven residency loop as a client: scene plan, chunk c
 newvolim-protocol = { path = "../newvolim-protocol", default-features = false }
 newvolim-cache = { path = "../newvolim-cache" }
 newvolim-render = { path = "../newvolim-render", default-features = false }
-palace-core = { path = "../../palace-dev/palace-core", default-features = false }
+palace-core = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 futures = "0.3"
 

@@ -26,17 +26,17 @@ overlay-markers = ["newvolim-render/overlay-markers"]
 overlay-masks = ["newvolim-render/overlay-masks"]
 
 [dependencies]
-blockflow = { path = "../../../blockflow" }
+blockflow = { workspace = true }
 newvolim-io = { path = "../newvolim-io", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-render = { path = "../newvolim-render", default-features = false }
 newvolim-residency = { path = "../newvolim-residency" }
 newvolim-wgpu-frame = { path = "../newvolim-wgpu-frame", default-features = false, optional = true }
 newvolim-scene = { path = "../newvolim-scene" }
-palace-frame = { path = "../../palace-dev/palace-frame" }
-palace-core = { path = "../../palace-dev/palace-core" }
-palace-png = { path = "../../palace-dev/palace-png" }
-palace-wgpu = { path = "../../palace-dev/palace-wgpu", optional = true }
+palace-frame = { workspace = true }
+palace-core = { workspace = true, features = ["default"] }
+palace-png = { workspace = true }
+palace-wgpu = { workspace = true, optional = true }
 pollster = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

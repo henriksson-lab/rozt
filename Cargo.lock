@@ -871,6 +871,7 @@ dependencies = [
 [[package]]
 name = "blockflow"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "blockflow-cluster",
  "blockflow-image-dataset",
@@ -898,6 +899,7 @@ dependencies = [
 [[package]]
 name = "blockflow-cluster"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "serde",
  "serde_json",
@@ -906,6 +908,7 @@ dependencies = [
 [[package]]
 name = "blockflow-embedding"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "hnsw_rs",
  "ndarray 0.17.2",
@@ -916,6 +919,7 @@ dependencies = [
 [[package]]
 name = "blockflow-image-dataset"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "serde",
  "serde_json",
@@ -925,10 +929,12 @@ dependencies = [
 [[package]]
 name = "blockflow-label-edit"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 
 [[package]]
 name = "blockflow-progress"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "serde",
  "serde_json",
@@ -3660,6 +3666,7 @@ dependencies = [
 [[package]]
 name = "gs-core"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "serde",
  "serde_json",
@@ -4154,6 +4161,7 @@ dependencies = [
 [[package]]
 name = "id"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "bytemuck",
  "id-derive",
@@ -4164,6 +4172,7 @@ dependencies = [
 [[package]]
 name = "id-derive"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5811,6 +5820,7 @@ checksum = "60993920e071b0c9b66f14e2b32740a4e27ffc82854dcd72035887f336a09a28"
 [[package]]
 name = "ngff-label-map"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "serde",
  "serde_json",
@@ -5819,6 +5829,7 @@ dependencies = [
 [[package]]
 name = "ngff-object-table"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "csv",
  "serde",
@@ -6670,6 +6681,7 @@ dependencies = [
 [[package]]
 name = "palace-core"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "ahash",
  "array-init",
@@ -6711,6 +6723,7 @@ dependencies = [
 [[package]]
 name = "palace-frame"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "id",
  "palace-core",
@@ -6721,6 +6734,7 @@ dependencies = [
 [[package]]
 name = "palace-io"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "palace-core",
  "palace-zarr",
@@ -6729,6 +6743,7 @@ dependencies = [
 [[package]]
 name = "palace-png"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "ash",
  "bytemuck",
@@ -6742,6 +6757,7 @@ dependencies = [
 [[package]]
 name = "palace-wgpu"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "bytemuck",
  "palace-core",
@@ -6751,6 +6767,7 @@ dependencies = [
 [[package]]
 name = "palace-zarr"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "crc32c",
  "futures",
@@ -9011,6 +9028,7 @@ dependencies = [
 [[package]]
 name = "spatial-mesh-asset"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=8faa5e69b9de9d99464804c993f7cfc4e541f05b#8faa5e69b9de9d99464804c993f7cfc4e541f05b"
 dependencies = [
  "serde",
  "serde_json",
@@ -9121,6 +9139,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 [[package]]
 name = "state-link"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "derive_more 0.99.20",
  "state-link-derive",
@@ -9129,6 +9148,7 @@ dependencies = [
 [[package]]
 name = "state-link-derive"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/palace-dev.git?rev=8c815f67ff58a9595bb9f12268d9e4e0b029cae4#8c815f67ff58a9595bb9f12268d9e4e0b029cae4"
 dependencies = [
  "proc-macro2",
  "quote",

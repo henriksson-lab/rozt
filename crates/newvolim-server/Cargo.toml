@@ -100,12 +100,12 @@ anyhow = "1"
 bytes = "1"
 futures-util = "0.3"
 http-body = "1"
-blockflow = { path = "../../../blockflow", features = ["sam", "zarr"] }
-blockflow-progress = { path = "../../../blockflow/crates/blockflow-progress" }
-blockflow-embedding = { path = "../../../blockflow/crates/blockflow-embedding", optional = true }
+blockflow = { workspace = true, features = ["sam", "zarr"] }
+blockflow-progress = { workspace = true }
+blockflow-embedding = { workspace = true, optional = true }
 zarrs = { version = "0.18", features = ["filesystem"] }
 newvolim-io = { path = "../newvolim-io", default-features = false }
-blockflow-label-edit = { path = "../../../blockflow/crates/blockflow-label-edit" }
+blockflow-label-edit = { workspace = true }
 newvolim-portable = { path = "../newvolim-portable", default-features = false }
 newvolim-protocol = { path = "../newvolim-protocol" }
 newvolim-api-contracts = { path = "../newvolim-api-contracts" }
@@ -115,12 +115,12 @@ newvolim-residency = { path = "../newvolim-residency" }
 newvolim-cache = { path = "../newvolim-cache" }
 newvolim-scene = { path = "../newvolim-scene" }
 newvolim-render = { path = "../newvolim-render", default-features = false }
-ngff-object-table = { path = "../../../blockflow/crates/ngff-object-table" }
-ngff-label-map = { path = "../../../blockflow/crates/ngff-label-map" }
-palace-frame = { path = "../../palace-dev/palace-frame" }
-palace-core = { path = "../../palace-dev/palace-core" }
-palace-png = { path = "../../palace-dev/palace-png" }
-palace-wgpu = { path = "../../palace-dev/palace-wgpu" }
+ngff-object-table = { workspace = true }
+ngff-label-map = { workspace = true }
+palace-frame = { workspace = true }
+palace-core = { workspace = true, features = ["default"] }
+palace-png = { workspace = true }
+palace-wgpu = { workspace = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 serde_urlencoded = "0.7"

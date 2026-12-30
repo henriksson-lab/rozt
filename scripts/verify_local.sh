@@ -4,6 +4,7 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+repo_root=$PWD
 
 scripts/check_module_sizes.sh
 scripts/check_physical_layout.sh
@@ -22,20 +23,20 @@ cargo test --offline --release --workspace -q
 # Portable code coverage only; this is not a Windows/D3D12 adapter execution.
 cargo check --offline --release -p newvolim-wgpu-frame --target x86_64-pc-windows-gnu
 
-# Palace's GPU tests create Vulkan devices and must not compete in the Rust test harness.
-cargo test --offline --release -p palace-core -q -- --test-threads=1
-
 # Exercise the native host's complete bounded local-data path, including paired Palace PFM
 # transport and linked orthogonal panes, against the committed anisotropic fixture.
 cargo run --offline --release -q -p newvolim-desktop -- --smoke-local test-data/cells3d-anisotropic.ome.zarr
 
-# Operator and storage resource-use declarations stay backend-neutral; Vulkan conversion belongs
-# in the backend implementation rather than leaking into portable operator code.
-! rg -n 'vk::(AccessFlags2|PipelineStageFlags2)' palace-dev/palace-core/src/operators palace-dev/palace-core/src/storage/gpu.rs
-
-# Retarget Palace's actual entry/exit shaders through SPIR-V into both portable outputs.
+# Run Palace's own tests only when its optional development checkout is present.
 (
+    [ -f palace-dev/Cargo.toml ] || exit 0
     cd palace-dev
+    # Palace's GPU tests create Vulkan devices and run serially.
+    cargo test --offline --release -p palace-core -q -- --test-threads=1
+    # Check that operator and storage declarations stay backend-neutral.
+    if rg -n 'vk::(AccessFlags2|PipelineStageFlags2)' palace-core/src/operators palace-core/src/storage/gpu.rs; then
+        exit 1
+    fi
     # ZIP is a local OME-Zarr container option. Its append-only writer must finalize readable
     # archives and reject mutation operations rather than silently producing duplicate keys.
     cargo test --offline --release -q -p palace-zarr

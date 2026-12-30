@@ -1,7 +1,6 @@
 # Desktop app bundles (Tauri) for Linux, macOS and Windows, uploaded as workflow artifacts.
 #
-# Sibling repositories are laid out exactly as in build.yml (see the comment there). The bundles
-# contain the browser UI (built with trunk) and the desktop binary, which runs the ROZT server
+# The bundles contain the browser UI (built with trunk) and the desktop binary, which runs the ROZT server
 # in-process and doubles as the local job runner.
 # Each bundle's binary is also run headless (`--smoke-server`): it starts the embedded server on
 # a generated dataset, creates a catalog directory and runs an out-of-process inspection job.
@@ -9,8 +8,7 @@
 # Build time (see the comments at the steps):
 # - Every cargo invocation uses the environment `cargo tauri build` uses (MACOSX_DEPLOYMENT_TARGET
 #   on macOS), so the UI build, the bundle build and the unit tests share one set of artifacts.
-# - The target directory is cached per commit, including workspace members and path
-#   dependencies (palace-dev and the sibling repositories); source modification times are reset
+# - The target directory is cached per commit, including workspace members. Source modification times are reset
 #   from a manifest of Git blob ids so Cargo reuses the outputs of unchanged local crates.
 # - shaderc's C++ library is cached on its own and linked statically, so a pruned or cold
 #   target cache does not rebuild it with CMake.
@@ -60,14 +58,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: rozt
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/palace-dev
-          path: rozt/palace-dev
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/blockflow
-          path: blockflow
 
       - name: System packages (Linux)
         if: runner.os == 'Linux'
@@ -108,8 +98,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         id: rust-cache
         with:
-          # The root is crates/, so palace-dev (nested in the repository, not a workspace member)
-          # counts as outside the workspace and its artifacts are kept like the siblings'.
           workspaces: rozt/crates -> ../target
           key: desktop-v2
           cache-workspace-crates: true
@@ -121,8 +109,7 @@ jobs:
         shell: bash
         run: |
           py=python3; [ "$RUNNER_OS" = Windows ] && py=python
-          $py rozt/.github/scripts/source_mtimes.py apply ci-state/source-manifest.json \
-            rozt rozt/palace-dev blockflow
+          $py rozt/.github/scripts/source_mtimes.py apply ci-state/source-manifest.json rozt
 
       - name: Prebuilt shaderc
         id: shaderc
@@ -254,8 +241,7 @@ jobs:
           # recorded as changed, so the next run rebuilds what depends on them.
           git -C rozt status --short
           py=python3; [ "$RUNNER_OS" = Windows ] && py=python
-          $py rozt/.github/scripts/source_mtimes.py save ci-state/source-manifest.json \
-            rozt rozt/palace-dev blockflow
+          $py rozt/.github/scripts/source_mtimes.py save ci-state/source-manifest.json rozt
 
       - uses: actions/upload-artifact@v4
         with:
