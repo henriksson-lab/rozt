@@ -102,7 +102,7 @@ tables, our GUI) stays in newvolim.
 | Path | What |
 |---|---|
 | `/home/mahogny/github/claude/newvolim` | **this project** |
-| `<project>/palace-dev` | our fork of palace (`henriksson-lab/palace-dev`, at upstream `87ec9f7`), a subdirectory of this project — ours to edit freely. A second clone of the same fork is at `/home/mahogny/github/claude/volim/palace-dev`. |
+| `<project>/../palace-dev` | Optional development checkout of `henriksson-lab/palace-dev`. Cargo fetches the pinned revision from GitHub. |
 | `/home/mahogny/github/claude/omezarr_viewers-rs` | the existing 2D viewer — source of features, formats and UI to port |
 | `/data/henriksson/github/claude/volim` | research and decision docs (below) |
 

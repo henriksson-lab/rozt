@@ -29,8 +29,8 @@ cargo run --offline --release -q -p newvolim-desktop -- --smoke-local test-data/
 
 # Run Palace's own tests only when its optional development checkout is present.
 (
-    [ -f palace-dev/Cargo.toml ] || exit 0
-    cd palace-dev
+    [ -f ../palace-dev/Cargo.toml ] || exit 0
+    cd ../palace-dev
     # Palace's GPU tests create Vulkan devices and run serially.
     cargo test --offline --release -p palace-core -q -- --test-threads=1
     # Check that operator and storage declarations stay backend-neutral.
@@ -56,7 +56,7 @@ cargo run --offline --release -q -p newvolim-desktop -- --smoke-local test-data/
     cargo check --offline --release -q -p palace-core --no-default-features --target wasm32-unknown-unknown
     cargo run --offline --release -q -p palace-wgpu-spike
     cargo run --offline --release -q -p palace-wgpu-spike -- \
-        --raw-u16 ../test-data/cells3d-anisotropic.ome.zarr/0/c/0/0/0 --shape 8,32,32
+        --raw-u16 "$repo_root"/test-data/cells3d-anisotropic.ome.zarr/0/c/0/0/0 --shape 8,32,32
 )
 
 node scripts/test_ui_admission.mjs

@@ -20,7 +20,6 @@ members = [
     "crates/newvolim-assistant-protocol",
 ]
 resolver = "2"
-exclude = ["palace-dev"]
 
 [workspace.dependencies]
 blockflow = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "8faa5e69b9de9d99464804c993f7cfc4e541f05b" }
