@@ -35,7 +35,23 @@ annotations. A Rust server reads the data and runs analyses; you use it from a w
 
 ## Quick start
 
-Build the server and the browser application (Rust toolchain required):
+Set up these local checkouts before running Cargo. Paths are relative to the ROZT
+repository root. Cargo resolves optional path dependencies even when their features
+are disabled.
+
+| Checkout | Used for |
+|---|---|
+| [`palace-dev/`](https://github.com/henriksson-lab/palace-dev) | Rendering and frame handling |
+| [`../blockflow/`](https://github.com/henriksson-lab/blockflow) | Image processing, object tables, labels and meshes |
+
+Cargo fetches the pinned `img2omezarr` library for the server's `job-convert`
+feature. The converter selects its own `bioformats-rs` revision. Neither
+repository requires a local checkout.
+
+ROZT includes the Bead job adapter. The [Blockflow example executable](docs/server-configuration.md)
+is only needed to run that analysis. Viewing OME-Zarr images and `iss_spots` works without it.
+
+Build the server and the browser application with the Rust toolchain.
 
 ```bash
 cargo build --release -p newvolim-server

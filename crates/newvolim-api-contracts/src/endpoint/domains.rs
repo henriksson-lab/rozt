@@ -46,7 +46,7 @@ pub mod jobs {
 /// Image, volume, scene, and portable chunk transports.
 pub mod render {
     pub use super::super::endpoints::{
-        DatasetImageGroup, DatasetLayerPath, DatasetPath, DatasetPlanePath, DatasetPlaneProfile,
+        DatasetImageGroup, DatasetLayerPath, DatasetPath, DatasetPlanePath, DatasetPlaneProfile, DatasetSpectrum, SpectrumQuery, SpectrumResponse,
         DatasetZarr, DatasetsThumbnail, DisplayChannelEdit, DisplayChannels,
         DisplayComparisonRestore, DisplayInstanceOverlays, DisplayLayerAdd,
         DisplayLayerDeformation, DisplayLayerDeformationReload, DisplayLayerDeformations,

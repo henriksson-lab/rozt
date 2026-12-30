@@ -8,6 +8,7 @@ members = [
     "crates/newvolim-render",
     "crates/newvolim-scene",
     "crates/newvolim-server",
+    "crates/rozt-bead-job",
     "crates/newvolim-ui",
     "crates/newvolim-decode-bench",
     "crates/newvolim-wgpu-frame",
@@ -19,7 +20,3 @@ members = [
 ]
 resolver = "2"
 exclude = ["palace-dev"]
-
-# The adjacent converter consumes the unit-aware metadata API in this checkout.
-[patch."https://github.com/henriksson-lab/bioformats-rs.git"]
-bioformats = { path = "../bioformats-rs" }

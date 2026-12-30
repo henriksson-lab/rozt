@@ -71,31 +71,17 @@ Enable the bead/mucus/epithelium workflow with
 `--bead-job-executable /absolute/path/to/blockflow/target/release/bead-layer-distance`.
 Build it in the adjacent blockflow checkout using
 `cargo build --release -p blockflow-bead-layer-distance`.
-In **Jobs → New job → Bead to epithelium distance**, choose the input image and a
-separate output dataset name, then select **Analyze beads**. The workflow uses
-timepoint 0 with C-Blue beads in channel 0, AF488 epithelium in channel 1, and
-AF594 mucus in channel 2. Fitted-surface distance is the default; stained
-AF488 distance is experimental and opt-in. CPU/memory allocations, executable
-provenance, live block progress, logs, pause/resume, cancellation and retry use
-the existing durable job backend. The input stays unchanged; results include
-`bjorn-*` labels/tables and `bjorn-report/` with CSVs and QC images. The completed
-job also offers report downloads and an **Open output in ROZT** link.
+The server includes the [workflow adapter](../crates/rozt-bead-job/) by default.
+Only running the analysis requires the executable. Viewing existing labels or
+object tables works without it. `serve-teresa.sh` detects the adjacent release
+binary and accepts an override through `ROZT_BEAD_EXECUTABLE`.
 
-The API definition is `analysis.bead-layer-distance@1`; for example:
-
-```json
-{
-  "definitionId": "analysis.bead-layer-distance",
-  "inputDataset": "<dataset registry ID>",
-  "payload": {"distanceCapUm": 600, "stainedEpithelium": false},
-  "output": {"kind": "separateDataset", "configuredRootId": "teresa",
-    "relativeName": "bjorn/bead-analysis.ome.zarr", "conflictPolicy": "fail"}
-}
-```
-
-`serve-teresa.sh` enables this job when the adjacent release binary exists;
-`ROZT_BEAD_EXECUTABLE` can override that executable path. The server depends on
-the workflow adapter in `../imaging_bjorn/crates/rozt-bead-job`.
+**Jobs → New job → Bead to epithelium distance** uses timepoint 0 with C-Blue
+beads in channel 0, AF488 epithelium in channel 1, and AF594 mucus in channel 2.
+Fitted-surface distance is the default. Stained AF488 distance is experimental
+and opt-in. The server registers `analysis.bead-layer-distance@2` as an in-place
+job. Each selected input receives `bjorn-*` labels and tables and a
+`bjorn-report/` directory with CSVs and QC images.
 
 Probe the same ROZT plane composition and Blockflow SAM adapter without starting the server:
 

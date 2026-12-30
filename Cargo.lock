@@ -736,6 +736,7 @@ dependencies = [
 [[package]]
 name = "bioformats"
 version = "0.1.10"
+source = "git+https://github.com/henriksson-lab/bioformats-rs.git?rev=b05a410269368522b8141c95988401d1a0a5e587#b05a410269368522b8141c95988401d1a0a5e587"
 dependencies = [
  "bincode",
  "byteorder",
@@ -3796,9 +3797,8 @@ dependencies = [
 
 [[package]]
 name = "hdf5-pure-rust"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c339f436d2d529488122b95e0538c7e1d0b93550c4e206c1672c6913937e3529"
+version = "0.3.11"
+source = "git+https://github.com/henriksson-lab/hdf5-pure-rs.git?rev=6808710078ae74b7a804b82c30f27f1de379f111#6808710078ae74b7a804b82c30f27f1de379f111"
 dependencies = [
  "bitflags 2.13.2",
  "crc32fast",
@@ -3811,9 +3811,8 @@ dependencies = [
 
 [[package]]
 name = "hdf5-pure-rust-derive"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5564f679e68fc3b2107ed9d14507567386d6865840b354880e2624555c6e6e8f"
+version = "0.3.5"
+source = "git+https://github.com/henriksson-lab/hdf5-pure-rs.git?rev=6808710078ae74b7a804b82c30f27f1de379f111#6808710078ae74b7a804b82c30f27f1de379f111"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4245,10 +4244,12 @@ dependencies = [
 [[package]]
 name = "img2omezarr"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/img2omezarr.git?rev=0ea1612169fcb7d1fd763766c4d0070de0af00b6#0ea1612169fcb7d1fd763766c4d0070de0af00b6"
 dependencies = [
  "anyhow",
  "bioformats",
  "bytemuck",
+ "hdf5-pure-rust",
  "image",
  "ndarray 0.17.2",
  "num-traits",
@@ -8041,6 +8042,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

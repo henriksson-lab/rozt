@@ -421,7 +421,7 @@ fn ViewTab(is_2d: Signal<bool>) -> impl IntoView {
                 if let Some(pane)=PanePreset::from_layout_key(&key) { session.set_pane_preset(pane); }
                 else { match key.as_str(){ "xz"=>session.set_view_mode(ViewMode::Xz), "yz"=>session.set_view_mode(ViewMode::Yz), "3d"=>session.set_view_mode(ViewMode::Volume), _=>{} } }
             }>
-                <Show when=move||!is_2d.get()><option value="grid" prop:selected=move||session.resources.presentation().pane_preset().get()==PanePreset::VolumeReview&&session.resources.presentation().view_mode().get()==ViewMode::Grid>"2×2 review"</option></Show>
+                <option value="grid" prop:selected=move||session.resources.presentation().pane_preset().get()==PanePreset::VolumeReview&&session.resources.presentation().view_mode().get()==ViewMode::Grid>"2×2 review"</option>
                 <Show when=move||!is_2d.get() && compiled(UiCapability::Pane(PanePreset::VolumeGate))><option value="volume-gate" prop:selected=move||session.resources.presentation().pane_preset().get()==PanePreset::VolumeGate>"Volume + gate"</option></Show>
                 <Show when=move||!is_2d.get() && compiled(UiCapability::Pane(PanePreset::VolumeMovie))><option value="volume-movie" prop:selected=move||session.resources.presentation().pane_preset().get()==PanePreset::VolumeMovie>"3D + movie"</option></Show>
                 <option value="xy" prop:selected=move||session.resources.presentation().pane_preset().get()==PanePreset::TwoDReview&&session.resources.presentation().view_mode().get()==ViewMode::Xy>"XY"</option>

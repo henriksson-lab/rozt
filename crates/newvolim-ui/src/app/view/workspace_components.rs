@@ -47,7 +47,7 @@ fn pane_content_capability(content: PaneContent) -> Option<PaneCapability> {
         PaneContent::Lineage => Some(PaneCapability::TwoDLineage),
         PaneContent::TimeSeries => Some(PaneCapability::TwoDSeries),
         PaneContent::MovieEditor => Some(PaneCapability::TwoDMovie),
-        PaneContent::Slice(_) | PaneContent::Volume3D | PaneContent::Empty => None,
+        PaneContent::Slice(_) | PaneContent::Volume3D | PaneContent::Empty | PaneContent::Spectrum => None,
     }
 }
 
@@ -225,6 +225,7 @@ fn pane_content_view(id: crate::workspace_presentation::PaneId, content: PaneCon
     match content {
         PaneContent::Slice(plane) => view! { <OrthoPaneLeaf plane=plane pane_id=id/> }.into_any(),
         PaneContent::Volume3D => view! { <VolumePane pane_id=id/> }.into_any(),
+        PaneContent::Spectrum => view! { <super::spectrum_panel::SpectrumPanel pane=id.0/> }.into_any(),
         PaneContent::Empty => {
             view! { <section class="pane"><div class="pane-empty">"Empty pane"</div></section> }
                 .into_any()

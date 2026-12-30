@@ -2,7 +2,7 @@
 #
 # Sibling repositories are laid out exactly as in build.yml (see the comment there). The bundles
 # contain the browser UI (built with trunk) and the desktop binary, which runs the ROZT server
-# in-process and doubles as the local job runner. The unpublished bead-job adapter is excluded.
+# in-process and doubles as the local job runner.
 # Each bundle's binary is also run headless (`--smoke-server`): it starts the embedded server on
 # a generated dataset, creates a catalog directory and runs an out-of-process inspection job.
 #
@@ -68,27 +68,6 @@ jobs:
         with:
           repository: henriksson-lab/blockflow
           path: blockflow
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/img2omezarr
-          path: img2omezarr
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/bioformats-rs
-          path: bioformats-rs
-
-      - name: Stand-in for the unpublished bead-job adapter
-        shell: bash
-        run: |
-          mkdir -p imaging_bjorn/crates/rozt-bead-job/src
-          cat > imaging_bjorn/crates/rozt-bead-job/Cargo.toml <<'TOML'
-          [package]
-          name = "rozt-bead-job"
-          version = "0.1.0"
-          edition = "2021"
-          publish = false
-          TOML
-          echo '//! CI stand-in; the real crate is not published.' > imaging_bjorn/crates/rozt-bead-job/src/lib.rs
 
       - name: System packages (Linux)
         if: runner.os == 'Linux'
@@ -143,7 +122,7 @@ jobs:
         run: |
           py=python3; [ "$RUNNER_OS" = Windows ] && py=python
           $py rozt/.github/scripts/source_mtimes.py apply ci-state/source-manifest.json \
-            rozt rozt/palace-dev blockflow img2omezarr bioformats-rs
+            rozt rozt/palace-dev blockflow
 
       - name: Prebuilt shaderc
         id: shaderc
@@ -276,7 +255,7 @@ jobs:
           git -C rozt status --short
           py=python3; [ "$RUNNER_OS" = Windows ] && py=python
           $py rozt/.github/scripts/source_mtimes.py save ci-state/source-manifest.json \
-            rozt rozt/palace-dev blockflow img2omezarr bioformats-rs
+            rozt rozt/palace-dev blockflow
 
       - uses: actions/upload-artifact@v4
         with:

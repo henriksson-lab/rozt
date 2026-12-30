@@ -32,6 +32,10 @@ impl DatasetResolver {
         }
     }
 
+    pub(super) fn local_source_roots(&self) -> &[PathBuf] {
+        self.query.local_source_roots()
+    }
+
     pub(super) fn sessions(&self) -> SessionStore {
         self.sessions.clone()
     }

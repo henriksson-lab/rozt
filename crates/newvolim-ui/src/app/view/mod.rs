@@ -33,6 +33,7 @@ mod sidebar_feature_cards;
 pub(in crate::app) mod sidebar_saved_views;
 pub(in crate::app) mod slice_pane;
 pub(in crate::app) mod surface_controls;
+mod spectrum_panel;
 pub(in crate::app) mod workspace_components;
 
 pub(in crate::app) mod scene_context_menu;

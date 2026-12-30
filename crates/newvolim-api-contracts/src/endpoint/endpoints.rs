@@ -2158,6 +2158,39 @@ declare_compat_json_route!(
 declare_compat_json_route!(DatasetRegions, Get, "/v1/datasets/{dataset}/regions",
         path_params = DatasetPath, handler_path = String, query = RegionQuery, body = (),
         response = Vec<newvolim_protocol::RegionCount>, access = AccessClass::Read);
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpectrumQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pixel: Option<[u32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<serde_json::Value>,
+    pub mobility: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub struct SpectrumResponse {
+    pub pixels: usize,
+    pub mz: Vec<f64>,
+    pub intensity: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobility: Option<Vec<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wavelength: Option<Vec<f64>>,
+}
+
+declare_compat_json_route!(
+    DatasetSpectrum,
+    Post,
+    "/v1/datasets/{dataset}/spectrum",
+    path_params = DatasetPath,
+    handler_path = String,
+    query = NoParameters,
+    body = SpectrumQuery,
+    response = SpectrumResponse,
+    access = AccessClass::Read
+);
+
 declare_compat_json_route!(
     DatasetPlaneProfile,
     Get,

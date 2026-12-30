@@ -75,6 +75,10 @@ impl CatalogQuery {
         }
     }
 
+    pub(crate) fn local_source_roots(&self) -> &[PathBuf] {
+        self.config.policy.roots()
+    }
+
     pub(crate) fn snapshot(&self) -> Result<Arc<LiveCatalogSnapshot>, CatalogAccessError> {
         self.catalog
             .read()

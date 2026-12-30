@@ -24,6 +24,7 @@ fn content_token(content: PaneSlotContent) -> &'static str {
         PaneSlotContent::Xz => "xz",
         PaneSlotContent::Yz => "yz",
         PaneSlotContent::Volume => "volume",
+        PaneSlotContent::Spectrum => "spectrum",
     }
 }
 
@@ -33,6 +34,7 @@ fn content_from_token(token: &str) -> Option<PaneSlotContent> {
         "xz" => Some(PaneSlotContent::Xz),
         "yz" => Some(PaneSlotContent::Yz),
         "volume" => Some(PaneSlotContent::Volume),
+        "spectrum" => Some(PaneSlotContent::Spectrum),
         _ => None,
     }
 }
@@ -173,6 +175,7 @@ pub(in crate::app) fn PaneSlotControls(
                     <option value="xz">"XZ"</option>
                     <option value="yz">"YZ"</option>
                     <option value="volume">"3D"</option>
+                    <option value="spectrum">"Spectrum"</option>
                 </select>
             </label>
             <Show when=move || plane().is_some()>

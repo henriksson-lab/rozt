@@ -48,6 +48,7 @@ pub enum PaneContent {
     Volume3D,
     GateEditor,
     LineProfile,
+    Spectrum,
     Lineage,
     TimeSeries,
     MovieEditor,
@@ -182,6 +183,10 @@ pub fn apply_slot_contents(
                 let slot = usize::from(id.0);
                 match contents.get(slot).copied().flatten() {
                     Some(choice) => {
+                        if choice == PaneSlotContent::Spectrum {
+                            *content = PaneContent::Spectrum;
+                            return;
+                        }
                         *content = match choice.plane() {
                             Some(plane) => PaneContent::Slice(plane),
                             None if chosen_volume == Some(slot) => PaneContent::Volume3D,

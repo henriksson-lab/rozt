@@ -454,6 +454,7 @@ pub enum PaneSlotContent {
     Xz,
     Yz,
     Volume,
+    Spectrum,
 }
 
 impl PaneSlotContent {
@@ -462,7 +463,7 @@ impl PaneSlotContent {
             Self::Xy => Some(OrthogonalPlane::Xy),
             Self::Xz => Some(OrthogonalPlane::Xz),
             Self::Yz => Some(OrthogonalPlane::Yz),
-            Self::Volume => None,
+            Self::Volume | Self::Spectrum => None,
         }
     }
 

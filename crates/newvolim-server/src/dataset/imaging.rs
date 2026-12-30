@@ -193,6 +193,89 @@ pub(crate) async fn dataset_plane_profile(
     Ok(Json(profile))
 }
 
+pub(crate) async fn dataset_spectrum(
+    State(state): State<DatasetSessionRouteState>,
+    AxumPath(dataset): AxumPath<String>,
+    Json(query): Json<endpoints::SpectrumQuery>,
+) -> Result<Json<endpoints::SpectrumResponse>, CanonicalApiError> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::{io::AsyncWriteExt, process::Command, sync::Semaphore};
+
+    static QUERIES: Semaphore = Semaphore::const_new(2);
+    let fail = |status, message: &str| CanonicalApiError::new(status, message.into());
+    if query.pixel.is_some() == query.geometry.is_some() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Choose one pixel or one region",
+        ));
+    }
+    let root = state.resolver.resolve_dataset(&dataset)?;
+    let helper = std::env::var_os("ROZT_SPECTRUM_HELPER").ok_or_else(|| {
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Spectral queries are not configured on this server",
+        )
+    })?;
+    let python = std::env::var_os("ROZT_SPECTRUM_PYTHON").unwrap_or_else(|| "python3".into());
+    let _permit = QUERIES
+        .try_acquire()
+        .map_err(|_| fail(StatusCode::TOO_MANY_REQUESTS, "Spectral queries are busy"))?;
+    let request = serde_json::to_vec(&query)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "Invalid spectrum query"))?;
+    if request.len() > 256 * 1024 {
+        return Err(fail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Spectrum region is too large",
+        ));
+    }
+    let roots = std::env::join_paths(state.resolver.local_source_roots()).map_err(|_| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot pass local source roots to spectrum helper",
+        )
+    })?;
+    let output = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut child = Command::new(python)
+            .arg(helper)
+            .arg(root)
+            .env("ROZT_SPECTRUM_ALLOWED_ROOTS", roots)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("Missing helper input"))?;
+        input.write_all(&request).await?;
+        drop(input);
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| fail(StatusCode::GATEWAY_TIMEOUT, "Spectrum query timed out"))?
+    .map_err(|error| {
+        eprintln!("Cannot run spectrum helper: {error}");
+        fail(StatusCode::INTERNAL_SERVER_ERROR, "Spectrum helper failed")
+    })?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        let detail = match message.lines().next() {
+            Some(line) if !line.starts_with("Traceback") && !line.contains('/') => line,
+            _ => "The dataset could not provide this spectrum",
+        };
+        return Err(fail(StatusCode::BAD_REQUEST, detail));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map(Json)
+        .map_err(|_| {
+            fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Invalid spectrum helper response",
+            )
+        })
+}
+
 /// Serve a configured dataset asset without exposing its local path. This is intentionally a
 /// narrow byte transport: NGFF metadata interpretation and codec selection stay in the browser
 /// client, while source authorization remains at the server boundary.

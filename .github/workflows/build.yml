@@ -4,10 +4,6 @@
 #   $GITHUB_WORKSPACE/rozt              this repository
 #   $GITHUB_WORKSPACE/rozt/palace-dev   henriksson-lab/palace-dev (nested, versioned separately)
 #   $GITHUB_WORKSPACE/blockflow         henriksson-lab/blockflow
-#   $GITHUB_WORKSPACE/img2omezarr       henriksson-lab/img2omezarr
-#   $GITHUB_WORKSPACE/bioformats-rs     henriksson-lab/bioformats-rs ([patch] in Cargo.toml)
-#   $GITHUB_WORKSPACE/imaging_bjorn     not published: a stand-in manifest is generated and the
-#                                       server is checked without the `job-bead` feature.
 # Sibling repositories are taken at their default branch head.
 name: build
 
@@ -23,11 +19,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # Every default server feature except job-bead (its adapter crate is not published).
-  SERVER_FEATURES: >-
-    backend-local,backend-slurm,job-inspect,job-convert,job-measure,job-collection,job-movie,
-    job-registration,job-pyramid,job-sam,job-cellpose,job-stardist,renderer-native,renderer-portable,
-    overlay-scientific,source-local,source-http,source-s3
 
 jobs:
   check:
@@ -50,27 +41,6 @@ jobs:
         with:
           repository: henriksson-lab/blockflow
           path: blockflow
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/img2omezarr
-          path: img2omezarr
-      - uses: actions/checkout@v4
-        with:
-          repository: henriksson-lab/bioformats-rs
-          path: bioformats-rs
-
-      - name: Stand-in for the unpublished bead-job adapter
-        shell: bash
-        run: |
-          mkdir -p imaging_bjorn/crates/rozt-bead-job/src
-          cat > imaging_bjorn/crates/rozt-bead-job/Cargo.toml <<'TOML'
-          [package]
-          name = "rozt-bead-job"
-          version = "0.1.0"
-          edition = "2021"
-          publish = false
-          TOML
-          echo '//! CI stand-in; the real crate is not published.' > imaging_bjorn/crates/rozt-bead-job/src/lib.rs
 
       - name: Placeholder UI bundle for the desktop app
         # The desktop crate bundles crates/newvolim-ui/dist (gitignored) as a resource; tauri-build
@@ -115,7 +85,11 @@ jobs:
         run: |
           targets=--all-targets
           if [ "$RUNNER_OS" = Windows ]; then targets="--lib --bins"; fi
-          cargo check --release -p newvolim-server $targets --no-default-features --features "${SERVER_FEATURES// /}"
+          cargo check --release -p newvolim-server $targets
+      - name: Test bead workflow adapter
+        if: runner.os == 'Linux'
+        working-directory: rozt
+        run: cargo test --release -p rozt-bead-job
       - name: Check browser UI (wasm32)
         if: runner.os == 'Linux'
         working-directory: rozt

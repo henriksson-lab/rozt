@@ -104,4 +104,4 @@ cargo test --release -p newvolim-desktop
 
 `cargo tauri build` names the executable `rozt` (`target/release/rozt`); a plain `cargo build`
 leaves it as `newvolim-desktop`. The `job-bead` feature of the desktop crate enables the bead
-workflow when the `imaging_bjorn` adapter is checked out.
+workflow adapter. Running the workflow requires the Blockflow `bead-layer-distance` executable.

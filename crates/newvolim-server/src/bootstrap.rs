@@ -70,7 +70,7 @@ use crate::{
             set_dataset_layer_deformation, reload_dataset_layer_deformation,
             dataset_layer_deformations,
         },
-        imaging::{dataset_plane_profile, dataset_thumbnail, read_zarr_asset},
+        imaging::{dataset_plane_profile, dataset_spectrum, dataset_thumbnail, read_zarr_asset},
         labels::{
             dataset_feature_presence, dataset_features, dataset_label_plane_ids,
             dataset_label_value, dataset_objects,
@@ -1255,6 +1255,7 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::SegmentationsRestore, _, _>(restore_dataset_segmentation)
         .bound_json_route::<endpoints::DatasetRegions, _, _>(dataset_region_counts)
         .bound_json_route::<endpoints::DatasetPlaneProfile, _, _>(dataset_plane_profile)
+        .bound_json_route::<endpoints::DatasetSpectrum, _, _>(dataset_spectrum)
         .bound_json_route::<endpoints::DisplayChannels, _, _>(dataset_channels)
         .bound_json_route::<endpoints::DisplayChannelEdit, _, _>(set_dataset_channel)
         .bound_json_route::<endpoints::AnnotationsInstanceSources, _, _>(instance_annotation_layers)
