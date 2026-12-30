@@ -1,0 +1,17 @@
+[package]
+name = "newvolim-bspline"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "bspline_displacement_v1 fields: the document, point evaluation, Jacobians and fold limits, shared by ROZT and the stitching pipeline"
+
+[dependencies]
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+# Encoded control grids (pure Rust; also built into the wasm UI).
+base64 = "0.22"
+miniz_oxide = "0.8"
+
+[dev-dependencies]
+rmp-serde = "1.3"

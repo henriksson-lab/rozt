@@ -47,14 +47,45 @@ round-tripped verbatim, so producers may add provenance additively).
 * **Levels** (since 2026-11-23): optional `"levels": [{"origin_um", "spacing_um", "shape",
   "ctrl_um"}, ...]`.
   - These are further grids over the same axes, summed with the base grid
-    (`D = D_base + sum D_level`); at most 4 grids in total.
+    (`D = D_base + sum D_level`); at most 8 grids in total (4 before 2026-12-20).
   - Writers set `"min_reader_version": 2` when levels are present. Readers reject a document
-    whose `min_reader_version` exceeds what they implement (ROZT and `bspline_v1.py`: 2).
+    whose `min_reader_version` exceeds what they implement (ROZT and `bspline_v1.py`: 3).
   - The editor may store any of the grids in the base position; only the sum is meaningful.
+* **Encoded grids** (since 2026-12-16, reader version 3): any `ctrl_um` (base or level) may be
+  `{"encoding": "f64le_shuffle_zlib_base64", "shape": [components, (nz,) ny, nx], "data": "..."}`
+  instead of nested arrays: the same values in the same `[component][(z)][y][x]` order as
+  little-endian f64, byte-shuffled (all first bytes, then all second bytes, ...), zlib-compressed
+  (RFC 1950) and base64-encoded. It is lossless; `f32le_shuffle_zlib_base64` (4-byte values) is
+  also read. ROZT writes grids of at least 64 values this way and then sets
+  `"min_reader_version": 3`; smaller grids stay nested arrays. Readers keep accepting nested
+  arrays, so documents written by the pipeline need no change. `bspline_v1.py` has
+  `ctrl_array()` / `encode_ctrl()`. On whole-organ views (76 three-axis fields) the grids shrink
+  about 5x.
 * The fold limit (section 11) applies to the sum: the bounds of the base and of every level add
   up to at most 0.25.
-* Validation: finite values, positive spacing, `ctrl_um` exactly `[2][ny][nx]`,
-  `1 <= ny*nx <= 65536`.
+* Validation: finite values, positive spacing, `ctrl_um` exactly `[components][(nz)][ny][nx]`,
+  and the size limits below.
+
+### Size limits (2026-12-20)
+
+The constants live in `crates/newvolim-bspline` (re-exported by `newvolim-protocol`):
+
+| Limit | Value | What sets it |
+|---|---|---|
+| grids per field (`BSPLINE_MAX_GRIDS`) | 8 | one sampler per grid in the 2D warp shader (texture units 1..8, displacement map on 9; WebGL2 guarantees 16); the 3D raycaster's level loop (`MAX_DISPLACEMENT_LEVELS`, injected into the shader) |
+| knots per axis (`BSPLINE_MAX_KNOTS_PER_AXIS`) | 1024 | 3D texture size (WebGL2 guarantees 256, desktop GPUs 2048+; the viewer checks `MAX_3D_TEXTURE_SIZE` before uploading and names the grid if it does not fit); the refits factor one `n x n` matrix per axis |
+| control points per grid (`BSPLINE_MAX_CONTROL_POINTS`) | 262 144 (65 536 before) | also the bound on an encoded grid's declared shape before inflating it (no zlib bombs) |
+| control points per field (`BSPLINE_MAX_TOTAL_CONTROL_POINTS`) | 524 288 | payload: at three components of incompressible f64 the encoded document is at most 16.8 MB (measured 14.7 MB; nested arrays would be 29.9 MB), inside the 32 MiB limit of the deformation PUT (`DEFORMATION_BODY_LIMIT`, raised from axum's 2 MiB) and of the snapshot routes |
+
+Measured costs at the limits: encoding the largest field 1.8 s, decoding 0.08 s; coarsening a
+1024 x 16 x 1 grid about 4 s and 1024 x 64 x 1 about 16 s (dominated by evaluating the fine field
+on the dense sample grid; the least-squares solve now factors one matrix per axis for all sample
+lines, bit-identical to the former per-line solve). The 3D raycaster accepts up to 2^24
+coefficient floats (64 MiB, half of Vulkan's guaranteed storage range) over all displaced
+sources of one frame (2^22 before: whole_v19b's 76 fields, 2.2 M control points = 6.6 M floats,
+were refused) and stores buffer offsets as u32 bits, exact past 2^24 words.
+A snapshot (shared view, restore) still carries every layer's field in one 32 MiB body: typical
+whole-organ views are about 1 MB encoded, but many fields near the per-field limit would not fit.
 
 ### Exact convention
 
@@ -126,6 +157,10 @@ At the knot `(2000, 2400)` itself, `D_x = (2/3)^2 * 100 = 44.444 um` and
 (`crates/newvolim-protocol/src/coordinates/bspline.rs`, `scripts/bspline/bspline_v1.py`).
 
 ### Reference implementation
+
+The Rust implementation of the document, its evaluation, Jacobians (`jacobian3`, `det`,
+`det_in_plane`) and fold limits is the crate `crates/newvolim-bspline`; ROZT's protocol re-exports
+it and the stitching pipeline (fit, export, renders) links the same crate through `zwarp`.
 
 `scripts/bspline/bspline_v1.py` (numpy only) reads/writes the document, evaluates `D`, and is the
 oracle used by the browser acceptance test. Copy or import it from the stitching pipeline:
@@ -563,4 +598,45 @@ sidecar has knot (3, 2) = (3000, -2600) um, fold bound 0.389:
 
 `--clamp-test` flaked once: the first warped image timed out at 96.7 s and then passed on rerun.
 At the default 1000 px height the 3D pane is 8 px taller and every shift scales by 425/417.
+
+## 12. Viewer parity with the shared evaluation (2026-12-20)
+
+The pipeline (fit, export, `zwarp` renders) and every CPU path of ROZT (planning, picking, knot
+solving, `sample_voxel`) evaluate fields with `newvolim-bspline` in f64. Two GPU shaders
+re-implement the same sum: the 2D WebGL2 warp fragment shader and the 3D Palace raycaster. They
+differ from the shared evaluation in:
+
+1. **Arithmetic: f32 instead of f64.** WebGL2 has no f64, and Palace's shader uses f32. With
+   layer-physical coordinates up to about 30 000 um the f32 step is about 2 nm and the
+   displacement error about 1e-5 um, i.e. below 1e-4 of a voxel (OPT 21 um, BLAZE 0.5-4 um). The
+   only visible effect is a sample that lies within that distance of a voxel boundary flipping to
+   the neighbour voxel under nearest sampling: isolated single pixels, not systematic. Emulating
+   f64 (double-float pairs) would cost about 10x shader ALU for no visible gain: not proposed.
+2. **Sampling: nearest voxel instead of linear.** The warp shader takes `floor(voxel)` and one
+   `texelFetch` (as ROZT's undeformed 2D path does); `zwarp` renders like
+   `scipy.ndimage.map_coordinates(order=1, mode='constant', cval=0)` (bilinear in-plane,
+   trilinear with z). Both use the same voxel-centre geometry, so nearest = rounding the
+   pipeline's continuous coordinate; images differ by sub-voxel interpolation, and at the tissue
+   edge the pipeline blends towards 0 over the last half voxel while the viewer stops at the voxel
+   border.
+3. **Resolution: the viewer samples the pyramid level of the current zoom**, the pipeline its
+   own pitch (level 0 or a chosen level). Display semantics, not a defect.
+
+What a matching viewer needs (2), and its size:
+
+* Shader: 8 `texelFetch` (or 4 in an XY pane on one z slice) with trilinear weights instead of
+  one, done by hand because `R32UI` textures are not filterable; out-of-layer neighbours count
+  as 0 (`cval=0`). About 30 lines in `plane_gl_warp.rs` and the same for the undeformed path.
+* Box planning: a fragment then reads the voxel pair around its coordinate, which may lie in the
+  neighbouring box. `plan_warp_boxes` / `crop_chunk_words` must add a one-voxel halo to every
+  box (including the cropped normal axis), and the "sample exactly one box" rule becomes "the box
+  whose interior holds `floor(voxel)`". About 100 lines plus the planner tests, and larger
+  textures (a few percent).
+* Cost: 8x texel fetches per fragment; the pre-pass already removes the field evaluation cost.
+* Verification: the browser pixel oracle (`bspline_browser_acceptance.py`) would compare against
+  a bilinear oracle instead of nearest.
+
+Estimate: 1.5-2 days including the planner halo and browser re-acceptance; it also changes how
+every undeformed layer looks unless restricted to the warp path, which needs a product decision.
+Not implemented. (1) and (3) need nothing.
 

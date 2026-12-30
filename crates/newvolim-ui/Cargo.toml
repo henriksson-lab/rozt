@@ -70,6 +70,8 @@ serde_urlencoded = "0.7"
 # `palace-core` reaches getrandom 0.3 transitively; the browser backend is opt-in (plus the
 # `getrandom_backend="wasm_js"` cfg in .cargo/config.toml).
 getrandom = { version = "0.3", features = ["wasm_js"] }
+# gzip of large JSON request bodies (pure Rust backend).
+flate2 = "1"
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
 gloo-timers = { version = "0.3", features = ["futures"] }
 js-sys = "0.3"

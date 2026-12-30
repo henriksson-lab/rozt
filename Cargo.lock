@@ -5533,6 +5533,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "newvolim-bspline"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "miniz_oxide 0.8.9",
+ "rmp-serde",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "newvolim-cache"
 version = "0.1.0"
 
@@ -5631,6 +5643,7 @@ dependencies = [
 name = "newvolim-protocol"
 version = "0.1.0"
 dependencies = [
+ "newvolim-bspline",
  "rmp-serde",
  "schemars 1.2.2",
  "serde",
@@ -5701,6 +5714,7 @@ dependencies = [
  "bytes",
  "clap",
  "csv",
+ "flate2",
  "fs2",
  "futures-util",
  "http-body",
@@ -5744,6 +5758,7 @@ dependencies = [
  "wgpu",
  "windows-sys 0.61.2",
  "zarrs 0.18.3",
+ "zstd",
 ]
 
 [[package]]
@@ -5751,6 +5766,7 @@ name = "newvolim-ui"
 version = "0.1.0"
 dependencies = [
  "blockflow-label-edit",
+ "flate2",
  "futures",
  "getrandom 0.3.4",
  "gloo-net",

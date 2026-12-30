@@ -30,11 +30,12 @@ void main(){ vec2 p=points[gl_VertexID]; vec2 w=quadOrigin+quadU*p.x+quadV*p.y; 
 
 const WARP_FRAGMENT_COMMON: &str = r#"
 uniform highp sampler3D field0; uniform highp sampler3D field1; uniform highp sampler3D field2; uniform highp sampler3D field3;
+uniform highp sampler3D field4; uniform highp sampler3D field5; uniform highp sampler3D field6; uniform highp sampler3D field7;
 uniform vec3 physOrigin; uniform vec3 physH; uniform vec3 physV;
 uniform mat3 voxLinear; uniform vec3 voxOffset; uniform ivec3 boxSize; flat in ivec4 box;
 uniform bool hasField; uniform int fieldDims; uniform int fieldLevels; uniform ivec3 fieldAxes;
 uniform int evalDims; uniform ivec3 evalAxes;
-uniform vec3 fieldOrigin[4]; uniform vec3 fieldInvSpacing[4]; uniform ivec3 fieldShape[4];
+uniform vec3 fieldOrigin[8]; uniform vec3 fieldInvSpacing[8]; uniform ivec3 fieldShape[8];
 uniform vec2 windowRange; uniform vec3 channelColor; uniform float opacity; uniform bool inverted; uniform float magnitudeUm;
 in vec2 paneWorld; out vec4 outputColor;
 uniform mat3x2 cameraFrame; uniform vec2 viewport; uniform vec4 glViewport;
@@ -61,6 +62,10 @@ vec3 displacement(vec3 p){
   if(fieldLevels>1) d+=evalLevel(field1,fieldOrigin[1],fieldInvSpacing[1],fieldShape[1],p);
   if(fieldLevels>2) d+=evalLevel(field2,fieldOrigin[2],fieldInvSpacing[2],fieldShape[2],p);
   if(fieldLevels>3) d+=evalLevel(field3,fieldOrigin[3],fieldInvSpacing[3],fieldShape[3],p);
+  if(fieldLevels>4) d+=evalLevel(field4,fieldOrigin[4],fieldInvSpacing[4],fieldShape[4],p);
+  if(fieldLevels>5) d+=evalLevel(field5,fieldOrigin[5],fieldInvSpacing[5],fieldShape[5],p);
+  if(fieldLevels>6) d+=evalLevel(field6,fieldOrigin[6],fieldInvSpacing[6],fieldShape[6],p);
+  if(fieldLevels>7) d+=evalLevel(field7,fieldOrigin[7],fieldInvSpacing[7],fieldShape[7],p);
   return d; }
 // The displacement of this fragment: evaluated here, or (sampledField) read from the layer's
 // per-pane pre-pass, which ran this same function at the same pixel centre.
@@ -105,6 +110,9 @@ fn fragment_source(float: bool) -> String {
     )
 }
 
+const FIELD_SAMPLERS: [&str; MAX_FIELD_LEVELS] =
+    ["field0", "field1", "field2", "field3", "field4", "field5", "field6", "field7"];
+
 pub(super) struct WarpProgram {
     value: WebGlProgram,
     uniforms: std::collections::HashMap<&'static str, WebGlUniformLocation>,
@@ -119,6 +127,10 @@ const UNIFORMS: &[&str] = &[
     "field1",
     "field2",
     "field3",
+    "field4",
+    "field5",
+    "field6",
+    "field7",
     "physOrigin",
     "physH",
     "physV",
@@ -354,7 +366,9 @@ impl WarpBank {
 }
 
 /// Largest number of summed control grids the warp shader evaluates.
-pub(super) const MAX_FIELD_LEVELS: usize = 4;
+/// Grids per field the warp shader sums (texture units 1..=8; the protocol admits as many).
+pub(super) const MAX_FIELD_LEVELS: usize = 8;
+const _: () = assert!(MAX_FIELD_LEVELS == newvolim_protocol::BSPLINE_MAX_GRIDS);
 
 #[derive(Clone)]
 pub(super) struct ResidentField {
@@ -376,9 +390,19 @@ fn nearest_parameters(gl: &Gl, target: u32) {
     gl.tex_parameteri(target, Gl::TEXTURE_MAX_LEVEL, 0);
 }
 
-pub(super) fn upload_field(gl: &Gl, field: &RawWarpField) -> Result<ResidentField, String> {
+pub(super) fn upload_field(
+    gl: &Gl,
+    field: &RawWarpField,
+    max_3d_texture_size: u32,
+) -> Result<ResidentField, String> {
     if field.levels.is_empty() || field.levels.len() > MAX_FIELD_LEVELS {
         return Err(format!("a displacement needs 1 to {MAX_FIELD_LEVELS} grid levels"));
+    }
+    if let Some(level) = field.levels.iter().find(|level| level.counts.iter().any(|n| *n > max_3d_texture_size)) {
+        return Err(format!(
+            "a displacement grid of {:?} knots exceeds this GPU's 3D texture limit of {max_3d_texture_size} per axis",
+            level.counts
+        ));
     }
     let mut levels = Vec::with_capacity(field.levels.len());
     let mut bytes = 0;
@@ -454,7 +478,9 @@ pub(super) enum WarpMode {
 }
 
 /// Texture unit of the per-pane displacement map.
-pub(super) const DISPLACEMENT_UNIT: u32 = 5;
+/// After the volume (unit 0) and the field levels (units 1..=8); WebGL2 guarantees 16 fragment
+/// texture units.
+pub(super) const DISPLACEMENT_UNIT: u32 = 1 + MAX_FIELD_LEVELS as u32;
 
 #[derive(Default)]
 pub(super) struct WarpDrawState {
@@ -489,7 +515,7 @@ pub(super) fn draw(
         *state = WarpDrawState { program: Some(float), ..WarpDrawState::default() };
         gl.uniform1i(program.at("volume"), 0);
         for l in 0..MAX_FIELD_LEVELS {
-            gl.uniform1i(program.at(["field0", "field1", "field2", "field3"][l]), 1 + l as i32);
+            gl.uniform1i(program.at(FIELD_SAMPLERS[l]), 1 + l as i32);
         }
         gl.uniform1i(program.at("displacementMap"), DISPLACEMENT_UNIT as i32);
     }

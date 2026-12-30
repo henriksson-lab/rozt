@@ -24,6 +24,17 @@ pub(crate) trait ContractRouterExt<S> {
         H: TypedContractHandler<R, S, T>,
         T: 'static;
 
+    /// [`Self::bound_json_route`] with its own request body limit, counted after request
+    /// decompression (the router inflates `Content-Encoding` request bodies as a stream).
+    fn bound_json_limited_route<R, H, T>(self, handler: H, limit: usize) -> Self
+    where
+        R: newvolim_api_contracts::TypedJsonRouteContract<Error = newvolim_protocol::ApiProblem>,
+        R::Query: serde::de::DeserializeOwned,
+        R::Body: serde::de::DeserializeOwned,
+        R::Response: serde::Serialize,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static;
+
     fn bound_transport_route<R, H, T>(self, handler: H) -> Self
     where
         R: newvolim_api_contracts::RouteContract<Error = newvolim_protocol::ApiProblem>,
@@ -67,6 +78,31 @@ where
                     .gzip(true)
                     .zstd(true)
                     .quality(CompressionLevel::Fastest),
+            ),
+        )
+    }
+
+    fn bound_json_limited_route<R, H, T>(self, handler: H, limit: usize) -> Self
+    where
+        R: newvolim_api_contracts::TypedJsonRouteContract<Error = newvolim_protocol::ApiProblem>,
+        R::Query: serde::de::DeserializeOwned,
+        R::Body: serde::de::DeserializeOwned,
+        R::Response: serde::Serialize,
+        H: TypedContractHandler<R, S, T>,
+        T: 'static,
+    {
+        register_contract_method::<R, _, T, S>(
+            self,
+            Handler::layer(
+                handler,
+                tower::ServiceBuilder::new()
+                    .layer(
+                        CompressionLayer::new()
+                            .gzip(true)
+                            .zstd(true)
+                            .quality(CompressionLevel::Fastest),
+                    )
+                    .layer(axum::extract::DefaultBodyLimit::max(limit)),
             ),
         )
     }
