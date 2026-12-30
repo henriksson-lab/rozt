@@ -68,7 +68,7 @@ round-tripped verbatim, so producers may add provenance additively).
 
 ### Size limits (2026-12-20)
 
-The constants live in `crates/newvolim-bspline` (re-exported by `newvolim-protocol`):
+Blockflow defines the following limits in `crates/blockflow-bspline`. ROZT re-exports them through `newvolim-protocol`.
 
 | Limit | Value | What sets it |
 |---|---|---|
@@ -158,9 +158,9 @@ At the knot `(2000, 2400)` itself, `D_x = (2/3)^2 * 100 = 44.444 um` and
 
 ### Reference implementation
 
-The Rust implementation of the document, its evaluation, Jacobians (`jacobian3`, `det`,
-`det_in_plane`) and fold limits is the crate `crates/newvolim-bspline`; ROZT's protocol re-exports
-it and the stitching pipeline (fit, export, renders) links the same crate through `zwarp`.
+[Blockflow’s B-spline crate](https://github.com/henriksson-lab/blockflow/tree/2fae90fb275a78e4bfb7dc29a1945cc4811b60fb/crates/blockflow-bspline) owns the field document, evaluation, Jacobians (`jacobian3`, `det`, `det_in_plane`) and fold bounds.
+ROZT re-exports the field types through `newvolim-protocol`. Import `newvolim_protocol::BSplineEdit`
+to apply the viewer’s edit acceptance rules with `admit_edit`. The stitching pipeline uses the shared crate through `ulf_core`.
 
 `scripts/bspline/bspline_v1.py` (numpy only) reads/writes the document, evaluates `D`, and is the
 oracle used by the browser acceptance test. Copy or import it from the stitching pipeline:
@@ -602,7 +602,7 @@ At the default 1000 px height the 3D pane is 8 px taller and every shift scales 
 ## 12. Viewer parity with the shared evaluation (2026-12-20)
 
 The pipeline (fit, export, `zwarp` renders) and every CPU path of ROZT (planning, picking, knot
-solving, `sample_voxel`) evaluate fields with `newvolim-bspline` in f64. Two GPU shaders
+solving, `sample_voxel`) evaluate fields with `blockflow-bspline` in f64. Two GPU shaders
 re-implement the same sum: the 2D WebGL2 warp fragment shader and the 3D Palace raycaster. They
 differ from the shared evaluation in:
 

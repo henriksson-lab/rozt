@@ -60,7 +60,7 @@ pub use common::view::{
 };
 pub use coordinates::axis::{Axis3, Xyz, Zyx};
 pub use coordinates::bspline::{
-    bspline_basis, bspline_weights, BSplineDisplacementV1, BSplineFoldViolation, LayerDeformation,
+    bspline_basis, bspline_weights, BSplineDisplacementV1, BSplineEdit, BSplineFoldViolation, LayerDeformation,
     LayerDeformationEdit, LayerDeformationExport, LayerDeformationsResponse, SavedLayerDeformation,
     BSPLINE_DISPLACEMENT_V1, BSPLINE_MAX_GRIDS, BSPLINE_MAX_JACOBIAN_ENTRY, BSPLINE_READER_VERSION,
     BSPLINE_ENCODED_GRID_MIN_VALUES, BSPLINE_ENCODED_GRID_READER_VERSION, BSPLINE_GRID_ENCODING_F32,

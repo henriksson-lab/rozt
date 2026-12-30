@@ -12,7 +12,7 @@ default = []
 label-map-types = []
 
 [dependencies]
-newvolim-bspline = { path = "../newvolim-bspline" }
+blockflow-bspline.workspace = true
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

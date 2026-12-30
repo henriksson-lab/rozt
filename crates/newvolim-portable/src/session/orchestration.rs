@@ -13,6 +13,7 @@ use newvolim_io::{
     DatasetMetadata, MetadataError, TimeSelectionPolicy,
 };
 use newvolim_protocol::{
+    BSplineEdit,
     ChannelSummary, ImageInstanceDisplayState, LayerChannelSummary, PinnedDatasetVersion,
 };
 use newvolim_render::{
