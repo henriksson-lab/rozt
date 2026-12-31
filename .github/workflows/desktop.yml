@@ -159,7 +159,17 @@ jobs:
           tmp="$RUNNER_TEMP/tauri-cli"
           mkdir -p "$tmp"
           curl -fsSL --retry 3 -o "$tmp/cli.$ext" "$url"
-          if [ "$ext" = tgz ]; then tar -xzf "$tmp/cli.$ext" -C "$tmp"; else unzip -o -q "$tmp/cli.$ext" -d "$tmp"; fi
+          case "$RUNNER_OS" in
+            Linux) tar -xzf "$tmp/cli.tgz" -C "$tmp" ;;
+            Windows)
+              pwsh -NoProfile -Command '
+                $ErrorActionPreference = "Stop"
+                $dir = Join-Path $env:RUNNER_TEMP "tauri-cli"
+                Expand-Archive -LiteralPath (Join-Path $dir "cli.zip") -DestinationPath $dir -Force
+              '
+              ;;
+            macOS) unzip -o -q "$tmp/cli.zip" -d "$tmp" ;;
+          esac
           bin="$HOME/.cargo/bin"
           mkdir -p "$bin"
           if [ -f "$tmp/cargo-tauri.exe" ]; then cp "$tmp/cargo-tauri.exe" "$bin/"; else install -m 755 "$tmp/cargo-tauri" "$bin/"; fi
