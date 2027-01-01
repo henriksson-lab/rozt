@@ -176,7 +176,7 @@ move before the fixes saturated the thread.
 Where the time went per pan (before), and what was fixed:
 
 1. **wasm constructors on every JS->wasm call, ~270 ms (a third of the pan).** The route
-   registry (`inventory::submit!` in `newvolim-api-contracts`) gave the UI wasm link-time
+   registry (`inventory::submit!` in `rozt-api-contracts`) gave the UI wasm link-time
    constructors, so wasm-bindgen wrapped every export (`command_export`) to re-run
    `__wasm_call_ctors` and every route registration on each call, including every externref
    allocation and timer callback. Browser builds never read that registry; it is now compiled
@@ -541,7 +541,7 @@ now bound by the software-rendered client (main thread busy), not by the server.
 Test notes: browser runs used SwiftShader (`--disable-gpu`), because the shared GPU had no
 memory left for a hardware WebGL context (`GL_OUT_OF_MEMORY`, context lost); the 2D timings
 above are server-side and the replay does not involve a browser. `chunk_cache_serves_repeat_frames...`
-in newvolim-portable fails at its first cache-statistics assertion, before any code touched here.
+in rozt-portable fails at its first cache-statistics assertion, before any code touched here.
 
 ### Identity fields, occupancy and client hot spots (07efb52 .. f46e62b)
 
@@ -622,13 +622,13 @@ directory. 3D reaches a final frame for the v2d view on a CPU-Vulkan test server
 git worktree add --detach /big/henriksson/cargo-target/newvolim-deploy-src <newvolim commit>
 (cd palace-dev && git worktree add --detach /big/henriksson/cargo-target/newvolim-deploy-src/palace-dev <palace commit>)
 cd /big/henriksson/cargo-target/newvolim-deploy-src
-CARGO_TARGET_DIR=/big/henriksson/cargo-target/newvolim-deploy cargo build --release -p newvolim-server
+CARGO_TARGET_DIR=/big/henriksson/cargo-target/newvolim-deploy cargo build --release -p rozt-server
 ```
 
 To move it, run `git -C <worktree> checkout --detach <commit>` in each worktree and rebuild.
 Restart 9876 with the same arguments as `scripts/serve-teresa.sh` (plus
 `--palace-gpu-cache-max-bytes 6442450944`), using the binary
-`/big/henriksson/cargo-target/newvolim-deploy/release/newvolim-server` from the repository
+`/big/henriksson/cargo-target/newvolim-deploy/release/rozt-server` from the repository
 directory. The UI is published as usual with `scripts/publish-teresa-ui.sh`. Current pair: newvolim
 `7abad1e`, palace-dev `89dd325`.
 

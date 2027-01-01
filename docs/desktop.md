@@ -1,6 +1,6 @@
 # ROZT desktop app
 
-The desktop app (`crates/newvolim-desktop`, product name **ROZT**) is the browser UI in a native
+The desktop app (`crates/rozt-desktop`, product name **ROZT**) is the browser UI in a native
 window. It runs the complete ROZT server inside the app, privately on a random `127.0.0.1` port,
 and points the window at it. The page uses exactly the same HTTP and WebSocket routes as in a
 browser, so viewing, annotation, segmentation, registration, jobs and every other server feature
@@ -71,7 +71,7 @@ links and junctions but re-resolves paths, so it is not race-free against anothe
 swapping folders. This is acceptable for a private single-user server and is enabled only by the
 desktop build (`desktop-path-capability` feature); the standalone server keeps failing closed
 there. The embedded server has authentication off: any program of any user on the same computer
-that finds the loopback port can use it, as with a locally started `newvolim-server`.
+that finds the loopback port can use it, as with a locally started `rozt-server`.
 
 ## Building
 
@@ -82,26 +82,26 @@ Release builds only (see `AGENTS.md`). Requirements: the Rust toolchain with the
 workflow.
 
 ```bash
-(cd crates/newvolim-ui && trunk build --release)          # the UI bundled into the app
-(cd crates/newvolim-desktop && cargo tauri build --bundles appimage,deb)   # Linux
+(cd crates/rozt-ui && trunk build --release)          # the UI bundled into the app
+(cd crates/rozt-desktop && cargo tauri build --bundles appimage,deb)   # Linux
 #                                     macOS: --bundles app,dmg     Windows: --bundles nsis
 ```
 
 Bundles land in `target/release/bundle/`. To run without bundling:
 
 ```bash
-cargo build --release -p newvolim-desktop
-target/release/newvolim-desktop          # uses crates/newvolim-ui/dist directly
+cargo build --release -p rozt-desktop
+target/release/rozt-desktop          # uses crates/rozt-ui/dist directly
 ```
 
 Headless checks (no window):
 
 ```bash
-target/release/newvolim-desktop --smoke-server /path/to/scratch   # embedded server + job runner
-target/release/newvolim-desktop --smoke-local /path/to/image.ome.zarr   # Palace rendering
-cargo test --release -p newvolim-desktop
+target/release/rozt-desktop --smoke-server /path/to/scratch   # embedded server + job runner
+target/release/rozt-desktop --smoke-local /path/to/image.ome.zarr   # Palace rendering
+cargo test --release -p rozt-desktop
 ```
 
 `cargo tauri build` names the executable `rozt` (`target/release/rozt`); a plain `cargo build`
-leaves it as `newvolim-desktop`. The `job-bead` feature of the desktop crate enables the bead
+leaves it as `rozt-desktop`. The `job-bead` feature of the desktop crate enables the bead
 workflow adapter. Running the workflow requires the Blockflow `bead-layer-distance` executable.

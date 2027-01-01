@@ -35,6 +35,13 @@ annotations. A Rust server reads the data and runs analyses; you use it from a w
 
 ## Quick start
 
+Upgrading from a checkout with `newvolim-*` packages? Change Cargo dependency names and
+crate directories to `rozt-*`, and Rust imports to `rozt_*`. For example, use
+`rozt-search-status` in Cargo and `rozt_search_status` in Rust. Rebuild the UI under
+`crates/rozt-ui/dist` and update launchers to use `rozt-server`. The pyramid tool is
+now `rozt-pyramid`. The desktop app is still named ROZT. Existing viewer documents,
+job identities and browser integration keys keep their previous formats.
+
 Cargo fetches pinned revisions of [Blockflow](https://github.com/henriksson-lab/blockflow)
 and [Palace](https://github.com/henriksson-lab/palace-dev) from GitHub.
 A single ROZT checkout is enough to build the server and browser UI.
@@ -54,16 +61,16 @@ is only needed to run that analysis. Viewing OME-Zarr images and `iss_spots` wor
 Build the server and the browser application with the Rust toolchain.
 
 ```bash
-cargo build --release -p newvolim-server
+cargo build --release -p rozt-server
 scripts/build-ui-release.sh
 ```
 
 Start it, pointing it at a folder that contains OME-Zarr datasets:
 
 ```bash
-target/release/newvolim-server \
+target/release/rozt-server \
   --bind 127.0.0.1:9876 \
-  --page-dir crates/newvolim-ui/dist \
+  --page-dir crates/rozt-ui/dist \
   --allow-root /path/to/data \
   --catalog-source my-data=/path/to/data
 ```

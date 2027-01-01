@@ -28,7 +28,7 @@ extension; every required review, gating, layout, export, and trash behavior bel
   focus, selection, caches, and time point remain session-wide.
 - The split tree is the mounted pane model. The browser aborts superseded gate-plot requests and
   polls lightweight review revisions so edits made by another client invalidate only that result.
-- `newvolim-protocol` owns strict camel-case query structs shared by Axum and the wasm client;
+- `rozt-protocol` owns strict camel-case query structs shared by Axum and the wasm client;
   unknown query fields are rejected. Native `ngff-object-table` Zarr tables and explicit
   identity metadata are preferred, with CSV and Parquet compatibility retained.
 - CSV export supports all, toggled, gated, and deleted populations with result, review revision,

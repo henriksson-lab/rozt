@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const html = fs.readFileSync(new URL('../crates/newvolim-ui/index.html', import.meta.url), 'utf8');
+const html = fs.readFileSync(new URL('../crates/rozt-ui/index.html', import.meta.url), 'utf8');
 assert.match(html, /newvolim browser linear RGBA16F target/,
   'browser raymarch must retain its linear physical-pixel colour target');
 assert.match(html, /newvolim browser first-opacity ray distance/,

@@ -68,7 +68,7 @@ round-tripped verbatim, so producers may add provenance additively).
 
 ### Size limits (2026-12-20)
 
-Blockflow defines the following limits in `crates/blockflow-bspline`. ROZT re-exports them through `newvolim-protocol`.
+Blockflow defines the following limits in `crates/blockflow-bspline`. ROZT re-exports them through `rozt-protocol`.
 
 | Limit | Value | What sets it |
 |---|---|---|
@@ -154,12 +154,12 @@ D_y = wy[i=1] * wx[j=1] * -60 = 0.6119792 * 0.3151042 * -60 = -11.57023 um
 So the pixel displayed at `(1875, 2500)` shows the layer's content from `(1912.45, 2488.43)`.
 At the knot `(2000, 2400)` itself, `D_x = (2/3)^2 * 100 = 44.444 um` and
 `D_y = (1/6)(2/3) * -60 = -6.667 um`. These numbers are unit tests on both sides
-(`crates/newvolim-protocol/src/coordinates/bspline.rs`, `scripts/bspline/bspline_v1.py`).
+(`crates/rozt-protocol/src/coordinates/bspline.rs`, `scripts/bspline/bspline_v1.py`).
 
 ### Reference implementation
 
 [Blockflow’s B-spline crate](https://github.com/henriksson-lab/blockflow/tree/2fae90fb275a78e4bfb7dc29a1945cc4811b60fb/crates/blockflow-bspline) owns the field document, evaluation, Jacobians (`jacobian3`, `det`, `det_in_plane`) and fold bounds.
-ROZT re-exports the field types through `newvolim-protocol`. Import `newvolim_protocol::BSplineEdit`
+ROZT re-exports the field types through `rozt-protocol`. Import `rozt_protocol::BSplineEdit`
 to apply the viewer’s edit acceptance rules with `admit_edit`. The stitching pipeline uses the shared crate through `ulf_core`.
 
 `scripts/bspline/bspline_v1.py` (numpy only) reads/writes the document, evaluates `D`, and is the
@@ -190,9 +190,9 @@ restored.
 ### 2D (XY, XZ, YZ) — GPU, retained WebGL2 renderer
 
 A layer that carries a field is drawn by a dedicated warp path in the retained plane renderer
-(`crates/newvolim-ui/src/app/view/plane_gl_warp.rs`):
+(`crates/rozt-ui/src/app/view/plane_gl_warp.rs`):
 
-* **CPU planning** (`crates/newvolim-ui/src/plane_warp.rs`, `raw_plane_pipeline/warp.rs`):
+* **CPU planning** (`crates/rozt-ui/src/plane_warp.rs`, `raw_plane_pipeline/warp.rs`):
   the visible pane rectangle is sampled on a lattice (about four samples per storage chunk),
   mapped through the affine calibration, and every storage chunk any pane pixel can read is
   collected. Planning uses a *quantised displacement bound* (max |control|, rounded up to 64 um,
@@ -405,10 +405,10 @@ error would be > 100 px.
 
 ### Unit tests
 
-`cargo test --release -p newvolim-protocol` (field evaluation, worked example, JSON round trip),
-`cargo test --release -p newvolim-ui --lib plane_warp` (pull-back mapping, conservative box
+`cargo test --release -p rozt-protocol` (field evaluation, worked example, JSON round trip),
+`cargo test --release -p rozt-ui --lib plane_warp` (pull-back mapping, conservative box
 planning in XY/XZ/YZ against every sampled pixel, crop, knot solve), `cargo test --release -p
-newvolim-api-contracts`, `python3 scripts/bspline/bspline_v1.py` (worked example). The only
+rozt-api-contracts`, `python3 scripts/bspline/bspline_v1.py` (worked example). The only
 failing UI test, `ownership::ui_modules_use_explicit_interfaces_and_session_commands`, fails
 identically on the base commit (`features/labels/surface_paint_view.rs`).
 
@@ -420,8 +420,8 @@ Build and serve this branch (release only; separate target dir, port and state):
 cd /data/henriksson/github/claude/newvolim-bspline
 git -C palace-dev log -1 --oneline        # palace-dev clone on branch bspline-transform-layers
 export CARGO_TARGET_DIR=/big/henriksson/cargo-target/newvolim-bspline
-cargo build --release -p newvolim-server
-(cd crates/newvolim-ui && NO_COLOR=false trunk build --release)
+cargo build --release -p rozt-server
+(cd crates/rozt-ui && NO_COLOR=false trunk build --release)
 scripts/bspline/serve-bspline-test.sh     # 127.0.0.1:9877, state in /big/henriksson/temp/rozt-bspline
 ```
 
@@ -437,7 +437,7 @@ instances), edits are stored in a new `<state-dir>/layer-deformations/` director
 Merge check (2026-11-23): the main checkout's uncommitted work (tracked diff and untracked
 sources) applies cleanly on top of this branch, and with both Palace working trees combined
 (main `palace-dev` working tree + this patch) `cargo check --release` passes for
-`newvolim-server` and for `newvolim-ui` (wasm32). It was not built or browser-tested in that
+`rozt-server` and for `rozt-ui` (wasm32). It was not built or browser-tested in that
 combined form.
 
 ## 9. Known limits
@@ -479,10 +479,10 @@ branch build.
 
 | check | result |
 |---|---|
-| `cargo test --release -p newvolim-protocol` | does not compile on main: `src/tests.rs:279` match lacks `AnnotationSemantic::Box3d` (added by the WIP snapshot). With a one-line local arm (not committed): 104 passed, incl. 4 `coordinates::bspline` tests |
-| `cargo test --release -p newvolim-ui --lib plane_warp` | 5 passed |
-| `cargo test --release -p newvolim-ui --lib` | 178 passed, 1 failed: `ownership::...ui_modules_use_explicit_interfaces_and_session_commands` (`features/labels/surface_paint_view.rs`, pre-existing as before) |
-| `cargo test --release -p newvolim-api-contracts` | 11 passed |
+| `cargo test --release -p rozt-protocol` | does not compile on main: `src/tests.rs:279` match lacks `AnnotationSemantic::Box3d` (added by the WIP snapshot). With a one-line local arm (not committed): 104 passed, incl. 4 `coordinates::bspline` tests |
+| `cargo test --release -p rozt-ui --lib plane_warp` | 5 passed |
+| `cargo test --release -p rozt-ui --lib` | 178 passed, 1 failed: `ownership::...ui_modules_use_explicit_interfaces_and_session_commands` (`features/labels/surface_paint_view.rs`, pre-existing as before) |
+| `cargo test --release -p rozt-api-contracts` | 11 passed |
 | `python3 scripts/bspline/bspline_v1.py` | worked example D = (37.452, -11.570) |
 | 2D oracle DPR 1, zoom 1 | PASS. XY(L1) 0.09 %, XZ 0.44 %, YZ 0.20 % mismatch (controls 50.3 / 38.0 / 44.7 %), identical to section 7; first warped image 4.3 s |
 | knot drag (DPR 1) | PASS. one knot (3, 2) changed, persisted (`knot drag`), re-render vs saved grid XY 0.04 %, XZ 0.00 %, YZ 0.78 % (stale grid 87-92 %) |
@@ -518,7 +518,7 @@ Evidence: `/big/henriksson/temp/rozt-bspline-main/evidence/` (reports) and `.../
   ids; its Undo / Reset to file / Zero / Download now resolve the instance's current layer id.
 * 81a47c9: undo stacks (128 per layer) are keyed by primary dataset + instance, not layer id.
 * 06f7064: `AnnotationSemantic::Box3d(_) => None` in the protocol test (a box has no annotation
-  coordinate system); `cargo test --release -p newvolim-protocol` compiles, 104 passed.
+  coordinate system); `cargo test --release -p rozt-protocol` compiles, 104 passed.
 * e5f5289: the `ui-pane-profile` gate moved from inside `view!` (where it rendered as text and
   gated nothing) into a Rust block; the page no longer contains the text.
 * 80f2d4a: `bspline_browser_acceptance.py --edit-actions` presses Undo, Zero, Reset to file,
@@ -546,7 +546,7 @@ rendering error. `test_box_annotation_browser.cjs` still passes.
 
 ## 11. Fold limit and 3D ray box (2026-11-23)
 
-**Rule.** `BSPLINE_MAX_JACOBIAN_ENTRY = 0.25` (`newvolim-protocol`, one constant for UI and server;
+**Rule.** `BSPLINE_MAX_JACOBIAN_ENTRY = 0.25` (`rozt-protocol`, one constant for UI and server;
 `MAX_JACOBIAN_ENTRY` in `bspline_v1.py`). For each component and grid direction,
 `|c_k+1 - c_k| / spacing <= 0.25`, with knots outside the grid counted as zero (the shader treats
 them so). This bounds every Jacobian entry of D, so `||J||_2 <= 0.5` and `x -> x + D(x)` is

@@ -10,11 +10,11 @@ scratch=${ROZT_BSPLINE_SCRATCH:-/big/henriksson/temp/rozt-bspline}
 data_root=${ROZT_BSPLINE_DATA:-/husky/otherdataset/teresa/ahlgren/stitched/slab_face_fitting_v1/bspline_test}
 mkdir -p "$scratch/state" "$scratch/jobs"
 
-exec "$target_dir/release/newvolim-server" \
+exec "$target_dir/release/rozt-server" \
   --bind "127.0.0.1:$port" \
   --allow-root "$data_root" \
   --catalog-source "bspline=$data_root" \
-  --page-dir "${ROZT_PAGE_DIR:-$repo_root/crates/newvolim-ui/dist}" \
+  --page-dir "${ROZT_PAGE_DIR:-$repo_root/crates/rozt-ui/dist}" \
   --state-dir "$scratch/state" \
   --job-dir "$scratch/jobs" \
   --palace-cpu-cache-bytes 1073741824 \

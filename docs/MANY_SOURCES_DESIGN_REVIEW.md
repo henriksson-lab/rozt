@@ -17,11 +17,11 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
 - An all-zero `bspline_displacement_v1` sidecar made a layer "displaced": every v2d source took
   the warp path (full-resolution raw chunks, client warp boxes, displaced ray boxes in 3D).
   Fixed in `07efb52` (`LayerDeformation::displaces`).
-- `/chunks` (`crates/newvolim-server/src/render/source_chunks.rs`, `read_words`) shipped every
+- `/chunks` (`crates/rozt-server/src/render/source_chunks.rs`, `read_words`) shipped every
   chunk as u32 words: 10.1 GB per v2d load, 98 % zeros (225 MB after gzip). Uniform chunks are a
   three-word record since `3339600`; the u16 → u32 widening remains (see "Remaining").
 - Pixel requests are keyed by view session, render client/stream, layer instance and
-  publication (`SceneChunksRequest`, `crates/newvolim-protocol/src/render/chunks.rs`), so the same
+  publication (`SceneChunksRequest`, `crates/rozt-protocol/src/render/chunks.rs`), so the same
   bytes are not shareable across tabs, instances or HTTP caches.
 - Validation and planning per request were O(layers) and allocation heavy (fixed in `a41271b`).
 - Every restart republished all ~1,570 datasets, invalidating pinned shared views (fixed in
@@ -30,7 +30,7 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
 ### 2D instance path (client)
 
 - Plain-tile planning enumerates every chunk of each layer's grid that the cut and viewport touch,
-  with no knowledge of storage (`crates/newvolim-ui/src/app/services/raw_plane_pipeline/mod.rs`,
+  with no knowledge of storage (`crates/rozt-ui/src/app/services/raw_plane_pipeline/mod.rs`,
   chunk loops around :790-880). 2,759 `source-chunks` requests per plain v2d load.
 - Draw batching was quadratic with string clones (`plane_gl_renderer.rs`, `build_draw_batches`):
   ~70 s of main thread per load; the progressive merge was a linear scan per tile (mod.rs, then
@@ -50,7 +50,7 @@ checked against the tree at the time of writing (newvolim `057ba5a`, palace-dev 
 - When the live set exceeds the GPU cache, the executor stalls for five seconds
   (`runtime.rs` :683 "Execution appears to be stuck", :718 "made no progress for five seconds"),
   the frame fails, and the server rebuilds the renderer
-  (`crates/newvolim-server/src/render/native/service.rs`, the panic/rebuild path around
+  (`crates/rozt-server/src/render/native/service.rs`, the panic/rebuild path around
   :285-319). The client keeps the coarse preview forever: no refinement, no usable pan.
 - The preview budget has no deadline (`chunk_utils.rs:402`, `CompletePreview => None`).
 - A missing brick ends sampling for that ray segment (`break` in `raycaster.glsl` around

@@ -30,7 +30,7 @@ Graph annotations cannot be marked as dense pixel regions or supervision strokes
 Build the small converter:
 
 ```sh
-cargo build --release -p newvolim-protocol --bin rozt-trace-convert
+cargo build --release -p rozt-protocol --bin rozt-trace-convert
 ```
 
 Its positional interface is:

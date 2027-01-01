@@ -288,7 +288,7 @@ details beyond an optional display name.
 
 The implementation should refactor rather than copy the present movie code:
 
-1. Rename or extract `ScientificSceneV1` from `SceneSnapshot` in `newvolim-protocol`.
+1. Rename or extract `ScientificSceneV1` from `SceneSnapshot` in `rozt-protocol`.
 2. Extract one UI `capture_scientific_scene()` method from `current_movie_scene()`.
 3. Extract reconciliation and batched apply into `plan_scene_apply()` and `commit_scene_apply()`.
 4. Have movie capture, bookmark capture and shared-view import call those functions.
@@ -304,7 +304,7 @@ can be added once to the common scene and become available to both features.
 
 ### 1. Shared contract and deterministic apply
 
-- add the versioned snapshot, references, apply report and validation in `newvolim-protocol`;
+- add the versioned snapshot, references, apply report and validation in `rozt-protocol`;
 - refactor movie capture to use the common scientific scene;
 - implement capture, reconcile and one-shot commit in the UI;
 - cover missing/reordered channels and missing layers with focused tests.

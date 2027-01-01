@@ -8,9 +8,9 @@ job output roots, local and Slurm job resources, model jobs, the SAM probe, phys
 Datasets can be discovered recursively below an allowed root:
 
 ```bash
-target/release/newvolim-server \
+target/release/rozt-server \
   --bind 127.0.0.1:9876 \
-  --page-dir crates/newvolim-ui/dist \
+  --page-dir crates/rozt-ui/dist \
   --allow-root /path/to/data \
   --catalog-source lab-data=/path/to/data
 ```
@@ -34,7 +34,7 @@ existing writable directories. Browser requests select the root by ID and can ne
 filesystem path:
 
 ```bash
-target/release/newvolim-server \
+target/release/rozt-server \
   ... \
   --allow-root /path/to/data \
   --job-output-root derived=/path/to/data/derived
@@ -58,7 +58,7 @@ Enable configured model jobs by supplying fixed server-side artifacts. ROZT hash
 manifest and only then exposes their forms in the Jobs page:
 
 ```bash
-target/release/newvolim-server \
+target/release/rozt-server \
   ... \
   --cellpose-job-executable /path/to/cellpose-ome-zarr \
   --cellpose-model /path/to/cpsam.safetensors \
@@ -86,7 +86,7 @@ job. Each selected input receives `bjorn-*` labels and tables and a
 Probe the same ROZT plane composition and Blockflow SAM adapter without starting the server:
 
 ```bash
-cargo run --release -p newvolim-server --bin rozt-sam-probe -- \
+cargo run --release -p rozt-server --bin rozt-sam-probe -- \
   --zarr /path/to/image.ome.zarr \
   --checkpoint /path/to/sam2.1_hiera_tiny.safetensors \
   --output /tmp/sam-probe.png

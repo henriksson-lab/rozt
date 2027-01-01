@@ -1,0 +1,228 @@
+//! Metadata editor views.
+use crate::app::application::session::metadata_controller::{MetadataCommand, MetadataController};
+use crate::app::application::session::Session;
+use crate::property_ui::{PropertyEditorRow, PropertyValueText};
+use leptos::prelude::*;
+use rozt_protocol::ImageMetadataPropertyExt;
+use rozt_protocol::{
+    BulkImageMetadataPatchRequest, ImageMetadataDocument, ImageMetadataPatchOperation,
+    ImageMetadataPatchStatus, ImageMetadataProperty, ReplaceImageMetadataRequest,
+};
+use std::collections::HashSet;
+
+pub(in crate::app) fn metadata_property_text(property: &ImageMetadataProperty) -> String {
+    property.value_text()
+}
+
+#[component]
+pub(in crate::app) fn ImageMetadataEditor(dataset: String, open: RwSignal<bool>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let controller = MetadataController::new(
+        session.identity,
+        session.request_authority(),
+        Callback::new(move |list| session.apply_dataset_list(list)),
+    );
+    let snapshot = controller.snapshot();
+    let rows = RwSignal::new(Vec::<PropertyEditorRow>::new());
+    let request_error = controller.error();
+    let validation_error = RwSignal::new(None::<String>);
+    let dataset = StoredValue::new(dataset);
+    Effect::new(move |_| {
+        if !open.get() {
+            controller.dispatch(MetadataCommand::Retire);
+            return;
+        }
+        controller.dispatch(MetadataCommand::Load {
+            dataset: dataset.get_value(),
+        });
+    });
+    Effect::new(move |_| {
+        if let Some(value) = snapshot.get() {
+            rows.set(
+                value
+                    .document
+                    .properties
+                    .into_iter()
+                    .map(|(key, property)| PropertyEditorRow::image_metadata(key, &property))
+                    .collect(),
+            );
+        }
+    });
+    Effect::new(move |_| {
+        if controller.saved_revision().get() > 0 {
+            open.set(false);
+        }
+    });
+    view! {
+        <Show when=move || open.get()>
+            <div class="modal-backdrop" on:pointerdown=move |_| open.set(false)>
+                <section class="metadata-dialog" on:pointerdown=|event: web_sys::PointerEvent| event.stop_propagation()>
+                    <header><h3>"Image metadata"</h3><button class="plain-button" on:click=move |_| open.set(false)>"Close"</button></header>
+                    {move || request_error.get().or_else(|| validation_error.get()).map(|message| view! { <div class="error">{message}</div> })}
+                    <div class="metadata-table">
+                        <div class="metadata-heading"><b>"Key"</b><b>"Type"</b><b>"Value"</b><b>"Name"</b><b>"Unit"</b><b>"Description"</b><span></span></div>
+                        {move || rows.get().into_iter().enumerate().map(|(index, row)| view! {
+                            <div class="metadata-row">
+                                <input value=row.draft.key on:input=move |event| rows.update(|rows| rows[index].draft.key = event_target_value(&event))/>
+                                <select on:change=move |event| rows.update(|rows| if let Ok(kind) = PropertyValueText::parse_legacy_metadata_kind(&event_target_value(&event)) { rows[index].draft.value_kind = kind; })>
+                                    {(["categorical", "string", "boolean", "integer", "float"]).into_iter().map(|kind| view! { <option value=kind selected=PropertyValueText::legacy_metadata_kind(row.draft.value_kind) == kind>{kind}</option> }).collect_view()}
+                                </select>
+                                <input value=row.draft.value on:input=move |event| rows.update(|rows| rows[index].draft.value = event_target_value(&event))/>
+                                <input value=row.display_name on:input=move |event| rows.update(|rows| rows[index].display_name = event_target_value(&event))/>
+                                <input value=row.unit on:input=move |event| rows.update(|rows| rows[index].unit = event_target_value(&event))/>
+                                <input value=row.description on:input=move |event| rows.update(|rows| rows[index].description = event_target_value(&event))/>
+                                <button class="plain-button" title="Delete property" on:click=move |_| rows.update(|rows| { rows.remove(index); })>"×"</button>
+                            </div>
+                        }).collect_view()}
+                    </div>
+                    <footer>
+                        <button class="plain-button" on:click=move |_| rows.update(|rows| rows.push(PropertyEditorRow::default()))>"Add property"</button>
+                        <button class="accent-button" disabled=move || snapshot.get().is_none_or(|value| !value.writable) on:click=move |_| {
+                            let Some(current) = snapshot.get_untracked() else { return; };
+                            let result = rows.get_untracked().into_iter().map(|row| Ok((row.draft.key.trim().to_owned(), row.to_image_metadata()?))).collect::<Result<std::collections::BTreeMap<_, _>, String>>();
+                            match result {
+                                Err(message) => validation_error.set(Some(message.to_string())),
+                                Ok(properties) => {
+                                    if properties == current.document.properties {
+                                        open.set(false);
+                                        return;
+                                    }
+                                    let request = ReplaceImageMetadataRequest { expected_revision: current.revision, document: ImageMetadataDocument { schema_version: rozt_protocol::IMAGE_METADATA_SCHEMA_VERSION, properties, provenance: Some(rozt_protocol::ImageMetadataProvenance { writer: "rozt".into(), updated_at_ms: js_sys::Date::now() as u64 }) } };
+                                    controller.dispatch(MetadataCommand::Replace {
+                                        dataset: dataset.get_value(),
+                                        request,
+                                    });
+                                }
+                            }
+                        }>"Save"</button>
+                    </footer>
+                </section>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+pub(in crate::app) fn BulkMetadataEditor(
+    open: RwSignal<bool>,
+    selected: RwSignal<HashSet<String>>,
+) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let mode = RwSignal::new("set".to_owned());
+    let row = RwSignal::new(PropertyEditorRow::default());
+    let controller = MetadataController::new(
+        session.identity,
+        session.request_authority(),
+        Callback::new(move |list| session.apply_dataset_list(list)),
+    );
+    let busy = controller.bulk_busy();
+    let message = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        let Some(result) = controller.bulk_result().get() else {
+            return;
+        };
+        let text = match result {
+            Ok(response) => {
+                let changed = response
+                    .results
+                    .iter()
+                    .filter(|result| matches!(result.status, ImageMetadataPatchStatus::Updated))
+                    .count();
+                let unchanged = response
+                    .results
+                    .iter()
+                    .filter(|result| matches!(result.status, ImageMetadataPatchStatus::Unchanged))
+                    .count();
+                let failures = response
+                    .results
+                    .iter()
+                    .filter(|result| {
+                        !matches!(
+                            result.status,
+                            ImageMetadataPatchStatus::Updated | ImageMetadataPatchStatus::Unchanged
+                        )
+                    })
+                    .map(|result| {
+                        format!(
+                            "{}: {}",
+                            result.dataset_id,
+                            result.message.clone().unwrap_or_else(|| "failed".into())
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if failures.is_empty() {
+                    format!("Updated {changed}; {unchanged} already matched.")
+                } else {
+                    format!(
+                        "Updated {changed}; {unchanged} unchanged. {}",
+                        failures.join(" · ")
+                    )
+                }
+            }
+            Err(error) => error,
+        };
+        message.set(Some(text));
+    });
+    Effect::new(move |_| {
+        if !open.get() {
+            controller.dispatch(MetadataCommand::Retire);
+        }
+    });
+    view! {
+        <Show when=move || open.get()>
+            <div class="modal-backdrop" on:pointerdown=move |_| open.set(false)>
+                <section class="metadata-dialog bulk-metadata-dialog" on:pointerdown=|event: web_sys::PointerEvent| event.stop_propagation()>
+                    <header><h3>{move || format!("Edit metadata for {} images", selected.get().len())}</h3><button class="plain-button" on:click=move |_| open.set(false)>"Close"</button></header>
+                    <div class="bulk-metadata-form">
+                        <label>"Operation"<select prop:value=move || mode.get() on:change=move |event| mode.set(event_target_value(&event))><option value="set">"Set property"</option><option value="remove">"Remove property"</option></select></label>
+                        <label>"Key"<input prop:value=move || row.get().draft.key on:input=move |event| row.update(|row| row.draft.key = event_target_value(&event))/></label>
+                        <Show when=move || mode.get() == "set">
+                            <label>"Type"<select prop:value=move || PropertyValueText::legacy_metadata_kind(row.get().draft.value_kind) on:change=move |event| if let Ok(kind) = PropertyValueText::parse_legacy_metadata_kind(&event_target_value(&event)) { row.update(|row| row.draft.value_kind = kind); }>{(["categorical", "string", "boolean", "integer", "float"]).into_iter().map(|kind| view! { <option value=kind>{kind}</option> }).collect_view()}</select></label>
+                            <label>"Value"<input prop:value=move || row.get().draft.value on:input=move |event| row.update(|row| row.draft.value = event_target_value(&event))/></label>
+                            <label>"Display name"<input prop:value=move || row.get().display_name on:input=move |event| row.update(|row| row.display_name = event_target_value(&event))/></label>
+                            <label>"Unit"<input prop:value=move || row.get().unit on:input=move |event| row.update(|row| row.unit = event_target_value(&event))/></label>
+                            <label class="bulk-description">"Description"<input prop:value=move || row.get().description on:input=move |event| row.update(|row| row.description = event_target_value(&event))/></label>
+                        </Show>
+                    </div>
+                    <div class="hint">{move || {
+                        let key = row.get().draft.key.trim().to_owned();
+                        if key.is_empty() { return "Choose a key to inspect the selection.".to_owned(); }
+                        let selection = selected.get();
+                        let entries = session.identity.catalog().get().entries;
+                        let targets = entries.iter().filter(|entry| selection.contains(&entry.name)).collect::<Vec<_>>();
+                        let present = targets.iter().filter(|entry| entry.metadata.as_ref().is_some_and(|metadata| metadata.properties.contains_key(&key))).count();
+                        let unavailable = targets.iter().filter(|entry| entry.metadata.as_ref().is_none_or(|metadata| !metadata.writable || metadata.error.is_some())).count();
+                        format!("{present} of {} already have this key · {unavailable} read-only or unavailable", targets.len())
+                    }}</div>
+                    {move || message.get().map(|message| view! { <div class="hint">{message}</div> })}
+                    <footer>
+                        <span class="hint">"Existing values for this key will be replaced."</span>
+                        <button class="accent-button" disabled=move || busy.get() || selected.get().is_empty() || row.get().draft.key.trim().is_empty() on:click=move |_| {
+                            let draft = row.get_untracked();
+                            let operation = if mode.get_untracked() == "remove" {
+                                Ok(ImageMetadataPatchOperation::Remove { key: draft.draft.key.trim().to_owned() })
+                            } else {
+                                draft.to_image_metadata().map(|property| ImageMetadataPatchOperation::Set { key: draft.draft.key.trim().to_owned(), property })
+                            };
+                            let operation = match operation { Ok(operation) => operation, Err(error) => { message.set(Some(error.to_string())); return; } };
+                            let ids = selected.get_untracked().into_iter().collect::<Vec<_>>();
+                            let entries = session.identity.catalog().get_untracked().entries;
+                            let affected = entries.iter().filter(|entry| ids.contains(&entry.name)).filter(|entry| {
+                                let existing = entry.metadata.as_ref().and_then(|metadata| metadata.properties.get(draft.draft.key.trim()));
+                                match &operation {
+                                    ImageMetadataPatchOperation::Set { property, .. } => existing.is_some_and(|value| value != property),
+                                    ImageMetadataPatchOperation::Remove { .. } => existing.is_some(),
+                                }
+                            }).count();
+                            if affected > 0 && !window().confirm_with_message(&format!("This will replace or remove an existing value in {affected} image(s). Continue?")).unwrap_or(false) { return; }
+                            let expected_revisions = ids.iter().filter_map(|id| entries.iter().find(|entry| &entry.name == id).and_then(|entry| entry.metadata.as_ref()).map(|metadata| (id.clone(), metadata.revision.clone()))).collect();
+                            let request = BulkImageMetadataPatchRequest { dataset_ids: ids, operation, expected_revisions };
+                            message.set(Some("Applying metadata…".into()));
+                            controller.dispatch(MetadataCommand::BulkPatch { request });
+                        }>{move || if busy.get() { "Applying…" } else { "Apply" }}</button>
+                    </footer>
+                </section>
+            </div>
+        </Show>
+    }
+}

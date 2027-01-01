@@ -109,108 +109,108 @@ check_type() {
 
 ui_report="$(run_report \
     ui-session \
-    newvolim-ui \
-    crates/newvolim-ui/src/app/application/session \
+    rozt-ui \
+    crates/rozt-ui/src/app/application/session \
     wasm32-unknown-unknown)"
 portable_report="$(run_report \
     portable-session \
-    newvolim-portable \
-    crates/newvolim-portable/src/session/model.rs)"
+    rozt-portable \
+    crates/rozt-portable/src/session/model.rs)"
 authoring_annotation_report="$(run_report \
     scene-authoring-annotation \
-    newvolim-scene \
-    crates/newvolim-scene/src/authoring/document.rs)"
+    rozt-scene \
+    crates/rozt-scene/src/authoring/document.rs)"
 render_annotation_report="$(run_report \
     scene-render-annotation \
-    newvolim-scene \
-    crates/newvolim-scene/src/render_annotation.rs)"
+    rozt-scene \
+    crates/rozt-scene/src/render_annotation.rs)"
 annotation_scene_report="$(run_report \
     portable-annotation-scene \
-    newvolim-portable \
-    crates/newvolim-portable/src/session/model/annotation_scene.rs)"
+    rozt-portable \
+    crates/rozt-portable/src/session/model/annotation_scene.rs)"
 dataset_source_report="$(run_report \
     portable-dataset-source \
-    newvolim-portable \
-    crates/newvolim-portable/src/session/model/dataset_source.rs)"
+    rozt-portable \
+    crates/rozt-portable/src/session/model/dataset_source.rs)"
 feature_report="$(run_report \
     server-feature-store \
-    newvolim-server \
-    crates/newvolim-server/src/features/store.rs)"
+    rozt-server \
+    crates/rozt-server/src/features/store.rs)"
 job_report="$(run_report \
     server-job-store \
-    newvolim-server \
-    crates/newvolim-server/src/jobs/store/owner.rs)"
+    rozt-server \
+    crates/rozt-server/src/jobs/store/owner.rs)"
 
 validate_scope \
-    "$ui_report" newvolim-ui crates/newvolim-ui/src/app/application/session wasm32-unknown-unknown
+    "$ui_report" rozt-ui crates/rozt-ui/src/app/application/session wasm32-unknown-unknown
 validate_scope \
-    "$portable_report" newvolim-portable crates/newvolim-portable/src/session/model.rs
+    "$portable_report" rozt-portable crates/rozt-portable/src/session/model.rs
 validate_scope \
-    "$authoring_annotation_report" newvolim-scene crates/newvolim-scene/src/authoring/document.rs
+    "$authoring_annotation_report" rozt-scene crates/rozt-scene/src/authoring/document.rs
 validate_scope \
-    "$render_annotation_report" newvolim-scene crates/newvolim-scene/src/render_annotation.rs
+    "$render_annotation_report" rozt-scene crates/rozt-scene/src/render_annotation.rs
 validate_scope \
-    "$annotation_scene_report" newvolim-portable crates/newvolim-portable/src/session/model/annotation_scene.rs
+    "$annotation_scene_report" rozt-portable crates/rozt-portable/src/session/model/annotation_scene.rs
 validate_scope \
-    "$dataset_source_report" newvolim-portable crates/newvolim-portable/src/session/model/dataset_source.rs
+    "$dataset_source_report" rozt-portable crates/rozt-portable/src/session/model/dataset_source.rs
 validate_scope \
-    "$feature_report" newvolim-server crates/newvolim-server/src/features/store.rs
+    "$feature_report" rozt-server crates/rozt-server/src/features/store.rs
 validate_scope \
-    "$job_report" newvolim-server crates/newvolim-server/src/jobs/store/owner.rs
+    "$job_report" rozt-server crates/rozt-server/src/jobs/store/owner.rs
 
 status=0
 check_type \
     "$ui_report" Session \
-    crates/newvolim-ui/src/app/application/session/mod.rs \
-    '(.file | startswith("crates/newvolim-ui/src/app/application/session/"))' || status=1
+    crates/rozt-ui/src/app/application/session/mod.rs \
+    '(.file | startswith("crates/rozt-ui/src/app/application/session/"))' || status=1
 check_type \
     "$ui_report" AnalysisActions \
-    crates/newvolim-ui/src/app/application/session/capabilities.rs \
-    '(.file == "crates/newvolim-ui/src/app/application/session/capabilities.rs" or
-      (.file | startswith("crates/newvolim-ui/src/app/application/session/capabilities/")))' \
+    crates/rozt-ui/src/app/application/session/capabilities.rs \
+    '(.file == "crates/rozt-ui/src/app/application/session/capabilities.rs" or
+      (.file | startswith("crates/rozt-ui/src/app/application/session/capabilities/")))' \
     || status=1
 check_type \
     "$ui_report" PlateActions \
-    crates/newvolim-ui/src/app/application/session/capabilities.rs \
-    '(.file == "crates/newvolim-ui/src/app/application/session/capabilities.rs" or
-      (.file | startswith("crates/newvolim-ui/src/app/application/session/capabilities/")))' \
+    crates/rozt-ui/src/app/application/session/capabilities.rs \
+    '(.file == "crates/rozt-ui/src/app/application/session/capabilities.rs" or
+      (.file | startswith("crates/rozt-ui/src/app/application/session/capabilities/")))' \
     || status=1
 check_type \
     "$portable_report" LocalSession \
-    crates/newvolim-portable/src/session/model.rs \
+    crates/rozt-portable/src/session/model.rs \
     '(.kind == "inherent" and
-      .file == "crates/newvolim-portable/src/session/orchestration.rs") or
+      .file == "crates/rozt-portable/src/session/orchestration.rs") or
      (.kind == "trait" and
-      .traitName == "newvolim_render::planner::RenderScene" and
-      .file == "crates/newvolim-portable/src/render/payload.rs")' || status=1
+      .traitName == "rozt_render::planner::RenderScene" and
+      .file == "crates/rozt-portable/src/render/payload.rs")' || status=1
 check_type \
     "$annotation_scene_report" AnnotationSceneState \
-    crates/newvolim-portable/src/session/model/annotation_scene.rs \
-    '(.file == "crates/newvolim-portable/src/session/model/annotation_scene.rs")' || status=1
+    crates/rozt-portable/src/session/model/annotation_scene.rs \
+    '(.file == "crates/rozt-portable/src/session/model/annotation_scene.rs")' || status=1
 check_type \
     "$dataset_source_report" DatasetSourceState \
-    crates/newvolim-portable/src/session/model/dataset_source.rs \
-    '(.file == "crates/newvolim-portable/src/session/model/dataset_source.rs")' || status=1
+    crates/rozt-portable/src/session/model/dataset_source.rs \
+    '(.file == "crates/rozt-portable/src/session/model/dataset_source.rs")' || status=1
 check_type \
     "$authoring_annotation_report" Annotation \
-    crates/newvolim-scene/src/authoring/document.rs \
-    '(.file == "crates/newvolim-scene/src/authoring/document.rs")' || status=1
+    crates/rozt-scene/src/authoring/document.rs \
+    '(.file == "crates/rozt-scene/src/authoring/document.rs")' || status=1
 check_type \
     "$render_annotation_report" Annotation \
-    crates/newvolim-scene/src/render_annotation.rs \
-    '(.file == "crates/newvolim-scene/src/render_annotation.rs")' || status=1
+    crates/rozt-scene/src/render_annotation.rs \
+    '(.file == "crates/rozt-scene/src/render_annotation.rs")' || status=1
 check_type \
     "$job_report" JobStore \
-    crates/newvolim-server/src/jobs/store/owner.rs \
+    crates/rozt-server/src/jobs/store/owner.rs \
     '(.kind == "inherent" and
-      .file == "crates/newvolim-server/src/jobs/store/owner.rs") or
+      .file == "crates/rozt-server/src/jobs/store/owner.rs") or
      (.kind == "trait" and
-      (.file == "crates/newvolim-server/src/jobs/coordinator_store_port.rs" or
-       (.file | test("crates/newvolim-server/src/jobs/(admission|cleanup|execution|publication|recovery)/store_port[.]rs$"))))' \
+      (.file == "crates/rozt-server/src/jobs/coordinator_store_port.rs" or
+       (.file | test("crates/rozt-server/src/jobs/(admission|cleanup|execution|publication|recovery)/store_port[.]rs$"))))' \
     || status=1
 check_type \
     "$feature_report" FeatureStore \
-    crates/newvolim-server/src/features/store.rs \
-    '(.file == "crates/newvolim-server/src/features/store.rs")' || status=1
+    crates/rozt-server/src/features/store.rs \
+    '(.file == "crates/rozt-server/src/features/store.rs")' || status=1
 
 exit "$status"

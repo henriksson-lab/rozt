@@ -11,5 +11,5 @@ publish = false
 
 [dependencies]
 asm-search = { path = "ASM_CATALOG_PATH" }
-newvolim-search-status = { path = "NEWVOLIM_SEARCH_STATUS_PATH" }
+rozt-search-status = { path = "ROZT_SEARCH_STATUS_PATH" }
 serde_json = "1"

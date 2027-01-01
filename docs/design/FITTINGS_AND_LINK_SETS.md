@@ -18,7 +18,7 @@ producer (via its own decision channel or the Searches page's answer endpoint).
 
 ## Why one container
 
-The schema lives in the small crate `crates/newvolim-fitting` (next to `newvolim-search-status`, no ROZT
+The schema lives in the small crate `crates/rozt-fitting` (next to `rozt-search-status`, no ROZT
 dependencies), so a producer can depend on it by path. It is one document (`rozt.fitting/1`) with addressable
 parts rather than separate top-level objects because:
 
@@ -29,8 +29,8 @@ parts rather than separate top-level objects because:
 - a producer's whole-document republish keeps the arrangements users saved (author `user`) that it does not
   mention, so a hand pose is never lost by a new search iteration.
 
-The JSON Schema is committed as `crates/newvolim-fitting/schema/fitting-1.schema.json` (regenerate with
-`UPDATE_FITTING_SCHEMA=1 cargo test --release -p newvolim-fitting`).
+The JSON Schema is committed as `crates/rozt-fitting/schema/fitting-1.schema.json` (regenerate with
+`UPDATE_FITTING_SCHEMA=1 cargo test --release -p rozt-fitting`).
 
 ## Document
 
@@ -161,7 +161,7 @@ current arrangement.
   The scene is rebuilt when links, placements, the cut or the slab change.
 - **3D view**: drawn by the renderer, through the path annotations use. The shown links are handed to the view's
   server session as an **on-top overlay** (`PUT /v1/datasets/{dataset}/display/top-overlay`, world segments with
-  colour, width and end dots, at most 120 000; `TopOverlay` in `newvolim-protocol`). Every frame projects them with
+  colour, width and end dots, at most 120 000; `TopOverlay` in `rozt-protocol`). Every frame projects them with
   its own camera (`fitted_session_basis`, the projection of annotations and the ray caster) into Palace's projected
   annotation primitives at ray distance zero; the annotation composite pass, which runs after the volume, therefore
   draws them over the volume and over every annotation. The volume scene carries the overlay revision
@@ -207,12 +207,12 @@ first). The selection is not part of a saved view.
 
 ## Tests
 
-- `cargo test --release -p newvolim-fitting`: example document, dangling references, invalid values, committed schema.
-- `cargo test --release -p newvolim-server --lib fitting`: publish, list filters, user arrangement saved and kept
+- `cargo test --release -p rozt-fitting`: example document, dangling references, invalid values, committed schema.
+- `cargo test --release -p rozt-server --lib fitting`: publish, list filters, user arrangement saved and kept
   across a producer republish, retained revisions, `expectedRevision` conflicts, validation errors, deletion rules,
   persistence across a restart, read-only accounts refused.
-- `cargo test --release -p newvolim-protocol --lib view`: `fittings` in a viewer snapshot round-trips and validates.
-- `cargo test --release -p newvolim-ui --lib fitting_model`: member resolution, endpoints through placement and
+- `cargo test --release -p rozt-protocol --lib view`: `fittings` in a viewer snapshot round-trips and validates.
+- `cargo test --release -p rozt-ui --lib fitting_model`: member resolution, endpoints through placement and
   voxel frame, live length, styling and filters, slab clipping and picking, the 3D projection fit against a
   pinhole camera, arrangement composition round trip, grid layout.
-- `cargo test --release -p newvolim-ui --lib question_links`: Searches page question → arrangement links.
+- `cargo test --release -p rozt-ui --lib question_links`: Searches page question → arrangement links.

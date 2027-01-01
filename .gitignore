@@ -1,6 +1,7 @@
 /target/
 /.tools/
 /crates/newvolim-ui/dist/
+/crates/rozt-ui/dist/
 /test-data/
 __pycache__/
-/crates/newvolim-ui/wasm-symbols.txt
+/crates/rozt-ui/wasm-symbols.txt

@@ -12,7 +12,7 @@ mkdir -p "${WORK:-${TMPDIR:-/tmp}}"
 WORK=$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/search-status.XXXXXXXX")
 trap 'rm -rf -- "$WORK"' EXIT
 mkdir -p "$WORK/project/src" "$WORK/catalog"
-sed -e "s#ASM_CATALOG_PATH#$ASM#" -e "s#NEWVOLIM_SEARCH_STATUS_PATH#$REPO/crates/newvolim-search-status#" \
+sed -e "s#ASM_CATALOG_PATH#$ASM#" -e "s#ROZT_SEARCH_STATUS_PATH#$REPO/crates/rozt-search-status#" \
   "$HERE/search-status-asm-interop/Cargo.toml" > "$WORK/project/Cargo.toml"
 cp "$HERE/search-status-asm-interop/src/main.rs" "$WORK/project/src/main.rs"
 CARGO_TARGET_DIR="$TARGET" cargo run --release --quiet --manifest-path "$WORK/project/Cargo.toml" -- "$WORK/catalog"

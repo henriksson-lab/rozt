@@ -1,0 +1,25 @@
+[package]
+name = "rozt-wgpu-frame"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Native WGPU raw-OME-Zarr frame proof for ROZT"
+
+[features]
+default = ["source-local", "source-http", "source-s3"]
+cli = ["dep:rozt-io"]
+source-local = ["cli", "rozt-io/source-local"]
+source-http = ["cli", "rozt-io/source-http"]
+source-s3 = ["cli", "rozt-io/source-s3"]
+
+[[bin]]
+name = "rozt-wgpu-frame"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+rozt-io = { path = "../rozt-io", default-features = false, optional = true }
+rozt-render = { path = "../rozt-render", default-features = false }
+rozt-scene = { path = "../rozt-scene" }
+pollster = "1"
+wgpu = "30"

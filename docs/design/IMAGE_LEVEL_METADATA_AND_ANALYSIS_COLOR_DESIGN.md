@@ -238,7 +238,7 @@ write. The applied values can then be inspected and corrected in ROZT.
 
 ### Shared protocol types
 
-Put request and response types in `newvolim-protocol`; server and UI both import them. Use tagged
+Put request and response types in `rozt-protocol`; server and UI both import them. Use tagged
 Serde enums, `camelCase`, and `deny_unknown_fields`. Do not duplicate a hand-written browser wire
 type. This keeps property types and conflict responses checked by Rust on both sides.
 
@@ -415,30 +415,30 @@ Analysis changes:
 
 ### ROZT protocol
 
-- `crates/newvolim-protocol/src/lib.rs` or a new `image_metadata.rs`: shared metadata document,
+- `crates/rozt-protocol/src/lib.rs` or a new `image_metadata.rs`: shared metadata document,
   property enum, snapshot, replace request, and conflict response.
-- `crates/newvolim-protocol/src/collection.rs`: manifest v2 source snapshots,
+- `crates/rozt-protocol/src/collection.rs`: manifest v2 source snapshots,
   `CollectionColumnScope`, `ImageMetadata` role, category/color response types, and validation.
 
 ### ROZT server
 
-- `crates/newvolim-server/src/main.rs`: metadata GET/PUT routes, per-dataset metadata cache and
+- `crates/rozt-server/src/main.rs`: metadata GET/PUT routes, per-dataset metadata cache and
   lock integration, collection-job source hydration, targeted invalidation, and lightweight
   refresh submission.
-- `crates/newvolim-server/src/access_policy.rs`: read/write operation declarations.
-- `crates/newvolim-server/src/bin/rozt-job-runner.rs`: emit virtual dataset columns in the manifest
+- `crates/rozt-server/src/access_policy.rs`: read/write operation declarations.
+- `crates/rozt-server/src/bin/rozt-job-runner.rs`: emit virtual dataset columns in the manifest
   without adding Arrow/Parquet arrays; implement collection metadata refresh or share a helper.
-- `crates/newvolim-server/src/collection_store.rs`: typed logical value accessor, categorical color
+- `crates/rozt-server/src/collection_store.rs`: typed logical value accessor, categorical color
   encoding, metadata histogram optimization, and staleness comparison.
-- `crates/newvolim-server/src/job_store.rs`: bump the build-collection definition version and add
+- `crates/rozt-server/src/job_store.rs`: bump the build-collection definition version and add
   the metadata-refresh definition if it is implemented as a separate durable job.
 
 ### ROZT UI
 
-- `crates/newvolim-ui/src/api.rs`: URL helpers only; import all metadata wire types from protocol.
-- `crates/newvolim-ui/src/app.rs`: metadata modal and launch actions in `LayerCard` and the file
+- `crates/rozt-ui/src/api.rs`: URL helpers only; import all metadata wire types from protocol.
+- `crates/rozt-ui/src/app.rs`: metadata modal and launch actions in `LayerCard` and the file
   tree; grouped Analysis color selector, legend, details table, stale banner, and refresh action.
-- `crates/newvolim-ui/style.css`: compact modal table and categorical legend styles.
+- `crates/rozt-ui/style.css`: compact modal table and categorical legend styles.
 
 The existing `DatasetImageDescriptor` should carry the metadata summary and metadata revision, or
 the resource pool should cache the dedicated GET response beside it. Do not put user metadata into

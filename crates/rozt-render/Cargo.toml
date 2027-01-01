@@ -1,0 +1,29 @@
+[package]
+name = "rozt-render"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Backend-neutral frame and render-request contract for ROZT"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = [
+    "renderer-empty", "renderer-palace", "renderer-demand", "renderer-static", "renderer-wgpu",
+    "overlay-projected", "overlay-world", "overlay-markers", "overlay-masks",
+]
+renderer-empty = []
+renderer-palace = []
+renderer-demand = []
+renderer-static = []
+renderer-wgpu = []
+overlay-projected = []
+overlay-world = []
+overlay-markers = []
+overlay-masks = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+rozt-scene = { path = "../rozt-scene" }
+rozt-protocol = { path = "../rozt-protocol", default-features = false }

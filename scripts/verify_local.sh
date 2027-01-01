@@ -21,11 +21,11 @@ scripts/check_actionable_lints.sh
 cargo test --offline --release --workspace -q
 
 # Portable code coverage only; this is not a Windows/D3D12 adapter execution.
-cargo check --offline --release -p newvolim-wgpu-frame --target x86_64-pc-windows-gnu
+cargo check --offline --release -p rozt-wgpu-frame --target x86_64-pc-windows-gnu
 
 # Exercise the native host's complete bounded local-data path, including paired Palace PFM
 # transport and linked orthogonal panes, against the committed anisotropic fixture.
-cargo run --offline --release -q -p newvolim-desktop -- --smoke-local test-data/cells3d-anisotropic.ome.zarr
+cargo run --offline --release -q -p rozt-desktop -- --smoke-local test-data/cells3d-anisotropic.ome.zarr
 
 # Run Palace's own tests only when its optional development checkout is present.
 (
@@ -61,7 +61,7 @@ cargo run --offline --release -q -p newvolim-desktop -- --smoke-local test-data/
 
 node scripts/test_ui_admission.mjs
 (
-    cd crates/newvolim-ui
+    cd crates/rozt-ui
     # Trunk 0.21 requires a boolean, not NO_COLOR=1 inherited from some shells.
     "$repo_root/scripts/build-ui-release.sh"
 )

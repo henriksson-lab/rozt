@@ -261,7 +261,7 @@ portable community convention exists. A rendered artifact should include a `movi
 containing the resolved project revision, input revisions, renderer version, output settings, and
 warnings.
 
-Define the wire and persisted types in `newvolim-protocol`, using the same Rust types on both ends.
+Define the wire and persisted types in `rozt-protocol`, using the same Rust types on both ends.
 Apply explicit serde naming once at the type boundary and reject unknown fields. This avoids
 hand-maintained camel-case request objects drifting between Rust and JavaScript.
 

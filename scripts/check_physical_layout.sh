@@ -8,13 +8,13 @@ status=0
 # Raw-plane values are a durable model boundary shared by the orthogonal and analysis panes.
 # Keeping them in the transport/planning implementation would let either pane grow another tile
 # model and would turn the service back into one mixed physical file.
-if [[ -e crates/newvolim-ui/src/app/services/raw_plane_pipeline.rs ]]; then
+if [[ -e crates/rozt-ui/src/app/services/raw_plane_pipeline.rs ]]; then
     echo 'raw-plane pipeline must remain a module family, not a mixed flat file' >&2
     status=1
 fi
 for owner in \
-    crates/newvolim-ui/src/app/services/raw_plane_pipeline/mod.rs \
-    crates/newvolim-ui/src/app/services/raw_plane_pipeline/model.rs; do
+    crates/rozt-ui/src/app/services/raw_plane_pipeline/mod.rs \
+    crates/rozt-ui/src/app/services/raw_plane_pipeline/model.rs; do
     if [[ ! -f "$owner" ]]; then
         echo "missing canonical raw-plane owner: $owner" >&2
         status=1
@@ -48,14 +48,14 @@ while IFS= read -r -d '' directory; do
     case "$directory" in
         crates/*/src/bin | \
         crates/*/src/*/tests | \
-        crates/newvolim-io/src/source/plugin | \
-        crates/newvolim-io/src/source/registry | \
-        crates/newvolim-portable/src/comparison_slice | \
-        crates/newvolim-portable/src/render_budget | \
-        crates/newvolim-portable/src/routes/tests/render_invariants | \
-        crates/newvolim-render/src/annotations | \
-        crates/newvolim-render/src/planner | \
-        crates/newvolim-render/src/registry)
+        crates/rozt-io/src/source/plugin | \
+        crates/rozt-io/src/source/registry | \
+        crates/rozt-portable/src/comparison_slice | \
+        crates/rozt-portable/src/render_budget | \
+        crates/rozt-portable/src/routes/tests/render_invariants | \
+        crates/rozt-render/src/annotations | \
+        crates/rozt-render/src/planner | \
+        crates/rozt-render/src/registry)
             ;;
         *)
             printf '%s: unowned one-child directory; flatten it or add a documented owner exception\n' \

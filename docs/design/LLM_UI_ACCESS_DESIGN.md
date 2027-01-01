@@ -20,7 +20,7 @@ settings, inspect a bounded image region, and prepare annotation edits for visua
 
 ## Existing pieces to build on
 
-- `newvolim_protocol::ViewerSnapshot` is a versioned, validated description of the scientific
+- `rozt_protocol::ViewerSnapshot` is a versioned, validated description of the scientific
   scene, workspace, channel windows, image instances, overlays, and analysis view. The UI already
   has `current_viewer_snapshot` and `apply_viewer_snapshot`, and bookmarks/shared views persist the
   same type.
@@ -56,7 +56,7 @@ in-app prompt                  Codex / Claude / local agent
 
 Add three modules/crates with dependencies pointing inward:
 
-- `newvolim-assistant-protocol`: versioned context, commands, tool arguments/results, risk and
+- `rozt-assistant-protocol`: versioned context, commands, tool arguments/results, risk and
   confirmation types. Derive Serde and JSON Schema from every wire type.
 - `newvolim-assistant-core`: tool registry, validation, capability/policy intersection, budgets,
   audit records, orchestration, and provider-neutral conversation events.

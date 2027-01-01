@@ -85,7 +85,7 @@ jobs:
         # the UI build, the bundle build and the unit tests on one set of artifacts.
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
-            target=$(jq -r '.bundle.macOS.minimumSystemVersion' rozt/crates/newvolim-desktop/tauri.conf.json)
+            target=$(jq -r '.bundle.macOS.minimumSystemVersion' rozt/crates/rozt-desktop/tauri.conf.json)
             echo "MACOSX_DEPLOYMENT_TARGET=$target" >> "$GITHUB_ENV"
             echo "MACOSX_DEPLOYMENT_TARGET=$target"
           fi
@@ -177,12 +177,12 @@ jobs:
           file "$(command -v cargo-tauri)" || true
 
       - name: Build the browser UI
-        working-directory: rozt/crates/newvolim-ui
+        working-directory: rozt/crates/rozt-ui
         shell: bash
         run: trunk build --release
 
       - name: Build the desktop bundles
-        working-directory: rozt/crates/newvolim-desktop
+        working-directory: rozt/crates/rozt-desktop
         shell: bash
         run: cargo tauri build --ci --bundles ${{ matrix.bundles }}
 
@@ -201,7 +201,7 @@ jobs:
         # Same profile, features and environment as the bundle build: only the test harness of
         # the desktop crate is compiled here.
         # The synthetic Palace render test needs a Vulkan device; hosted runners have none.
-        run: cargo test --release -p newvolim-desktop --bins -- --skip synthetic_orthogonal_payload
+        run: cargo test --release -p rozt-desktop --bins -- --skip synthetic_orthogonal_payload
 
       - name: Linked libraries
         working-directory: rozt

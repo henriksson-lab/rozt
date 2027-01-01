@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish the current UI build (crates/newvolim-ui/dist) as a versioned Teresa bundle and point
+# Publish the current UI build (crates/rozt-ui/dist) as a versioned Teresa bundle and point
 # target/teresa-ui-current at it, so scripts/serve-teresa.sh serves it. Build first with
 # scripts/build-ui-release.sh (or trunk build --release). Missing precompressed variants of
 # fingerprinted assets are created in the bundle copy. Restart the 9876 server afterwards.
@@ -9,7 +9,7 @@ set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
-dist=crates/newvolim-ui/dist
+dist=crates/rozt-ui/dist
 [[ -f "$dist/index.html" ]] || { echo "no UI build in $dist; run scripts/build-ui-release.sh" >&2; exit 1; }
 
 name=${1:-"$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short HEAD)"}

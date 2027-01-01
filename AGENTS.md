@@ -14,7 +14,7 @@ this checkout with these settings:
 
 Use `scripts/serve-teresa.sh` so the command and model configuration remain consistent.
 `ROZT_PAGE_DIR` can select a versioned UI bundle; the script prefers `target/teresa-ui-current`
-when present so another service sharing `crates/newvolim-ui/dist` keeps its own UI/backend pair.
+when present so another service sharing `crates/rozt-ui/dist` keeps its own UI/backend pair.
 Publish a new UI build to that pin with `scripts/publish-teresa-ui.sh` (after `scripts/build-ui-release.sh`);
 the serve script warns when the server binary is newer than the pinned bundle.
 Review labels and history are valuable training data: do not delete the persistent review state during

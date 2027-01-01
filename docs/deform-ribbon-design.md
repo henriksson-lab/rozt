@@ -695,7 +695,7 @@ its attribute arrays after drawing. Pixel checks hide handles before capturing t
 ### More than four image instances (2026-11-24)
 
 A view (comparison) may hold up to `MAX_IMAGE_INSTANCES` = 32 image instances, and up to
-`MAX_ENABLED_IMAGE_CHANNELS` = 32 channels may be enabled at once (both in `newvolim-protocol`).
+`MAX_ENABLED_IMAGE_CHANNELS` = 32 channels may be enabled at once (both in `rozt-protocol`).
 Every instance keeps its own placement, B-spline sidecar, colour and visibility.
 
 Caps of four removed:

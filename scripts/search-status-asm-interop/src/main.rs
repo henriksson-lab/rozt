@@ -1,10 +1,10 @@
-//! Writes answers through newvolim-search-status (as the ROZT server does), then lets asm-catalog
+//! Writes answers through rozt-search-status (as the ROZT server does), then lets asm-catalog
 //! ingest the inbox and checks that every entry is readable with the same key and content.
-use newvolim_search_status::api::{
+use rozt_search_status::api::{
     decision_from_answer, retract_decision, AnswerAction, AnswerRequest,
 };
-use newvolim_search_status::files::{submit_decision, CatalogPaths};
-use newvolim_search_status::{Alternative, Question, QuestionStatus};
+use rozt_search_status::files::{submit_decision, CatalogPaths};
+use rozt_search_status::{Alternative, Question, QuestionStatus};
 use std::path::PathBuf;
 
 fn main() {

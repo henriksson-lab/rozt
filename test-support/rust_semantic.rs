@@ -628,22 +628,22 @@ mod tests {
     #[test]
     fn durable_revision_owners_cannot_wrap_or_saturate_cas_tokens() {
         let owners = [
-            include_str!("../crates/newvolim-server/src/versioned_document.rs"),
-            include_str!("../crates/newvolim-server/src/features/store/tracking/mod.rs"),
-            include_str!("../crates/newvolim-server/src/features/review.rs"),
-            include_str!("../crates/newvolim-server/src/features/dense_label_edits.rs"),
-            include_str!("../crates/newvolim-server/src/sam_mask_store.rs"),
-            include_str!("../crates/newvolim-server/src/sam_worker.rs"),
-            include_str!("../crates/newvolim-server/src/annotation_store/layer.rs"),
-            include_str!("../crates/newvolim-server/src/annotation_store/owner.rs"),
-            include_str!("../crates/newvolim-server/src/dataset/metadata/service.rs"),
-            include_str!("../crates/newvolim-server/src/catalog/command_adapter.rs"),
-            include_str!("../crates/newvolim-server/src/catalog/lifecycle/scan.rs"),
-            include_str!("../crates/newvolim-server/src/catalog/lifecycle/publication.rs"),
-            include_str!("../crates/newvolim-server/src/dataset_version_store.rs"),
-            include_str!("../crates/newvolim-server/src/movie_store.rs"),
-            include_str!("../crates/newvolim-server/src/jobs/repository/operations.rs"),
-            include_str!("../crates/newvolim-server/src/views/store.rs"),
+            include_str!("../crates/rozt-server/src/versioned_document.rs"),
+            include_str!("../crates/rozt-server/src/features/store/tracking/mod.rs"),
+            include_str!("../crates/rozt-server/src/features/review.rs"),
+            include_str!("../crates/rozt-server/src/features/dense_label_edits.rs"),
+            include_str!("../crates/rozt-server/src/sam_mask_store.rs"),
+            include_str!("../crates/rozt-server/src/sam_worker.rs"),
+            include_str!("../crates/rozt-server/src/annotation_store/layer.rs"),
+            include_str!("../crates/rozt-server/src/annotation_store/owner.rs"),
+            include_str!("../crates/rozt-server/src/dataset/metadata/service.rs"),
+            include_str!("../crates/rozt-server/src/catalog/command_adapter.rs"),
+            include_str!("../crates/rozt-server/src/catalog/lifecycle/scan.rs"),
+            include_str!("../crates/rozt-server/src/catalog/lifecycle/publication.rs"),
+            include_str!("../crates/rozt-server/src/dataset_version_store.rs"),
+            include_str!("../crates/rozt-server/src/movie_store.rs"),
+            include_str!("../crates/rozt-server/src/jobs/repository/operations.rs"),
+            include_str!("../crates/rozt-server/src/views/store.rs"),
         ];
         for source in owners {
             let facts = RustFacts::parse(source);

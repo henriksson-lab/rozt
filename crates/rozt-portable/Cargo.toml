@@ -1,0 +1,50 @@
+[package]
+name = "rozt-portable"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Portable-renderer session and routes shared by the ROZT desktop and server"
+
+[features]
+default = [
+    "source-local", "source-http", "source-s3",
+    "renderer-empty", "renderer-palace", "renderer-demand", "renderer-static", "renderer-wgpu",
+    "overlay-projected", "overlay-world", "overlay-markers", "overlay-masks",
+]
+source-local = ["rozt-io/source-local"]
+source-http = ["rozt-io/source-http"]
+source-s3 = ["rozt-io/source-s3"]
+renderer-empty = ["rozt-render/renderer-empty"]
+renderer-palace = ["rozt-render/renderer-palace", "gpu-runtime"]
+renderer-demand = ["rozt-render/renderer-demand", "gpu-runtime"]
+renderer-static = ["rozt-render/renderer-static", "gpu-runtime"]
+renderer-wgpu = ["rozt-render/renderer-wgpu", "dep:rozt-wgpu-frame"]
+gpu-runtime = ["dep:palace-wgpu", "dep:pollster", "dep:wgpu"]
+overlay-projected = ["rozt-render/overlay-projected"]
+overlay-world = ["rozt-render/overlay-world"]
+overlay-markers = ["rozt-render/overlay-markers"]
+overlay-masks = ["rozt-render/overlay-masks"]
+
+[dependencies]
+blockflow = { workspace = true }
+rozt-io = { path = "../rozt-io", default-features = false }
+rozt-protocol = { path = "../rozt-protocol" }
+rozt-render = { path = "../rozt-render", default-features = false }
+rozt-residency = { path = "../rozt-residency" }
+rozt-wgpu-frame = { path = "../rozt-wgpu-frame", default-features = false, optional = true }
+rozt-scene = { path = "../rozt-scene" }
+palace-frame = { workspace = true }
+palace-core = { workspace = true, features = ["default"] }
+palace-png = { workspace = true }
+palace-wgpu = { workspace = true, optional = true }
+pollster = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crc32c = "0.6.8"
+sha2 = "0.10"
+wgpu = { version = "30", optional = true }
+
+[dev-dependencies]
+png = "0.17"
+tempfile = "3"
+zarrs = { version = "0.18", features = ["filesystem"] }

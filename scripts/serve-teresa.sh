@@ -8,7 +8,7 @@ cd "$repo_root"
 review_state_base=${XDG_STATE_HOME:-"$HOME/.local/state"}
 review_state_dir=${ROZT_STATE_DIR:-"$review_state_base/rozt/teresa-review-state"}
 # A versioned Teresa bundle keeps another service sharing dist on its own UI/backend pair.
-default_page_dir="$repo_root/crates/newvolim-ui/dist"
+default_page_dir="$repo_root/crates/rozt-ui/dist"
 if [[ -f "$repo_root/target/teresa-ui-current/index.html" ]]; then
   default_page_dir="$repo_root/target/teresa-ui-current"
 fi
@@ -17,8 +17,8 @@ echo "serve-teresa: UI bundle $(readlink -f "$page_dir")" >&2
 # The pinned bundle only changes through scripts/publish-teresa-ui.sh. Warn when the server binary
 # is newer than the UI being served: a backend/UI pair from different builds can silently lack
 # (or mis-handle) newer features.
-if [[ target/release/newvolim-server -nt "$page_dir/index.html" ]]; then
-  echo "serve-teresa: WARNING target/release/newvolim-server is newer than the served UI bundle." >&2
+if [[ target/release/rozt-server -nt "$page_dir/index.html" ]]; then
+  echo "serve-teresa: WARNING target/release/rozt-server is newer than the served UI bundle." >&2
   echo "serve-teresa:   publish the current UI build with scripts/publish-teresa-ui.sh, or set ROZT_PAGE_DIR." >&2
 fi
 
@@ -76,4 +76,4 @@ if command -v ss >/dev/null && ss -Hltn 'sport = :9876' | grep -q .; then
   exit 1
 fi
 
-exec target/release/newvolim-server "${server_args[@]}"
+exec target/release/rozt-server "${server_args[@]}"

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-ui_root="$repo_root/crates/newvolim-ui"
+ui_root="$repo_root/crates/rozt-ui"
 
 # Trunk shares its staging directory within a checkout. Serialize publication so
 # concurrent developers cannot remove another build's in-progress asset bundle.

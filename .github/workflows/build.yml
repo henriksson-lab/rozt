@@ -29,12 +29,12 @@ jobs:
           path: rozt
 
       - name: Placeholder UI bundle for the desktop app
-        # The desktop crate bundles crates/newvolim-ui/dist (gitignored) as a resource; tauri-build
+        # The desktop crate bundles crates/rozt-ui/dist (gitignored) as a resource; tauri-build
         # requires it to exist. desktop.yml builds the real UI.
         shell: bash
         run: |
-          mkdir -p rozt/crates/newvolim-ui/dist
-          echo '<!doctype html><title>ROZT (CI placeholder)</title>' > rozt/crates/newvolim-ui/dist/index.html
+          mkdir -p rozt/crates/rozt-ui/dist
+          echo '<!doctype html><title>ROZT (CI placeholder)</title>' > rozt/crates/rozt-ui/dist/index.html
 
       - name: System packages (Linux)
         if: runner.os == 'Linux'
@@ -62,7 +62,7 @@ jobs:
       - name: Check workspace (without the server)
         working-directory: rozt
         shell: bash
-        run: cargo check --locked --release --workspace --exclude newvolim-server --all-targets
+        run: cargo check --locked --release --workspace --exclude rozt-server --all-targets
       - name: Check server
         working-directory: rozt
         shell: bash
@@ -71,7 +71,7 @@ jobs:
         run: |
           targets=--all-targets
           if [ "$RUNNER_OS" = Windows ]; then targets="--lib --bins"; fi
-          cargo check --locked --release -p newvolim-server $targets
+          cargo check --locked --release -p rozt-server $targets
       - name: Test bead workflow adapter
         if: runner.os == 'Linux'
         working-directory: rozt
@@ -79,4 +79,4 @@ jobs:
       - name: Check browser UI (wasm32)
         if: runner.os == 'Linux'
         working-directory: rozt
-        run: cargo check --locked --release -p newvolim-ui --target wasm32-unknown-unknown
+        run: cargo check --locked --release -p rozt-ui --target wasm32-unknown-unknown

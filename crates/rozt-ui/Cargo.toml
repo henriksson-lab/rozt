@@ -1,0 +1,91 @@
+[package]
+name = "rozt-ui"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "CSR Leptos web interface for ROZT: server frames, browser WebGPU scene, layer controls"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["ui-default"]
+ui-all-browser = ["ui-default"]
+ui-default = [
+  "ui-page-plates", "ui-page-analysis", "ui-page-jobs", "ui-page-search",
+  "ui-ribbon-annotations", "ui-ribbon-landmarks", "ui-ribbon-deform", "ui-ribbon-vessel",
+  "ui-ribbon-sam", "ui-ribbon-tracking", "ui-ribbon-labels", "ui-ribbon-fitting",
+  "ui-pane-gating", "ui-pane-profile", "ui-pane-tracking", "ui-pane-movies",
+  "ui-overlay-annotations", "ui-overlay-landmarks", "ui-overlay-sam",
+  "ui-overlay-labels", "ui-overlay-measurements", "ui-overlay-tracking", "ui-overlay-movies",
+  "ui-job-convert", "ui-job-segmentation", "ui-job-analysis",
+  "ui-job-registration", "ui-job-models",
+]
+ui-page-plates = []
+ui-page-analysis = []
+ui-page-jobs = []
+ui-page-search = []
+ui-ribbon-annotations = []
+ui-ribbon-landmarks = []
+ui-ribbon-deform = []
+ui-ribbon-fitting = []
+ui-ribbon-vessel = []
+ui-ribbon-sam = []
+ui-ribbon-tracking = ["ui-label-identities", "ui-overlay-tracking"]
+ui-ribbon-labels = ["ui-label-identities", "ui-overlay-labels"]
+ui-pane-gating = []
+ui-pane-profile = []
+ui-pane-tracking = []
+ui-pane-movies = []
+ui-overlay-annotations = []
+ui-overlay-landmarks = []
+ui-overlay-sam = []
+ui-overlay-labels = ["ui-label-edit"]
+ui-label-edit = ["dep:blockflow-label-edit"]
+ui-label-identities = ["dep:ngff-label-map-impl"]
+ui-overlay-measurements = []
+ui-overlay-tracking = []
+ui-overlay-movies = []
+ui-job-convert = ["ui-page-jobs"]
+ui-job-segmentation = ["ui-page-jobs"]
+ui-job-analysis = ["ui-page-jobs"]
+ui-job-registration = ["ui-page-jobs"]
+ui-job-models = ["ui-page-jobs"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+rozt-scene = { path = "../rozt-scene" }
+rozt-cache = { path = "../rozt-cache" }
+blockflow-label-edit = { workspace = true, optional = true }
+rozt-protocol = { path = "../rozt-protocol", default-features = false }
+rozt-api-contracts = { path = "../rozt-api-contracts", default-features = false }
+rozt-search-status = { path = "../rozt-search-status" }
+rozt-fitting = { path = "../rozt-fitting" }
+ngff-label-map-impl = { workspace = true, optional = true }
+serde_urlencoded = "0.7"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `palace-core` reaches getrandom 0.3 transitively; the browser backend is opt-in (plus the
+# `getrandom_backend="wasm_js"` cfg in .cargo/config.toml).
+getrandom = { version = "0.3", features = ["wasm_js"] }
+# gzip of large JSON request bodies (pure Rust backend).
+flate2 = "1"
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+js-sys = "0.3"
+leptos = { version = "0.8.19", features = ["csr"] }
+rozt-residency = { path = "../rozt-residency" }
+palace-core = { workspace = true }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "AbortController", "AbortSignal", "BeforeUnloadEvent", "BinaryType", "Blob", "BlobPropertyBag", "CanvasRenderingContext2d", "CloseEvent", "console", "Document", "DomRect", "Element", "ErrorEvent", "Event", "File", "FileList",
+  "History", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlDocument", "HtmlElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "ImageBitmap", "ImageData", "KeyboardEvent", "Location", "Node",
+  "MessageEvent", "MouseEvent", "Performance", "PointerEvent", "ResizeObserver", "Response", "Storage", "Url", "WebGl2RenderingContext", "WebGlBuffer", "WebGlFramebuffer", "WebGlProgram", "WebGlQuery", "WebGlShader", "WebGlSync", "WebGlTexture", "WebGlUniformLocation", "WebGlVertexArrayObject", "WebSocket", "WheelEvent", "Window", "Worker",
+] }
+
+[dev-dependencies]
+rozt-residency = { path = "../rozt-residency" }
+syn = { version = "2", features = ["full", "visit"] }

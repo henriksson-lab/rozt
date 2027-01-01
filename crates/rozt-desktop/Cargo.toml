@@ -1,0 +1,61 @@
+[package]
+name = "rozt-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "ROZT desktop app: the browser UI in a native window over an in-process ROZT server"
+build = "build.rs"
+
+[build-dependencies]
+tauri-build = "2.6.3"
+
+[features]
+default = []
+job-bead = ["rozt-server/job-bead"]
+
+[dependencies]
+base64 = "0.22"
+rozt-server = { path = "../rozt-server", default-features = false, features = [
+    "backend-local",
+    "backend-slurm",
+    "job-inspect",
+    "job-convert",
+    "job-measure",
+    "job-collection",
+    "job-movie",
+    "job-registration",
+    "job-pyramid",
+    "job-sam",
+    "job-cellpose",
+    "job-stardist",
+    "job-search",
+    "renderer-native",
+    "renderer-portable",
+    "overlay-scientific",
+    "source-local",
+    "source-http",
+    "source-s3",
+    "desktop-path-capability",
+] }
+rozt-io = { path = "../rozt-io" }
+rozt-portable = { path = "../rozt-portable" }
+rozt-protocol = { path = "../rozt-protocol" }
+rozt-render = { path = "../rozt-render" }
+rozt-wgpu-frame = { path = "../rozt-wgpu-frame", default-features = false }
+rozt-scene = { path = "../rozt-scene" }
+palace-frame = { workspace = true }
+palace-core = { workspace = true, features = ["default"] }
+palace-png = { workspace = true }
+palace-wgpu = { workspace = true }
+pollster = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.11.5", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+wgpu = "30"
+
+[dev-dependencies]
+tempfile = "3"

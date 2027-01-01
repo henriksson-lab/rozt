@@ -1,0 +1,19 @@
+[package]
+name = "rozt-api-contracts"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Acyclic shared HTTP route contracts for ROZT"
+
+[dependencies]
+rozt-protocol = { path = "../rozt-protocol", default-features = false }
+rozt-scene = { path = "../rozt-scene" }
+rozt-search-status = { path = "../rozt-search-status" }
+rozt-fitting = { path = "../rozt-fitting" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+inventory = "0.3"
+
+[dev-dependencies]
+serde_urlencoded = "0.7"

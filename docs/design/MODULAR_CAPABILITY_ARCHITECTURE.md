@@ -52,14 +52,14 @@ The remaining structure is nevertheless too flat and makes ownership difficult t
 
 | Area | Current evidence | Target |
 |---|---:|---|
-| `newvolim-server` | about 64k Rust LOC; `job_store.rs` and `job_store/store.rs` are each about 4.5k lines; `main.rs` about 4k; `job_runner.rs` about 3.5k | small bootstrap plus domain services and adapters |
-| `newvolim-io/src/lib.rs` | about 3.7k lines containing local/HTTP/S3 stores, policy, metadata, transforms, timelines, and pyramid work | source capabilities plus independent metadata/transform modules |
-| `newvolim-render/src/lib.rs` | about 3.9k lines containing composition, admission, residency, overlays, picking, and contracts | renderer-neutral domain plus registered backends/overlay producers |
-| `newvolim-api-contracts/src/endpoint.rs` | about 2.8k lines | endpoint families with one shared declaration mechanism |
-| `newvolim-wgpu-frame/src/main.rs` | about 2.9k lines | library renderer plus thin executable adapter |
-| `newvolim-ui/src/app/` | many stores and components under one broad module | GUI-independent application services separated from Leptos adapters |
+| `rozt-server` | about 64k Rust LOC; `job_store.rs` and `job_store/store.rs` are each about 4.5k lines; `main.rs` about 4k; `job_runner.rs` about 3.5k | small bootstrap plus domain services and adapters |
+| `rozt-io/src/lib.rs` | about 3.7k lines containing local/HTTP/S3 stores, policy, metadata, transforms, timelines, and pyramid work | source capabilities plus independent metadata/transform modules |
+| `rozt-render/src/lib.rs` | about 3.9k lines containing composition, admission, residency, overlays, picking, and contracts | renderer-neutral domain plus registered backends/overlay producers |
+| `rozt-api-contracts/src/endpoint.rs` | about 2.8k lines | endpoint families with one shared declaration mechanism |
+| `rozt-wgpu-frame/src/main.rs` | about 2.9k lines | library renderer plus thin executable adapter |
+| `rozt-ui/src/app/` | many stores and components under one broad module | GUI-independent application services separated from Leptos adapters |
 
-Small cohesive crates such as `newvolim-cache` and `newvolim-assistant-protocol` are not a problem
+Small cohesive crates such as `rozt-cache` and `rozt-assistant-protocol` are not a problem
 merely because they are small. Conversely, a large file is not fixed by mechanically creating a
 crate for each struct. The ownership rules below determine the boundary.
 
@@ -172,7 +172,7 @@ crates/
   newvolim-application/            # only if native/wasm sharing justifies a crate
     src/{dataset,view,resource,render,overlay}.rs
 
-  newvolim-server/src/
+  rozt-server/src/
     bootstrap/
       mod.rs                       # configuration and dependency assembly only
       registry.rs                  # constructs installed static registries
@@ -235,7 +235,7 @@ crates/
       annotations.rs
       tracking.rs
 
-  newvolim-ui/src/
+  rozt-ui/src/
     domain/                        # or imports from a shared domain crate
     services/
       dataset.rs

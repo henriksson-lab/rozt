@@ -5540,289 +5540,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
-name = "newvolim-api-contracts"
-version = "0.1.0"
-dependencies = [
- "inventory",
- "newvolim-fitting",
- "newvolim-protocol",
- "newvolim-scene",
- "newvolim-search-status",
- "schemars 1.2.2",
- "serde",
- "serde_json",
- "serde_urlencoded",
-]
-
-[[package]]
-name = "newvolim-assistant-protocol"
-version = "0.1.0"
-dependencies = [
- "schemars 1.2.2",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "newvolim-cache"
-version = "0.1.0"
-
-[[package]]
-name = "newvolim-decode-bench"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "lz4_flex 0.14.0",
- "wasm-bindgen",
- "zarrs 0.23.14",
- "zstd",
-]
-
-[[package]]
-name = "newvolim-desktop"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "newvolim-io",
- "newvolim-portable",
- "newvolim-protocol",
- "newvolim-render",
- "newvolim-scene",
- "newvolim-server",
- "newvolim-wgpu-frame",
- "palace-core",
- "palace-frame",
- "palace-png",
- "palace-wgpu",
- "pollster",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
- "tempfile",
- "tokio",
- "wgpu",
-]
-
-[[package]]
-name = "newvolim-fitting"
-version = "0.1.0"
-dependencies = [
- "schemars 1.2.2",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "newvolim-io"
-version = "0.1.0"
-dependencies = [
- "newvolim-protocol",
- "opendal",
- "pollster",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "spatial-mesh-asset",
- "tempfile",
- "url",
- "zarrs 0.18.3",
-]
-
-[[package]]
-name = "newvolim-portable"
-version = "0.1.0"
-dependencies = [
- "blockflow",
- "crc32c",
- "newvolim-io",
- "newvolim-protocol",
- "newvolim-render",
- "newvolim-residency",
- "newvolim-scene",
- "newvolim-wgpu-frame",
- "palace-core",
- "palace-frame",
- "palace-png",
- "palace-wgpu",
- "png 0.17.16",
- "pollster",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "wgpu",
- "zarrs 0.18.3",
-]
-
-[[package]]
-name = "newvolim-protocol"
-version = "0.1.0"
-dependencies = [
- "blockflow-bspline",
- "blockflow-metadata",
- "rmp-serde",
- "schemars 1.2.2",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2 0.10.9",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "newvolim-render"
-version = "0.1.0"
-dependencies = [
- "newvolim-protocol",
- "newvolim-scene",
- "serde",
-]
-
-[[package]]
-name = "newvolim-residency"
-version = "0.1.0"
-dependencies = [
- "futures",
- "newvolim-cache",
- "newvolim-protocol",
- "newvolim-render",
- "palace-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "newvolim-scene"
-version = "0.1.0"
-dependencies = [
- "newvolim-protocol",
- "serde",
- "serde_json",
- "spatial-mesh-asset",
-]
-
-[[package]]
-name = "newvolim-search-status"
-version = "0.1.0"
-dependencies = [
- "opendal",
- "pollster",
- "schemars 1.2.2",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "newvolim-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "argon2",
- "arrow-array",
- "arrow-schema",
- "axum",
- "base64 0.22.1",
- "blockflow",
- "blockflow-embedding",
- "blockflow-label-edit",
- "blockflow-progress",
- "bytes",
- "clap",
- "csv",
- "flate2",
- "fs2",
- "futures-util",
- "http-body",
- "img2omezarr",
- "libc",
- "ndarray 0.17.2",
- "newvolim-api-contracts",
- "newvolim-cache",
- "newvolim-fitting",
- "newvolim-io",
- "newvolim-portable",
- "newvolim-protocol",
- "newvolim-render",
- "newvolim-residency",
- "newvolim-scene",
- "newvolim-search-status",
- "ngff-label-map",
- "ngff-object-table",
- "palace-core",
- "palace-frame",
- "palace-png",
- "palace-wgpu",
- "parquet",
- "pollster",
- "rayon",
- "rozt-bead-job",
- "rpassword",
- "rusqlite",
- "schemars 1.2.2",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2 0.10.9",
- "syn 2.0.119",
- "tempfile",
- "tokio",
- "tokio-util",
- "tower",
- "tower-http",
- "uuid",
- "wgpu",
- "windows-sys 0.61.2",
- "zarrs 0.18.3",
- "zstd",
-]
-
-[[package]]
-name = "newvolim-ui"
-version = "0.1.0"
-dependencies = [
- "blockflow-label-edit",
- "flate2",
- "futures",
- "getrandom 0.3.4",
- "gloo-net",
- "gloo-timers",
- "js-sys",
- "leptos",
- "newvolim-api-contracts",
- "newvolim-cache",
- "newvolim-fitting",
- "newvolim-protocol",
- "newvolim-residency",
- "newvolim-scene",
- "newvolim-search-status",
- "ngff-label-map",
- "palace-core",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "syn 2.0.119",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "newvolim-wgpu-frame"
-version = "0.1.0"
-dependencies = [
- "newvolim-io",
- "newvolim-render",
- "newvolim-scene",
- "pollster",
- "wgpu",
-]
-
-[[package]]
 name = "next_tuple"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8079,6 +7796,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rozt-api-contracts"
+version = "0.1.0"
+dependencies = [
+ "inventory",
+ "rozt-fitting",
+ "rozt-protocol",
+ "rozt-scene",
+ "rozt-search-status",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+]
+
+[[package]]
+name = "rozt-assistant-protocol"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rozt-bead-job"
 version = "0.1.0"
 dependencies = [
@@ -8087,6 +7828,265 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "rozt-cache"
+version = "0.1.0"
+
+[[package]]
+name = "rozt-decode-bench"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "lz4_flex 0.14.0",
+ "wasm-bindgen",
+ "zarrs 0.23.14",
+ "zstd",
+]
+
+[[package]]
+name = "rozt-desktop"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "palace-core",
+ "palace-frame",
+ "palace-png",
+ "palace-wgpu",
+ "pollster",
+ "rozt-io",
+ "rozt-portable",
+ "rozt-protocol",
+ "rozt-render",
+ "rozt-scene",
+ "rozt-server",
+ "rozt-wgpu-frame",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tempfile",
+ "tokio",
+ "wgpu",
+]
+
+[[package]]
+name = "rozt-fitting"
+version = "0.1.0"
+dependencies = [
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rozt-io"
+version = "0.1.0"
+dependencies = [
+ "opendal",
+ "pollster",
+ "reqwest 0.12.28",
+ "rozt-protocol",
+ "serde",
+ "serde_json",
+ "spatial-mesh-asset",
+ "tempfile",
+ "url",
+ "zarrs 0.18.3",
+]
+
+[[package]]
+name = "rozt-portable"
+version = "0.1.0"
+dependencies = [
+ "blockflow",
+ "crc32c",
+ "palace-core",
+ "palace-frame",
+ "palace-png",
+ "palace-wgpu",
+ "png 0.17.16",
+ "pollster",
+ "rozt-io",
+ "rozt-protocol",
+ "rozt-render",
+ "rozt-residency",
+ "rozt-scene",
+ "rozt-wgpu-frame",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "wgpu",
+ "zarrs 0.18.3",
+]
+
+[[package]]
+name = "rozt-protocol"
+version = "0.1.0"
+dependencies = [
+ "blockflow-bspline",
+ "blockflow-metadata",
+ "rmp-serde",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "rozt-render"
+version = "0.1.0"
+dependencies = [
+ "rozt-protocol",
+ "rozt-scene",
+ "serde",
+]
+
+[[package]]
+name = "rozt-residency"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "palace-core",
+ "rozt-cache",
+ "rozt-protocol",
+ "rozt-render",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rozt-scene"
+version = "0.1.0"
+dependencies = [
+ "rozt-protocol",
+ "serde",
+ "serde_json",
+ "spatial-mesh-asset",
+]
+
+[[package]]
+name = "rozt-search-status"
+version = "0.1.0"
+dependencies = [
+ "opendal",
+ "pollster",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "rozt-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "arrow-array",
+ "arrow-schema",
+ "axum",
+ "base64 0.22.1",
+ "blockflow",
+ "blockflow-embedding",
+ "blockflow-label-edit",
+ "blockflow-progress",
+ "bytes",
+ "clap",
+ "csv",
+ "flate2",
+ "fs2",
+ "futures-util",
+ "http-body",
+ "img2omezarr",
+ "libc",
+ "ndarray 0.17.2",
+ "ngff-label-map",
+ "ngff-object-table",
+ "palace-core",
+ "palace-frame",
+ "palace-png",
+ "palace-wgpu",
+ "parquet",
+ "pollster",
+ "rayon",
+ "rozt-api-contracts",
+ "rozt-bead-job",
+ "rozt-cache",
+ "rozt-fitting",
+ "rozt-io",
+ "rozt-portable",
+ "rozt-protocol",
+ "rozt-render",
+ "rozt-residency",
+ "rozt-scene",
+ "rozt-search-status",
+ "rpassword",
+ "rusqlite",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "syn 2.0.119",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "uuid",
+ "wgpu",
+ "windows-sys 0.61.2",
+ "zarrs 0.18.3",
+ "zstd",
+]
+
+[[package]]
+name = "rozt-ui"
+version = "0.1.0"
+dependencies = [
+ "blockflow-label-edit",
+ "flate2",
+ "futures",
+ "getrandom 0.3.4",
+ "gloo-net",
+ "gloo-timers",
+ "js-sys",
+ "leptos",
+ "ngff-label-map",
+ "palace-core",
+ "rozt-api-contracts",
+ "rozt-cache",
+ "rozt-fitting",
+ "rozt-protocol",
+ "rozt-residency",
+ "rozt-scene",
+ "rozt-search-status",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "syn 2.0.119",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "rozt-wgpu-frame"
+version = "0.1.0"
+dependencies = [
+ "pollster",
+ "rozt-io",
+ "rozt-render",
+ "rozt-scene",
+ "wgpu",
 ]
 
 [[package]]

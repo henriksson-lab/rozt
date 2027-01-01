@@ -25,12 +25,12 @@ become typed identities before dispatch.
 
 | family | canonical owner | lifecycle owner |
 |---|---|---|
-| UI page/ribbon/pane/tool/job form | `newvolim-ui::ui_capabilities` | UI application services |
+| UI page/ribbon/pane/tool/job form | `rozt-ui::ui_capabilities` | UI application services |
 | job definition | server job definition registry | `JobCoordinator` |
 | compute backend | `ComputeBackendRegistry` | backend runtime plus `JobCoordinator` |
-| dataset source | `newvolim-io` dataset-source registry | dataset/resource services |
-| renderer | `newvolim-render::RendererRegistry` | render service/portable executor |
-| scientific overlay | `newvolim-render::OverlayRegistry` | overlay service and typed loaders |
+| dataset source | `rozt-io` dataset-source registry | dataset/resource services |
+| renderer | `rozt-render::RendererRegistry` | render service/portable executor |
+| scientific overlay | `rozt-render::OverlayRegistry` | overlay service and typed loaders |
 
 Catalogue overlay datasets and scientific render overlays are related inputs but not the same
 capability: catalogue discovery identifies dataset relationships; the overlay registry decides how

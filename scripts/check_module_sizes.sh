@@ -11,7 +11,7 @@ while IFS= read -r -d '' source; do
         continue
     fi
     lines="$(wc -l < "$source")"
-    if [[ "$source" == crates/newvolim-ui/src/* ]] && (( lines > ui_design_limit )); then
+    if [[ "$source" == crates/rozt-ui/src/* ]] && (( lines > ui_design_limit )); then
         printf '%s: %d lines (UI architecture design limit %d)\n' \
             "$source" "$lines" "$ui_design_limit" >&2
         status=1
