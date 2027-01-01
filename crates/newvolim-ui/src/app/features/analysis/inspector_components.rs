@@ -1,3 +1,4 @@
+use newvolim_protocol::ImageMetadataPropertyExt;
 use crate::app::application::session::analysis_inspector_controller::{
     AnalysisInspectorCommand, AnalysisInspectorController,
 };

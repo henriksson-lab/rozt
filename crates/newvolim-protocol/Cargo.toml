@@ -12,6 +12,7 @@ default = []
 label-map-types = []
 
 [dependencies]
+blockflow-metadata.workspace = true
 blockflow-bspline.workspace = true
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

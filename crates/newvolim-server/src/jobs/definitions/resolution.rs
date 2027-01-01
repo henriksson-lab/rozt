@@ -13,7 +13,7 @@ use newvolim_protocol::{
 use super::model::{
     JobResolutionCallbacks, JobResolutionPort, ResolvedAdditionalInputs, ResolvedPrimaryInput,
 };
-use crate::dataset::metadata::document::{protocol_metadata_document, resolved_image_group};
+use crate::dataset::metadata::document::resolved_image_group;
 use crate::features::table_revision::object_table_revision;
 use crate::jobs::admission_error::{JobAdmissionError, JobAdmissionErrorKind};
 
@@ -353,7 +353,7 @@ fn hydrate_collection(
                 JobAdmissionError::new(JobAdmissionErrorKind::Invalid, error.to_string())
             })?;
         source.resolved_image_metadata_revision = Some(metadata.revision);
-        source.resolved_image_metadata = protocol_metadata_document(metadata.document).properties;
+        source.resolved_image_metadata = metadata.document.properties;
     }
     // Capture one named recipe per source while the registry and image metadata are available.
     // This keeps channel meaning stable when a selected point switches between datasets with
@@ -661,8 +661,7 @@ fn resolve_search_primary(
                 format!("invalid search job payload: {error}"),
             )
         })?;
-    if request.input_dataset != newvolim_protocol::DatasetId(format!("search:{}", payload.source))
-    {
+    if request.input_dataset != newvolim_protocol::DatasetId(format!("search:{}", payload.source)) {
         return Err(JobAdmissionError::from((
             JobAdmissionErrorKind::Invalid,
             "a search job's input must name its status source as search:<source>".into(),

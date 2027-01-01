@@ -1,13 +1,12 @@
 //! Catalog-wide image metadata summaries.
 
+use newvolim_protocol::ImageMetadataPropertyExt;
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
 };
 
 use newvolim_protocol::{DatasetCatalogMetadata, DatasetListEntry, ImageMetadataKeySummary};
-
-use crate::dataset::metadata_values::protocol_metadata_property;
 
 pub(crate) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
     let loaded = (|| -> Result<DatasetCatalogMetadata, String> {
@@ -23,12 +22,7 @@ pub(crate) fn catalog_metadata(root: &Path) -> DatasetCatalogMetadata {
         let writable = std::fs::metadata(metadata_path)
             .map(|metadata| !metadata.permissions().readonly())
             .unwrap_or(false);
-        let properties = snapshot
-            .document
-            .properties
-            .into_iter()
-            .map(|(key, value)| (key, protocol_metadata_property(value)))
-            .collect();
+        let properties = snapshot.document.properties;
         Ok(DatasetCatalogMetadata {
             revision: snapshot.revision,
             writable,

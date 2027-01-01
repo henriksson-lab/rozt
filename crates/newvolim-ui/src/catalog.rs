@@ -4,6 +4,7 @@
 //! relationships. Keeping this module native makes hierarchy, filtering and expansion invariants
 //! cheap to test without a browser.
 
+use newvolim_protocol::ImageMetadataPropertyExt;
 use std::collections::{HashMap, HashSet};
 
 use newvolim_protocol::{CanonicalDatasetId, DatasetRecord};

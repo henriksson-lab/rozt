@@ -204,3 +204,27 @@ fn files_read_and_answer_round_trip() {
     assert!(decision_from_answer(&q, &bad, "alice", 1.0).is_err());
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn snapshot_preserves_question_and_alternative_attributes() {
+    let (root, paths) = temp_catalog();
+    let file = root.join("status/latest.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let q = &mut raw["questions"][0];
+    q["attrs"] = serde_json::json!({"p_best":0.75, "view_spec":{"label":"α"}});
+    q["alternatives"] = serde_json::json!([{"id":"a","label":"A","score":0.75,"attrs":{"chosen":true,"view_panel":[1,2]}}]);
+    let bytes = serde_json::to_vec(&raw).unwrap();
+    #[cfg(feature = "object-store")]
+    {
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        pollster::block_on(op.write("status/latest.json", bytes.clone())).unwrap();
+        let store =
+            newvolim_search_status::object_store::ObjectCatalog::from_operator(op, "mem://test");
+        let (doc, _) = store.read_snapshot(None).unwrap();
+        assert_eq!(serde_json::to_value(doc).unwrap(), raw);
+    }
+    fs::write(file, bytes).unwrap();
+    let (doc, _) = read_snapshot(&paths, None).unwrap();
+    assert_eq!(serde_json::to_value(doc).unwrap(), raw);
+    fs::remove_dir_all(root).unwrap();
+}

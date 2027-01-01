@@ -26,7 +26,7 @@ use crate::{
 };
 
 use super::{
-    document::{protocol_metadata_document, resolved_image_group},
+    document::resolved_image_group,
     error::{DatasetMetadataError, DatasetMetadataErrorKind},
     storage::{self, MetadataStorageError},
 };
@@ -174,7 +174,7 @@ impl DatasetMetadataService {
             dataset_id: dataset.to_owned(),
             revision: snapshot.revision,
             writable,
-            document: protocol_metadata_document(snapshot.document),
+            document: snapshot.document,
             standard_fields: Default::default(),
         };
         self.refresh_catalog_entry(dataset, metadata_catalog_projection(&response))?;
@@ -208,7 +208,7 @@ impl DatasetMetadataService {
             dataset_id: dataset.to_owned(),
             revision: snapshot.revision,
             writable: true,
-            document: protocol_metadata_document(snapshot.document),
+            document: snapshot.document,
             standard_fields: Default::default(),
         };
         self.refresh_catalog_entry(dataset, metadata_catalog_projection(&response))?;
@@ -290,7 +290,7 @@ impl DatasetMetadataService {
             Ok(snapshot) => snapshot,
             Err(error) => return fail(ImageMetadataPatchStatus::Error, error.message()),
         };
-        let mut document = protocol_metadata_document(current.document.clone());
+        let mut document = current.document.clone();
         match operation {
             ImageMetadataPatchOperation::Set { key, property } => {
                 document.properties.insert(key.clone(), property.clone());
@@ -321,7 +321,7 @@ impl DatasetMetadataService {
             ImageMetadataPatchStatus::Unchanged
         };
         let next = next.into_document();
-        let protocol = protocol_metadata_document(next.document);
+        let protocol = next.document;
         ImageMetadataPatchResult {
             dataset_id,
             status,

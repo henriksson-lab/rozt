@@ -3,6 +3,7 @@ use crate::app::application::session::metadata_controller::{MetadataCommand, Met
 use crate::app::application::session::Session;
 use crate::property_ui::{PropertyEditorRow, PropertyValueText};
 use leptos::prelude::*;
+use newvolim_protocol::ImageMetadataPropertyExt;
 use newvolim_protocol::{
     BulkImageMetadataPatchRequest, ImageMetadataDocument, ImageMetadataPatchOperation,
     ImageMetadataPatchStatus, ImageMetadataProperty, ReplaceImageMetadataRequest,

@@ -48,25 +48,25 @@ pub use common::problem::{
     UNRENDERABLE_PROBLEM_CODE,
 };
 pub use common::view::{
-    AnalysisView, Bookmark, FittingViewState, LinkEncoding, LinkSetViewState, LinkStyle, BookmarkCreate, BookmarkSummary, BookmarkUpdate,
+    AnalysisView, Bookmark, BookmarkCreate, BookmarkSummary, BookmarkUpdate, FittingViewState,
     ImageChannelDisplayState, ImageInstanceAddRequest, ImageInstanceDisplayState,
     ImageInstanceDisplayStateRequest, ImageInstanceOrderEdit, ImageInstancePlacementEdit,
-    ImageInstanceTransformEdit, PersistedUiCapability, SavedChannelWindow, SavedGateClause,
-    SavedGateDefinition, SavedGatePlot, SavedImageInstance, ShareCurrentView, ShareLink,
-    SharedView, SharedViewSummary, ViewApplyReport, ViewerSnapshot, WorkspaceView,
-    VIEWER_SNAPSHOT_VERSION, PaneSlotConfig, PaneSlotContent, PlaneBookmark, PlaneSlab, SlabAnchor,
-    SlabReduction,
-    MAX_PLANE_SLAB_SLICES,
+    ImageInstanceTransformEdit, LinkEncoding, LinkSetViewState, LinkStyle, PaneSlotConfig,
+    PaneSlotContent, PersistedUiCapability, PlaneBookmark, PlaneSlab, SavedChannelWindow,
+    SavedGateClause, SavedGateDefinition, SavedGatePlot, SavedImageInstance, ShareCurrentView,
+    ShareLink, SharedView, SharedViewSummary, SlabAnchor, SlabReduction, ViewApplyReport,
+    ViewerSnapshot, WorkspaceView, MAX_PLANE_SLAB_SLICES, VIEWER_SNAPSHOT_VERSION,
 };
 pub use coordinates::axis::{Axis3, Xyz, Zyx};
 pub use coordinates::bspline::{
-    bspline_basis, bspline_weights, BSplineDisplacementV1, BSplineEdit, BSplineFoldViolation, LayerDeformation,
-    LayerDeformationEdit, LayerDeformationExport, LayerDeformationsResponse, SavedLayerDeformation,
-    BSPLINE_DISPLACEMENT_V1, BSPLINE_MAX_GRIDS, BSPLINE_MAX_JACOBIAN_ENTRY, BSPLINE_READER_VERSION,
-    BSPLINE_ENCODED_GRID_MIN_VALUES, BSPLINE_ENCODED_GRID_READER_VERSION, BSPLINE_GRID_ENCODING_F32,
-    BSPLINE_GRID_ENCODING_F64, BSPLINE_LEVELS_READER_VERSION, BSPLINE_MAX_CONTROL_POINTS,
-    BSPLINE_MAX_KNOTS_PER_AXIS, BSPLINE_MAX_TOTAL_CONTROL_POINTS,
-    BSplineLevel, ControlGrid, KnotIndex, IDENTITY_DISPLACEMENT_UM,
+    bspline_basis, bspline_weights, BSplineDisplacementV1, BSplineEdit, BSplineFoldViolation,
+    BSplineLevel, ControlGrid, KnotIndex, LayerDeformation, LayerDeformationEdit,
+    LayerDeformationExport, LayerDeformationsResponse, SavedLayerDeformation,
+    BSPLINE_DISPLACEMENT_V1, BSPLINE_ENCODED_GRID_MIN_VALUES, BSPLINE_ENCODED_GRID_READER_VERSION,
+    BSPLINE_GRID_ENCODING_F32, BSPLINE_GRID_ENCODING_F64, BSPLINE_LEVELS_READER_VERSION,
+    BSPLINE_MAX_CONTROL_POINTS, BSPLINE_MAX_GRIDS, BSPLINE_MAX_JACOBIAN_ENTRY,
+    BSPLINE_MAX_KNOTS_PER_AXIS, BSPLINE_MAX_TOTAL_CONTROL_POINTS, BSPLINE_READER_VERSION,
+    IDENTITY_DISPLACEMENT_UM,
 };
 pub use coordinates::placement::{ImageAnnotationOwner, ImageInstanceOverlays, RigidPlacement};
 pub use coordinates::plane::{OrthogonalPlane, PerPlane, PlaneFrame, SamPlane};
@@ -129,8 +129,9 @@ pub use objects::embedding_wire::{
     EMBEDDING_COLUMNAR_CONTENT_TYPE,
 };
 pub use objects::features::{
-    CategorySearch, CategoryValue, FeatureMetadata, GeneGroup, LabelInspection, LabelSummary, MeasurementSummary, ObjectColumn,
-    ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount, SegmentationSummary, TrashEntry,
+    CategorySearch, CategoryValue, FeatureMetadata, GeneGroup, LabelInspection, LabelSummary,
+    MeasurementSummary, ObjectColumn, ObjectPoint, ObjectQueryResult, ObjectSummary, RegionCount,
+    SegmentationSummary, TrashEntry,
 };
 pub use objects::gating::{
     CategoryGate, FrameGate, GateClause, GateDefinition, PolygonGate, RangeGate, TrackGate,
@@ -148,9 +149,10 @@ pub use properties::{
 };
 pub use render::chunks::{
     decode_source_chunks_binary, encode_source_chunks_binary, is_content_revision_token,
-    source_content_revision, SceneChunksRequest, SourceContentChunkList, SourceContentChunksQuery,
-    SourceChunkScalar, SourceChunkValues, SourcePlaneChunkRegion, SourcePlaneChunksRequest,
-    SourceSlabRange, MAX_CONTENT_CHUNKS_PER_GET, MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
+    source_content_revision, SceneChunksRequest, SourceChunkScalar, SourceChunkValues,
+    SourceContentChunkList, SourceContentChunksQuery, SourcePlaneChunkRegion,
+    SourcePlaneChunksRequest, SourceSlabRange, MAX_CONTENT_CHUNKS_PER_GET,
+    MAX_SOURCE_CHUNKS_PER_REQUEST, MAX_SOURCE_CHUNK_BYTES_PER_REQUEST,
     SOURCE_CHUNK_BUDGET_HEADER_BYTES, SOURCE_CHUNK_BUDGET_RECORD_BYTES, UNIFORM_CHUNK_MARKER,
 };
 pub use render::dataset::{
@@ -170,11 +172,11 @@ pub use render::gating::{
 };
 pub use render::movie::{
     BoolKeyframe, MovieCamera, MovieChannelState, MovieEasing, MovieLabelState, MovieLayerKind,
-    MovieLayerState, MovieMeshStyle, MovieOutputFormat, MovieOverlayState, MovieProject, MovieProjectCreate,
-    MovieProjectSummary, MovieProjectUpdate, MovieProjection, MovieRenderJobPayload,
-    MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe, MovieSelectedLabel3dMode,
-    MovieTrack, MovieValidationError, QuaternionKeyframe, ScalarKeyframe, SceneSnapshot,
-    U32Keyframe, Vec2Keyframe, Vec3Keyframe, Vec3fKeyframe, MOVIE_SCHEMA_VERSION,
+    MovieLayerState, MovieMeshStyle, MovieOutputFormat, MovieOverlayState, MovieProject,
+    MovieProjectCreate, MovieProjectSummary, MovieProjectUpdate, MovieProjection,
+    MovieRenderJobPayload, MovieRenderQuality, MovieRenderSettings, MovieSceneKeyframe,
+    MovieSelectedLabel3dMode, MovieTrack, MovieValidationError, QuaternionKeyframe, ScalarKeyframe,
+    SceneSnapshot, U32Keyframe, Vec2Keyframe, Vec3Keyframe, Vec3fKeyframe, MOVIE_SCHEMA_VERSION,
 };
 pub use render::plates::{PlateDetail, PlateField, PlateTrackingResult, PlateWell};
 pub use render::scene::{
@@ -199,10 +201,10 @@ pub use render::wire::{
     BinaryLabelTile, BinaryRenderVolume, BinaryRetireVolumeScene, BinarySetVolumeScene,
     BinaryVolumeFrame, FrameCacheTelemetry, FrameCodec, FrameProgress, FrameRenderer,
     FrameSocketBinaryCommand, FrameTimings, TopOverlay, TopOverlaySegment, VolumeScene,
-    MAX_RENDER_WIRE_PAYLOAD, MAX_TOP_OVERLAY_SEGMENTS,
-    MAX_VOLUME_FRAME_PIXELS, MAX_VOLUME_SCENE_GATE_CLAUSES, MAX_VOLUME_SCENE_GATE_VERTICES,
-    MAX_VOLUME_SCENE_INSTANCES, MAX_VOLUME_SCENE_OVERLAYS, MAX_VOLUME_SCENE_SELECTIONS,
-    MAX_VOLUME_SCENE_SOURCES, RENDER_WIRE_VERSION, VOLUME_HEADER_BYTES, VOLUME_SCENE_VERSION,
+    MAX_RENDER_WIRE_PAYLOAD, MAX_TOP_OVERLAY_SEGMENTS, MAX_VOLUME_FRAME_PIXELS,
+    MAX_VOLUME_SCENE_GATE_CLAUSES, MAX_VOLUME_SCENE_GATE_VERTICES, MAX_VOLUME_SCENE_INSTANCES,
+    MAX_VOLUME_SCENE_OVERLAYS, MAX_VOLUME_SCENE_SELECTIONS, MAX_VOLUME_SCENE_SOURCES,
+    RENDER_WIRE_VERSION, VOLUME_HEADER_BYTES, VOLUME_SCENE_VERSION,
 };
 pub use sam::contracts::{
     decode_sam_mask_patch, encode_sam_mask_patch, AnnotationClassDefinition, AnnotationClassSchema,
@@ -237,8 +239,9 @@ pub use sources::catalog::{
 pub use sources::metadata::{
     canonical_image_metadata_key, BulkImageMetadataPatchRequest, BulkImageMetadataPatchResponse,
     DatasetCatalogMetadata, DatasetImageMetadata, ImageMetadataColumnSchema, ImageMetadataDocument,
-    ImageMetadataKeySummary, ImageMetadataPatchOperation, ImageMetadataPatchResult,
-    ImageMetadataPatchStatus, ImageMetadataProperty, ImageMetadataProvenance,
+    ImageMetadataDocumentExt, ImageMetadataKeySummary, ImageMetadataPatchOperation,
+    ImageMetadataPatchResult, ImageMetadataPatchStatus, ImageMetadataProperty,
+    ImageMetadataPropertyExt, ImageMetadataProvenance, ImageMetadataProvenanceExt,
     ImageMetadataSchemaAccumulator, ReplaceImageMetadataRequest, IMAGE_METADATA_SCHEMA_VERSION,
 };
 pub use sources::version::{DatasetVersion, PinnedDatasetVersion};

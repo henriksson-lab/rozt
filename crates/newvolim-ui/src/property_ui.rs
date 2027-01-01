@@ -5,6 +5,7 @@
 //! Keeping that boundary here makes metadata, annotation and tracking editors agree without
 //! giving a generic widget access to `Session` or to a service locator.
 
+use newvolim_protocol::ImageMetadataPropertyExt;
 use newvolim_protocol::{
     CollectionColumn, CollectionColumnRole, CollectionColumnType, FinitePropertyNumber,
     ImageMetadataColumnSchema, ImageMetadataProperty, LineageAnnotationOperation,

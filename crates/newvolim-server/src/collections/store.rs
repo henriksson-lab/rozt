@@ -1,3 +1,4 @@
+use newvolim_protocol::ImageMetadataPropertyExt;
 use std::{
     collections::HashMap,
     fs::File,

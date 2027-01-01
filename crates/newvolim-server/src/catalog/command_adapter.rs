@@ -21,12 +21,9 @@ use super::{
     },
 };
 use crate::{
-    clock::unix_now_ms,
-    dataset::metadata::document::{protocol_metadata_document, resolved_image_group},
-    jobs::repository::domain::DatasetPublication,
-    plates::detail::plate_detail,
-    server_services::scoped_blocking,
-    versioned_document::next_durable_revision,
+    clock::unix_now_ms, dataset::metadata::document::resolved_image_group,
+    jobs::repository::domain::DatasetPublication, plates::detail::plate_detail,
+    server_services::scoped_blocking, versioned_document::next_durable_revision,
 };
 
 #[derive(Clone)]
@@ -252,10 +249,7 @@ impl CatalogCommandPort for CatalogCommandAdapter {
                         let image_group = resolved_image_group(&root)?;
                         let snapshot = blockflow::image_metadata::read_image_metadata(&image_group)
                             .map_err(|error| error.to_string())?;
-                        Ok((
-                            snapshot.revision,
-                            protocol_metadata_document(snapshot.document).properties,
-                        ))
+                        Ok((snapshot.revision, snapshot.document.properties))
                     })
                     .map_err(invalid)?;
                 let Some(manifest) = manifest else {

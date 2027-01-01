@@ -2,6 +2,10 @@
   "$defs": {
     "Alternative": {
       "properties": {
+        "attrs": {
+          "additionalProperties": true,
+          "type": "object"
+        },
         "id": {
           "type": "string"
         },
@@ -315,6 +319,10 @@
             "$ref": "#/$defs/Alternative"
           },
           "type": "array"
+        },
+        "attrs": {
+          "additionalProperties": true,
+          "type": "object"
         },
         "id": {
           "type": "string"

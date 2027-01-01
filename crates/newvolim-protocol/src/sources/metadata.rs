@@ -8,65 +8,32 @@ use crate::{
     PropertyProvenanceSource, PropertySubjectKind, PropertyValue, PropertyValueKind,
 };
 
-pub const IMAGE_METADATA_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum ImageMetadataProperty {
-    Categorical {
+pub use blockflow_metadata::image::{
+    ImageMetadataDocument, ImageMetadataProperty, ImageMetadataProvenance,
+    SCHEMA_VERSION as IMAGE_METADATA_SCHEMA_VERSION,
+};
+pub trait ImageMetadataPropertyExt: Sized {
+    fn parse(
+        type_name: &str,
         value: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         display_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         unit: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
-    },
-    String {
-        value: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        display_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unit: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-    },
-    Boolean {
-        value: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        display_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unit: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-    },
-    Integer {
-        value: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        display_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unit: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-    },
-    Float {
-        value: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        display_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unit: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-    },
+    ) -> Result<Self, &'static str>;
+    fn type_name(&self) -> &'static str;
+    fn value_kind(&self) -> PropertyValueKind;
+    fn property_value(&self) -> Result<PropertyValue, &'static str>;
+    fn value_text(&self) -> String;
+    fn matches_text(&self, candidate: &str) -> bool;
+    fn has_display_value(&self) -> bool;
+    fn category_text(&self) -> Option<String>;
+    fn display_name(&self) -> Option<&str>;
+    fn unit(&self) -> Option<&str>;
+    fn description(&self) -> Option<&str>;
+    fn property_definition(&self, key: PropertyKey, categories: Vec<String>) -> PropertyDefinition;
 }
-
-impl ImageMetadataProperty {
-    pub fn parse(
+impl ImageMetadataPropertyExt for ImageMetadataProperty {
+    fn parse(
         type_name: &str,
         value: String,
         display_name: Option<String>,
@@ -115,7 +82,7 @@ impl ImageMetadataProperty {
     }
 
     /// Stable legacy token used by the existing metadata editor and catalog API.
-    pub const fn type_name(&self) -> &'static str {
+    fn type_name(&self) -> &'static str {
         match self {
             Self::Categorical { .. } => "categorical",
             Self::String { .. } => "string",
@@ -125,7 +92,7 @@ impl ImageMetadataProperty {
         }
     }
 
-    pub const fn value_kind(&self) -> PropertyValueKind {
+    fn value_kind(&self) -> PropertyValueKind {
         match self {
             Self::Categorical { .. } => PropertyValueKind::Category,
             Self::String { .. } => PropertyValueKind::Text,
@@ -135,7 +102,7 @@ impl ImageMetadataProperty {
         }
     }
 
-    pub fn property_value(&self) -> Result<PropertyValue, &'static str> {
+    fn property_value(&self) -> Result<PropertyValue, &'static str> {
         Ok(match self {
             Self::Categorical { value, .. } => PropertyValue::Category(value.clone()),
             Self::String { value, .. } => PropertyValue::Text(value.clone()),
@@ -145,7 +112,7 @@ impl ImageMetadataProperty {
         })
     }
 
-    pub fn value_text(&self) -> String {
+    fn value_text(&self) -> String {
         self.property_value().map_or_else(
             |_| match self {
                 // Programmatically constructed non-finite legacy floats cannot be represented in
@@ -157,12 +124,12 @@ impl ImageMetadataProperty {
         )
     }
 
-    pub fn matches_text(&self, candidate: &str) -> bool {
+    fn matches_text(&self, candidate: &str) -> bool {
         self.property_value()
             .is_ok_and(|value| value.matches_text(candidate))
     }
 
-    pub fn has_display_value(&self) -> bool {
+    fn has_display_value(&self) -> bool {
         match self {
             Self::Categorical { value, .. } | Self::String { value, .. } => {
                 !value.trim().is_empty()
@@ -172,13 +139,13 @@ impl ImageMetadataProperty {
     }
 
     /// Value used by categorical dataset-level coloring. Numeric values remain numeric columns.
-    pub fn category_text(&self) -> Option<String> {
+    fn category_text(&self) -> Option<String> {
         self.property_value()
             .ok()
             .and_then(|value| value.category_text())
     }
 
-    pub fn display_name(&self) -> Option<&str> {
+    fn display_name(&self) -> Option<&str> {
         match self {
             Self::Categorical { display_name, .. }
             | Self::String { display_name, .. }
@@ -188,7 +155,7 @@ impl ImageMetadataProperty {
         }
     }
 
-    pub fn unit(&self) -> Option<&str> {
+    fn unit(&self) -> Option<&str> {
         match self {
             Self::Categorical { unit, .. }
             | Self::String { unit, .. }
@@ -198,7 +165,7 @@ impl ImageMetadataProperty {
         }
     }
 
-    pub fn description(&self) -> Option<&str> {
+    fn description(&self) -> Option<&str> {
         match self {
             Self::Categorical { description, .. }
             | Self::String { description, .. }
@@ -208,11 +175,7 @@ impl ImageMetadataProperty {
         }
     }
 
-    pub fn property_definition(
-        &self,
-        key: PropertyKey,
-        categories: Vec<String>,
-    ) -> PropertyDefinition {
+    fn property_definition(&self, key: PropertyKey, categories: Vec<String>) -> PropertyDefinition {
         let value_kind = self.value_kind();
         let categories = if value_kind == PropertyValueKind::Category {
             categories
@@ -374,15 +337,11 @@ fn merge_optional_schema_unit(
     }
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ImageMetadataProvenance {
-    pub writer: String,
-    pub updated_at_ms: u64,
+pub trait ImageMetadataProvenanceExt: Sized {
+    fn property_provenance(&self) -> Result<PropertyProvenance, &'static str>;
 }
-
-impl ImageMetadataProvenance {
-    pub fn property_provenance(&self) -> Result<PropertyProvenance, &'static str> {
+impl ImageMetadataProvenanceExt for ImageMetadataProvenance {
+    fn property_provenance(&self) -> Result<PropertyProvenance, &'static str> {
         let provenance = PropertyProvenance {
             source: PropertyProvenanceSource::Import {
                 format: self.writer.clone(),
@@ -396,28 +355,11 @@ impl ImageMetadataProvenance {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ImageMetadataDocument {
-    pub schema_version: u32,
-    #[serde(default)]
-    pub properties: BTreeMap<String, ImageMetadataProperty>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<ImageMetadataProvenance>,
+pub trait ImageMetadataDocumentExt: Sized {
+    fn property_assignments(&self) -> Result<Vec<PropertyAssignment>, &'static str>;
 }
-
-impl Default for ImageMetadataDocument {
-    fn default() -> Self {
-        Self {
-            schema_version: IMAGE_METADATA_SCHEMA_VERSION,
-            properties: BTreeMap::new(),
-            provenance: None,
-        }
-    }
-}
-
-impl ImageMetadataDocument {
-    pub fn property_assignments(&self) -> Result<Vec<PropertyAssignment>, &'static str> {
+impl ImageMetadataDocumentExt for ImageMetadataDocument {
+    fn property_assignments(&self) -> Result<Vec<PropertyAssignment>, &'static str> {
         self.properties
             .iter()
             .map(|(key, value)| {

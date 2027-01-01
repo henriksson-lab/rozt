@@ -5,6 +5,7 @@ use super::{
     PropertyDefinition, PropertyScope, PropertySubject, PropertySubjectKind,
 };
 use crate::sources::metadata::{canonical_image_metadata_key, ImageMetadataDocument};
+use crate::ImageMetadataPropertyExt;
 
 impl PropertySchemaSource for ImageMetadataDocument {
     type Error = &'static str;

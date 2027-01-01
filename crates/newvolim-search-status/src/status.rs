@@ -230,6 +230,8 @@ pub struct Alternative {
     pub label: String,
     #[serde(default)]
     pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attrs: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -251,6 +253,8 @@ pub struct Question {
     /// Link to a prepared viewer (e.g. a ROZT shared view URL or `?sharedView=sv_...`).
     #[serde(default)]
     pub view: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attrs: BTreeMap<String, Value>,
 }
 
 /// The current best result (e.g. a manifest with per-piece placements a viewer can show).

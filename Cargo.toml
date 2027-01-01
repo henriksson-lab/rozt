@@ -21,16 +21,17 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-blockflow = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb" }
-blockflow-bspline = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb", features = ["schema"] }
-blockflow-embedding = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb" }
-blockflow-label-edit = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb" }
-blockflow-progress = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb" }
-ngff-label-map = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb" }
-ngff-label-map-impl = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb", package = "ngff-label-map", default-features = false }
-ngff-object-table = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb" }
+blockflow = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }
+blockflow-bspline = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff", features = ["schema"] }
+blockflow-metadata = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff", features = ["schema"] }
+blockflow-embedding = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }
+blockflow-label-edit = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }
+blockflow-progress = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }
+ngff-label-map = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }
+ngff-label-map-impl = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff", package = "ngff-label-map", default-features = false }
+ngff-object-table = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }
 palace-core = { git = "https://github.com/henriksson-lab/palace-dev.git", rev = "8c815f67ff58a9595bb9f12268d9e4e0b029cae4", default-features = false }
 palace-frame = { git = "https://github.com/henriksson-lab/palace-dev.git", rev = "8c815f67ff58a9595bb9f12268d9e4e0b029cae4" }
 palace-png = { git = "https://github.com/henriksson-lab/palace-dev.git", rev = "8c815f67ff58a9595bb9f12268d9e4e0b029cae4" }
 palace-wgpu = { git = "https://github.com/henriksson-lab/palace-dev.git", rev = "8c815f67ff58a9595bb9f12268d9e4e0b029cae4" }
-spatial-mesh-asset = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "2fae90fb275a78e4bfb7dc29a1945cc4811b60fb" }
+spatial-mesh-asset = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }

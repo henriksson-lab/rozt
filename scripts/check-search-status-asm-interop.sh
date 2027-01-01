@@ -5,12 +5,14 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
-ASM=${ASM_CATALOG:-/data/henriksson/github/claude/imaging_ulf_stitch/assembler/crates/asm-catalog}
-WORK=${WORK:-/big/henriksson/temp/search-status-interop}
-TARGET=${CARGO_TARGET_DIR:-/big/henriksson/cargo-target/search-status-interop}
-rm -rf "$WORK/project" "$WORK/catalog"
+ASM=${ASM_CATALOG:-${ULF_REPO:-$REPO/../ulf_stitch}/assembler/crates/asm-search}
+[[ -f "$ASM/Cargo.toml" ]] || { echo "Set ULF_REPO to the ULF checkout" >&2; exit 1; }
+TARGET=${CARGO_TARGET_DIR:-$REPO/target/search-status-interop}
+mkdir -p "${WORK:-${TMPDIR:-/tmp}}"
+WORK=$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/search-status.XXXXXXXX")
+trap 'rm -rf -- "$WORK"' EXIT
 mkdir -p "$WORK/project/src" "$WORK/catalog"
 sed -e "s#ASM_CATALOG_PATH#$ASM#" -e "s#NEWVOLIM_SEARCH_STATUS_PATH#$REPO/crates/newvolim-search-status#" \
   "$HERE/search-status-asm-interop/Cargo.toml" > "$WORK/project/Cargo.toml"
 cp "$HERE/search-status-asm-interop/src/main.rs" "$WORK/project/src/main.rs"
-CARGO_TARGET_DIR="$TARGET" cargo run --release --offline --quiet --manifest-path "$WORK/project/Cargo.toml" -- "$WORK/catalog"
+CARGO_TARGET_DIR="$TARGET" cargo run --release --quiet --manifest-path "$WORK/project/Cargo.toml" -- "$WORK/catalog"
