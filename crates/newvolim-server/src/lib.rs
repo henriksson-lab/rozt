@@ -14,6 +14,7 @@ mod auth_store;
 mod batch_backend;
 mod bootstrap;
 mod catalog;
+#[cfg(feature = "job-sam")]
 mod checkpoint_digest_cache;
 mod cli;
 mod clock;
@@ -38,8 +39,11 @@ mod physical_object_store;
 mod plates;
 mod pyramid_job;
 mod render;
+#[cfg(feature = "job-sam")]
 mod sam;
+mod sam_image_recipe;
 mod sam_mask_store;
+#[cfg(feature = "job-sam")]
 mod sam_worker;
 mod scalar_predicates;
 mod scene_projection;

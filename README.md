@@ -43,6 +43,11 @@ Cargo fetches the pinned `img2omezarr` library for the server's `job-convert`
 feature. The converter selects its own `bioformats-rs` revision. Neither
 repository requires a local checkout.
 
+The server enables `job-sam` by default. Omit it when selecting features with
+`--no-default-features` to leave out SAM inference, training, interactive SAM
+routes and the `rozt-sam-probe` binary. Saved annotation snapshots still use
+their original channel settings without loading a model.
+
 ROZT includes the Bead job adapter. The [Blockflow example executable](docs/server-configuration.md)
 is only needed to run that analysis. Viewing OME-Zarr images and `iss_spots` works without it.
 

@@ -16,6 +16,7 @@ path = "src/bin/rozt-job-runner.rs"
 
 [[bin]]
 name = "rozt-sam-probe"
+required-features = ["job-sam"]
 path = "src/bin/rozt-sam-probe.rs"
 
 [features]
@@ -51,7 +52,7 @@ job-movie = []
 job-bead = ["dep:rozt-bead-job"]
 job-registration = []
 job-pyramid = []
-job-sam = []
+job-sam = ["blockflow/sam"]
 job-cellpose = []
 job-stardist = []
 job-search = []
@@ -100,7 +101,7 @@ anyhow = "1"
 bytes = "1"
 futures-util = "0.3"
 http-body = "1"
-blockflow = { workspace = true, features = ["sam", "zarr"] }
+blockflow = { workspace = true, features = ["zarr"] }
 blockflow-progress = { workspace = true }
 blockflow-embedding = { workspace = true, optional = true }
 zarrs = { version = "0.18", features = ["filesystem"] }

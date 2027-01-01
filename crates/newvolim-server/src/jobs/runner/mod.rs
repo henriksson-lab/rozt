@@ -9,6 +9,7 @@ use arrow_array::{ArrayRef, Float64Array, RecordBatch, UInt32Array, UInt64Array}
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 
 use crate::jobs::execution_contract::RunnerContext;
+#[cfg(feature = "job-sam")]
 use blockflow::sam::{AutomaticGenerator, AutomaticInstance, Sam2Variant};
 #[cfg(feature = "job-collection")]
 use blockflow_embedding::{DenseFeatures, EmbeddingResult, UmapOptions};
@@ -21,9 +22,11 @@ use newvolim_protocol::{
     CollectionColumnRole, CollectionColumnType, CollectionEmbedding,
     CollectionEmbeddingComputation, CollectionEmbeddingDiagnostics, CollectionManifest,
     CollectionProvenance, CollectionSource, InspectDatasetJobPayload, JobArtifactKind, JobManifest,
-    MeasureLabelsJobPayload, RegisterMergeJobPayload, SamWholeImageJobPayload, StardistJobPayload,
-    TrainSamDecoderJobPayload,
+    MeasureLabelsJobPayload, RegisterMergeJobPayload, StardistJobPayload,
 };
+#[cfg(feature = "job-sam")]
+use newvolim_protocol::{SamWholeImageJobPayload, TrainSamDecoderJobPayload};
+#[cfg(feature = "job-sam")]
 use newvolim_scene::ChannelState;
 use ngff_object_table::{
     ColumnRole, ColumnSpec, CoordinateColumn, DType, SpatialIndexSpec, TableSpec, TableWriter,
@@ -127,6 +130,7 @@ pub(crate) fn execute_inspect(
     Ok(())
 }
 
+#[cfg(feature = "job-sam")]
 pub(crate) fn execute_sam_whole_image(
     context: &RunnerContext<'_>,
     payload: SamWholeImageJobPayload,
@@ -144,6 +148,7 @@ pub(crate) fn execute_sam_whole_image(
     )
 }
 
+#[cfg(feature = "job-sam")]
 pub(crate) fn execute_train_sam_decoder(
     context: &RunnerContext<'_>,
     payload: TrainSamDecoderJobPayload,
@@ -472,6 +477,7 @@ struct ObjectStats {
     predicted_iou: f32,
 }
 
+#[cfg(feature = "job-sam")]
 fn run_whole_image_sam(
     job_dir: &Path,
     progress_path: &Path,
@@ -719,9 +725,12 @@ fn run_whole_image_sam(
     Ok(())
 }
 
+#[cfg(feature = "job-sam")]
 mod training;
+#[cfg(feature = "job-sam")]
 use training::run_train_sam_decoder;
 
+#[cfg(feature = "job-sam")]
 fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<(), String> {
     let layer = session
         .layer_channels()
@@ -779,6 +788,7 @@ fn select_single_channel(session: &mut LocalSession, selected: usize) -> Result<
     Ok(())
 }
 
+#[cfg(feature = "job-sam")]
 fn render_core_labels(
     masks: &[AutomaticInstance],
     crop: &newvolim_portable::render::model::PortableXyCrop,

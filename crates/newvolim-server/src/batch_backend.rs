@@ -209,6 +209,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "backend-local")]
     fn compute_registry_rejects_duplicate_ids_and_missing_advertised_dispatch() {
         let first: std::sync::Arc<dyn BatchBackend> =
             std::sync::Arc::new(LocalProcessBackend::new(PathBuf::from("runner-a")));
@@ -233,6 +234,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "backend-local")]
     fn compute_registry_preserves_unavailable_persisted_backend_identity() {
         let local: std::sync::Arc<dyn BatchBackend> =
             std::sync::Arc::new(LocalProcessBackend::new(PathBuf::from("runner")));
@@ -327,6 +329,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "backend-slurm")]
     fn slurm_adapter_submits_tracks_controls_and_reconciles_durable_terminal_state() {
         let root = tempfile::tempdir().unwrap();
         let commands = root.path().join("commands");

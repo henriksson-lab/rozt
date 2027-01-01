@@ -36,7 +36,6 @@ use crate::{
         service::CatalogQuery,
         storage::PersistedCatalogSnapshot,
     },
-    checkpoint_digest_cache::CheckpointDigestCache,
     cli::{Args, AuthMode, Command, GuestCommand, JobBackendChoice, UserCommand},
     collections::routes::{
         get_collection, get_collection_embedding, get_collection_object_crop, list_collections,
@@ -126,7 +125,7 @@ use crate::{
             uploads::{append_upload, complete_upload, create_upload, delete_upload, get_upload},
         },
     },
-    model_catalog::{BaseModelRuntime, ModelCatalog},
+    model_catalog::ModelCatalog,
     movie_store::MovieStore,
     plates::model::PlateCatalog,
     render::{
@@ -135,15 +134,7 @@ use crate::{
         routes::{frame_socket, render_frame},
         source_chunks::{SourceChunkService, SourceChunkServiceConfig},
     },
-    sam::routes::{
-        clear_sam_work_area, create_sam_mask_session, create_sam_work_area,
-        delete_sam_mask_session, delete_sam_work_area, get_sam_work_area,
-        get_sam_work_area_preview, list_sam_work_areas, patch_sam_mask_session, sam_accept,
-        sam_cancel_propagation, sam_commit_propagation, sam_correct_propagation, sam_preview,
-        sam_propagation_slice, sam_propagation_status, sam_start_propagation, update_sam_work_area,
-    },
     sam_mask_store::SamMaskStore,
-    sam_worker::SamWorker,
     server_services::{isolate_view_recipe, BlockingWorkLimiter},
     session_store::SessionStore,
     upload_store::{UploadStore, UPLOAD_CHUNK_SIZE},
@@ -163,6 +154,19 @@ use crate::{
         },
     },
 };
+#[cfg(feature = "job-sam")]
+use crate::{
+    checkpoint_digest_cache::CheckpointDigestCache,
+    model_catalog::BaseModelRuntime,
+    sam::routes::{
+        clear_sam_work_area, create_sam_mask_session, create_sam_work_area,
+        delete_sam_mask_session, delete_sam_work_area, get_sam_work_area,
+        get_sam_work_area_preview, list_sam_work_areas, patch_sam_mask_session, sam_accept,
+        sam_cancel_propagation, sam_commit_propagation, sam_correct_propagation, sam_preview,
+        sam_propagation_slice, sam_propagation_status, sam_start_propagation, update_sam_work_area,
+    },
+    sam_worker::SamWorker,
+};
 use axum::{
     extract::{DefaultBodyLimit, Request},
     http::{header, HeaderName, HeaderValue, Method},
@@ -170,13 +174,17 @@ use axum::{
     response::Response,
     Router,
 };
+#[cfg(feature = "job-sam")]
 use blockflow::sam::Sam2Variant;
+
 use clap::Parser;
 use newvolim_api_contracts::endpoints;
 use newvolim_io::LocalSourcePolicy;
 use newvolim_portable::session::DatasetPixels;
+use newvolim_protocol::{CatalogScanMode, DatasetId};
+#[cfg(feature = "job-sam")]
 use newvolim_protocol::{
-    CatalogScanMode, DatasetId, ModelTrainingScope, OrthogonalPlane, SegmentationDimensionality,
+    ModelTrainingScope, OrthogonalPlane, SegmentationDimensionality,
     SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
     MAX_SAM_MASK_PATCH_BYTES,
 };
@@ -246,6 +254,7 @@ async fn cache_response_by_resource_identity(request: Request, next: Next) -> Re
     response
 }
 
+#[cfg(feature = "job-sam")]
 fn sam2_revision(
     path: &Path,
     variant: Sam2Variant,
@@ -295,6 +304,7 @@ fn sam2_revision(
     })
 }
 
+#[cfg(feature = "job-sam")]
 fn sam1_vit_b_revision(
     path: &Path,
     digests: &mut CheckpointDigestCache,
@@ -374,6 +384,15 @@ async fn serve(
     args: Args,
     listener: Option<std::net::TcpListener>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "job-sam"))]
+    if args.sam_checkpoint.is_some()
+        || args.sam2_small_checkpoint.is_some()
+        || args.sam2_base_plus_checkpoint.is_some()
+        || args.sam2_large_checkpoint.is_some()
+        || args.sam1_checkpoint.is_some()
+    {
+        return Err("SAM checkpoints require the job-sam feature".into());
+    }
     let auth_db = args
         .auth_db
         .clone()
@@ -543,36 +562,42 @@ async fn serve(
         hydrate_dataset_metadata(&mut dataset_entries, &datasets, &catalog_index, false);
     }
     let maximum_memory = args.job_max_memory_per_node;
-    let mut checkpoint_digests = CheckpointDigestCache::open(state_root.as_deref());
     let sam_checkpoint = args.sam_checkpoint.clone();
-    let mut models = Vec::new();
-    if let Some(checkpoint) = sam_checkpoint.as_ref() {
-        models.push((
-            sam2_revision(checkpoint, Sam2Variant::HieraTiny, &mut checkpoint_digests)?,
-            checkpoint.clone(),
-            BaseModelRuntime::Sam2(Sam2Variant::HieraTiny),
-        ));
-    }
-    for (checkpoint, variant) in [
-        (&args.sam2_small_checkpoint, Sam2Variant::HieraSmall),
-        (&args.sam2_base_plus_checkpoint, Sam2Variant::HieraBasePlus),
-        (&args.sam2_large_checkpoint, Sam2Variant::HieraLarge),
-    ] {
-        if let Some(checkpoint) = checkpoint {
+    #[cfg(not(feature = "job-sam"))]
+    let models = Vec::new();
+    #[cfg(feature = "job-sam")]
+    let models = {
+        let mut checkpoint_digests = CheckpointDigestCache::open(state_root.as_deref());
+        let mut models = Vec::new();
+        if let Some(checkpoint) = sam_checkpoint.as_ref() {
             models.push((
-                sam2_revision(checkpoint, variant, &mut checkpoint_digests)?,
+                sam2_revision(checkpoint, Sam2Variant::HieraTiny, &mut checkpoint_digests)?,
                 checkpoint.clone(),
-                BaseModelRuntime::Sam2(variant),
+                BaseModelRuntime::Sam2(Sam2Variant::HieraTiny),
             ));
         }
-    }
-    if let Some(checkpoint) = args.sam1_checkpoint.as_ref() {
-        models.push((
-            sam1_vit_b_revision(checkpoint, &mut checkpoint_digests)?,
-            checkpoint.clone(),
-            BaseModelRuntime::Sam1VitB,
-        ));
-    }
+        for (checkpoint, variant) in [
+            (&args.sam2_small_checkpoint, Sam2Variant::HieraSmall),
+            (&args.sam2_base_plus_checkpoint, Sam2Variant::HieraBasePlus),
+            (&args.sam2_large_checkpoint, Sam2Variant::HieraLarge),
+        ] {
+            if let Some(checkpoint) = checkpoint {
+                models.push((
+                    sam2_revision(checkpoint, variant, &mut checkpoint_digests)?,
+                    checkpoint.clone(),
+                    BaseModelRuntime::Sam2(variant),
+                ));
+            }
+        }
+        if let Some(checkpoint) = args.sam1_checkpoint.as_ref() {
+            models.push((
+                sam1_vit_b_revision(checkpoint, &mut checkpoint_digests)?,
+                checkpoint.clone(),
+                BaseModelRuntime::Sam1VitB,
+            ));
+        }
+        models
+    };
     let cellpose = args
         .cellpose_job_executable
         .clone()
@@ -780,6 +805,7 @@ async fn serve(
         uploads,
         auth,
         model_catalog,
+        #[cfg(feature = "job-sam")]
         sam: args.sam_checkpoint.map(SamWorker::start),
         sam_masks,
         annotation_snapshots,
@@ -1184,7 +1210,9 @@ pub(super) fn app_router(
             SNAPSHOT_BODY_LIMIT,
         )
         .bound_json_route::<endpoints::SharedViewsGet, _, _>(get_shared_view)
-        .bound_json_route::<endpoints::SharedViewsRevoke, _, _>(revoke_shared_view)
+        .bound_json_route::<endpoints::SharedViewsRevoke, _, _>(revoke_shared_view);
+    #[cfg(feature = "job-sam")]
+    let router = router
         .bound_json_route::<endpoints::SamWorkAreaList, _, _>(list_sam_work_areas)
         .bound_json_route::<endpoints::SamWorkAreaCreate, _, _>(create_sam_work_area)
         .bound_json_route::<endpoints::SamWorkAreaRead, _, _>(get_sam_work_area)
@@ -1208,7 +1236,8 @@ pub(super) fn app_router(
         .bound_json_route::<endpoints::SamPropagationCancel, _, _>(sam_cancel_propagation)
         .bound_transport_route::<endpoints::SamPropagationSlice, _, _>(sam_propagation_slice)
         .bound_json_route::<endpoints::SamPropagationCorrect, _, _>(sam_correct_propagation)
-        .bound_json_route::<endpoints::SamPropagationCommit, _, _>(sam_commit_propagation)
+        .bound_json_route::<endpoints::SamPropagationCommit, _, _>(sam_commit_propagation);
+    let router = router
         .bound_transport_layered_route::<endpoints::LabelsRawPlaneTile, _, _, _>(
             dataset_label_plane_ids,
             CompressionLayer::new()

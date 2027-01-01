@@ -5,6 +5,11 @@ set -eu
 # compilable without implementations, that defaults retain today's complete server, and that one
 # backend plus one independently selected job capability is a coherent deployable unit.
 cargo check --release -p newvolim-server --no-default-features
+minimal=$(cargo tree -p newvolim-server --no-default-features -e normal,build --prefix none)
+if printf "%s\n" "$minimal" | grep -Eq "^(sam2-rs|candle-transformers) "; then
+  echo "Minimal server unexpectedly includes SAM dependencies" >&2
+  exit 1
+fi
 cargo check --release -p newvolim-server
 if command -v nvcc >/dev/null 2>&1; then
   cargo check --release -p newvolim-server --all-features

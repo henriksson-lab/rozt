@@ -2,7 +2,7 @@
 
 use crate::{
     app_state::AnnotationSnapshotRouteState, auth_store::Identity, http::error::CanonicalApiError,
-    sam::application::preview::apply_sam_image_recipe, server_services::scoped_blocking,
+    sam_image_recipe::apply_sam_image_recipe, server_services::scoped_blocking,
 };
 use axum::{
     extract::{Extension, Path as AxumPath, State},

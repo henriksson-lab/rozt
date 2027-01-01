@@ -1,15 +1,14 @@
 //! Browser-safe immutable model catalog plus lazy native inference workers.
 
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc};
+#[cfg(feature = "job-sam")]
+use std::{collections::HashMap, sync::Mutex};
 
 use blockflow::model_registry::{
     Dimensionality, ModelBundleManifest, ModelRegistry, PromptCapability, TaskKind, TrainingScope,
 };
 use blockflow::model_training::EvaluationReport;
+#[cfg(feature = "job-sam")]
 use blockflow::sam::Sam2Variant;
 use newvolim_protocol::{
     AnnotationClassDefinition, AnnotationClassSchema, ModelEvaluationClass, ModelEvaluationSummary,
@@ -17,6 +16,7 @@ use newvolim_protocol::{
     SegmentationModelRevision, SegmentationPromptCapability, SegmentationTaskKind,
 };
 
+#[cfg(feature = "job-sam")]
 use crate::sam_worker::SamWorker;
 
 #[derive(Clone)]
@@ -28,7 +28,9 @@ struct BaseModel {
 
 #[derive(Clone, Copy)]
 pub enum BaseModelRuntime {
+    #[cfg(feature = "job-sam")]
     Sam2(Sam2Variant),
+    #[cfg(feature = "job-sam")]
     Sam1VitB,
 }
 
@@ -36,6 +38,7 @@ pub enum BaseModelRuntime {
 pub struct ModelCatalog {
     base: Vec<Arc<BaseModel>>,
     registry_root: Option<Arc<PathBuf>>,
+    #[cfg(feature = "job-sam")]
     workers: Arc<Mutex<HashMap<String, SamWorker>>>,
 }
 
@@ -56,6 +59,7 @@ impl ModelCatalog {
                 })
                 .collect(),
             registry_root: Some(Arc::new(registry_root)),
+            #[cfg(feature = "job-sam")]
             workers: Default::default(),
         }
     }
@@ -98,6 +102,7 @@ impl ModelCatalog {
             .find(|model| model.revision_id == revision_id))
     }
 
+    #[cfg(feature = "job-sam")]
     pub fn worker(&self, revision_id: &str) -> Result<Option<SamWorker>, String> {
         if let Some(base) = self
             .base

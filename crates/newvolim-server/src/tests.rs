@@ -732,6 +732,7 @@ async fn atomic_comparison_restore_preserves_pose_when_a_source_revision_is_reje
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -1730,6 +1731,7 @@ fn server_volume_frame_is_the_portable_route_frame() {
 
 #[test]
 #[ignore = "requires local Vulkan"]
+#[cfg(feature = "renderer-native")]
 fn native_palace_route_keeps_annotations_and_object_markers() {
     use newvolim_render::overlay::{MarkerLayerStats, MarkerPoint, MaskVolume};
 
@@ -2081,6 +2083,7 @@ fn native_palace_route_keeps_annotations_and_object_markers() {
 #[cfg(feature = "allocation-profiling")]
 #[test]
 #[ignore = "requires local Vulkan and the opt-in allocation profiler"]
+#[cfg(feature = "renderer-native")]
 fn native_warm_camera_frame_attributes_allocations() {
     use crate::render::{
         allocation_probe::{AllocationPhase, AllocationProfile},
@@ -3058,6 +3061,7 @@ async fn the_access_gate_enforces_the_policy_readonly_accounts_and_audit() {
         jobs,
         auth: auth.clone(),
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3209,6 +3213,7 @@ async fn segment_map_routes_split_redo_detach_and_list_fragments() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3354,6 +3359,7 @@ async fn segment_map_routes_merge_refuse_stale_revisions_and_undo() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3480,6 +3486,7 @@ async fn cors_allows_only_configured_origins_on_discovery_and_chunk_routes() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3575,6 +3582,7 @@ async fn loopback_routes_expose_only_named_dataset_metadata_and_normal_assets() 
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
+            #[cfg(feature = "job-sam")]
             sam: None,
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3677,6 +3685,7 @@ async fn page_dir_serves_the_built_page_beside_the_api() {
             jobs,
             auth,
             model_catalog: ModelCatalog::default(),
+            #[cfg(feature = "job-sam")]
             sam: None,
             sam_masks: SamMaskStore::default(),
             annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3760,6 +3769,7 @@ async fn the_largest_admitted_deformation_fits_the_edit_route_limit() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3839,6 +3849,7 @@ async fn compressed_json_request_bodies_are_inflated_within_the_route_limit() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -3926,6 +3937,7 @@ async fn settings_route_sets_the_depth_scale_the_plan_renders_with() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -4150,6 +4162,7 @@ async fn trace_graph_overlay_saves_without_modifying_source() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -4240,6 +4253,7 @@ async fn annotation_routes_edit_geojson_and_project_into_the_3d_camera() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -4425,6 +4439,7 @@ async fn named_local_frame_route_renders_a_real_palace_png_without_a_tcp_listene
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -4628,6 +4643,7 @@ async fn physical_surface_http_import_coexists_with_roi_refresh_and_persists() {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),
@@ -4867,6 +4883,7 @@ fn content_chunk_test_state(root: &std::path::Path) -> AppState {
         jobs,
         auth,
         model_catalog: ModelCatalog::default(),
+        #[cfg(feature = "job-sam")]
         sam: None,
         sam_masks: SamMaskStore::default(),
         annotation_snapshots: AnnotationSnapshotStore::default(),

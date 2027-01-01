@@ -25,7 +25,6 @@ use crate::{
     movie_store::MovieStore,
     render::{dispatcher::model::RenderDispatchCommand, source_chunks::SourceChunkService},
     sam_mask_store::SamMaskStore,
-    sam_worker::SamWorker,
     server_services::BlockingWorkLimiter,
     session_store::SessionStore,
     upload_store::UploadStore,
@@ -50,7 +49,8 @@ pub(super) struct AppState {
     pub(super) uploads: UploadStore,
     pub(super) auth: AuthStore,
     pub(super) model_catalog: ModelCatalog,
-    pub(super) sam: Option<SamWorker>,
+    #[cfg(feature = "job-sam")]
+    pub(super) sam: Option<crate::sam_worker::SamWorker>,
     pub(super) sam_masks: SamMaskStore,
     pub(super) annotation_snapshots: AnnotationSnapshotStore,
     pub(super) movies: MovieStore,
