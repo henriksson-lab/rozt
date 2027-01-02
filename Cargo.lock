@@ -31,8 +31,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.4.4",
  "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher 0.5.3",
+ "cpubits",
+ "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -735,18 +747,17 @@ dependencies = [
 
 [[package]]
 name = "bioformats"
-version = "0.1.10"
-source = "git+https://github.com/henriksson-lab/bioformats-rs.git?rev=b05a410269368522b8141c95988401d1a0a5e587#b05a410269368522b8141c95988401d1a0a5e587"
+version = "0.2.0"
+source = "git+https://github.com/henriksson-lab/bioformats-rs.git?rev=231d5195c0519994369b06ae5e2e6b2f2666ddd7#231d5195c0519994369b06ae5e2e6b2f2666ddd7"
 dependencies = [
  "bincode",
  "byteorder",
  "bzip2 0.6.1",
- "cfb 0.14.0",
+ "cfb 0.17.0",
  "encoding_rs",
  "flate2",
  "hdf5-pure-rust",
  "image",
- "jpeg-decoder",
  "jpegxr-pure-rs",
  "log",
  "mdbtools-pure-rs",
@@ -754,10 +765,10 @@ dependencies = [
  "quick-xml 0.40.1",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "weezl 0.2.1",
- "zarrs 0.23.14",
- "zip 2.6.1",
+ "zip 9.10.1",
  "zstd-pure-rs",
  "zune-core",
  "zune-jpeg",
@@ -848,6 +859,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -871,7 +883,7 @@ dependencies = [
 [[package]]
 name = "blockflow"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "blockflow-cluster",
  "blockflow-image-dataset",
@@ -900,7 +912,7 @@ dependencies = [
 [[package]]
 name = "blockflow-bspline"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "base64 0.22.1",
  "miniz_oxide 0.8.9",
@@ -912,7 +924,7 @@ dependencies = [
 [[package]]
 name = "blockflow-cluster"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "serde",
  "serde_json",
@@ -921,7 +933,7 @@ dependencies = [
 [[package]]
 name = "blockflow-embedding"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "hnsw_rs",
  "ndarray 0.17.2",
@@ -932,7 +944,7 @@ dependencies = [
 [[package]]
 name = "blockflow-image-dataset"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "serde",
  "serde_json",
@@ -942,12 +954,12 @@ dependencies = [
 [[package]]
 name = "blockflow-label-edit"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 
 [[package]]
 name = "blockflow-metadata"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -956,7 +968,7 @@ dependencies = [
 [[package]]
 name = "blockflow-progress"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "serde",
  "serde_json",
@@ -1324,9 +1336,9 @@ dependencies = [
 
 [[package]]
 name = "cfb"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a347dcabdae9c31b0825fd6a8bed285ec9c2acb89c47827126d52fa4f59cece3"
+checksum = "e248fafff4fe4ec504973c4f6789f29f1b5d5131f2999949abba8e661275d197"
 dependencies = [
  "fnv",
  "uuid",
@@ -1395,7 +1407,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
- "inout",
+ "inout 0.1.4",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout 0.2.6",
 ]
 
 [[package]]
@@ -1637,6 +1659,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1777,6 +1808,12 @@ dependencies = [
  "libc",
  "winapi",
 ]
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -2343,6 +2380,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3826,8 +3864,8 @@ dependencies = [
 
 [[package]]
 name = "hdf5-pure-rust"
-version = "0.3.11"
-source = "git+https://github.com/henriksson-lab/hdf5-pure-rs.git?rev=6808710078ae74b7a804b82c30f27f1de379f111#6808710078ae74b7a804b82c30f27f1de379f111"
+version = "0.3.12"
+source = "git+https://github.com/henriksson-lab/hdf5-pure-rs.git?rev=8a2798c5da39fe2157cbafe40393af1dbaa5f38d#8a2798c5da39fe2157cbafe40393af1dbaa5f38d"
 dependencies = [
  "bitflags 2.13.2",
  "crc32fast",
@@ -3841,7 +3879,7 @@ dependencies = [
 [[package]]
 name = "hdf5-pure-rust-derive"
 version = "0.3.5"
-source = "git+https://github.com/henriksson-lab/hdf5-pure-rs.git?rev=6808710078ae74b7a804b82c30f27f1de379f111#6808710078ae74b7a804b82c30f27f1de379f111"
+source = "git+https://github.com/henriksson-lab/hdf5-pure-rs.git?rev=8a2798c5da39fe2157cbafe40393af1dbaa5f38d#8a2798c5da39fe2157cbafe40393af1dbaa5f38d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4275,7 +4313,7 @@ dependencies = [
 [[package]]
 name = "img2omezarr"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/img2omezarr.git?rev=0ea1612169fcb7d1fd763766c4d0070de0af00b6#0ea1612169fcb7d1fd763766c4d0070de0af00b6"
+source = "git+https://github.com/henriksson-lab/img2omezarr.git?rev=149b3ee4ae5876b541e540261014f58761869bfb#149b3ee4ae5876b541e540261014f58761869bfb"
 dependencies = [
  "anyhow",
  "bioformats",
@@ -4351,6 +4389,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -4617,21 +4664,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "jpeg-decoder"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
-dependencies = [
- "rayon",
-]
-
-[[package]]
 name = "jpegxr-pure-rs"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be1bfea78bcd73aa67dfce7cdd22902e4e6ac06b387a5dea4f225f52525e8590"
+version = "0.2.0"
+source = "git+https://github.com/henriksson-lab/jpegxr-pure-rs?rev=ecd6d8dde300d77325ab9a2b40c90d6b9c23fda3#ecd6d8dde300d77325ab9a2b40c90d6b9c23fda3"
 dependencies = [
- "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -5101,6 +5138,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+dependencies = [
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "lzma-sys"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5198,9 +5244,9 @@ dependencies = [
 
 [[package]]
 name = "mdbtools-pure-rs"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d6d7ed847f32f8e853ac91a740099ae77a488a4eea42d9e09a0042eaaac28d6"
+checksum = "5b6e7583f32540006d4dd44b3083a9c9b193973e6bf39c70ff4663de0d6420d2"
 
 [[package]]
 name = "mea"
@@ -5548,7 +5594,7 @@ checksum = "60993920e071b0c9b66f14e2b32740a4e27ffc82854dcd72035887f336a09a28"
 [[package]]
 name = "ngff-label-map"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "serde",
  "serde_json",
@@ -5557,7 +5603,7 @@ dependencies = [
 [[package]]
 name = "ngff-object-table"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "csv",
  "serde",
@@ -6326,9 +6372,8 @@ dependencies = [
 
 [[package]]
 name = "openjpeg2-pure-rs"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70cbec9906e23f99197f321718ce1f7e2fccd455e45c5b3f7d2bf5d7b635f192"
+version = "0.2.0"
+source = "git+https://github.com/henriksson-lab/openjpeg2-pure-rs?rev=4a88dd09705411cdb0bc2ed7698cae44eb5b50fc#4a88dd09705411cdb0bc2ed7698cae44eb5b50fc"
 
 [[package]]
 name = "openssl-probe"
@@ -6625,6 +6670,16 @@ checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
 dependencies = [
  "digest 0.10.7",
  "hmac 0.12.1",
+]
+
+[[package]]
+name = "pbkdf2"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
+dependencies = [
+ "digest 0.11.3",
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -9040,7 +9095,7 @@ dependencies = [
 [[package]]
 name = "spatial-mesh-asset"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=fb6294b07fd0bc49cf79052cce81332d2eb17b2e#fb6294b07fd0bc49cf79052cce81332d2eb17b2e"
 dependencies = [
  "serde",
  "serde_json",
@@ -9838,6 +9893,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
+ "js-sys",
  "num-conv",
  "powerfmt",
  "serde_core",
@@ -10345,6 +10401,12 @@ name = "typed-path"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
+
+[[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typeid"
@@ -12571,22 +12633,12 @@ version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
 dependencies = [
- "aes",
  "arbitrary",
- "constant_time_eq",
  "crc32fast",
  "crossbeam-utils",
- "deflate64",
  "flate2",
- "getrandom 0.3.4",
- "hmac 0.12.1",
  "indexmap 2.14.2",
- "lzma-rs",
  "memchr",
- "pbkdf2",
- "sha1 0.10.7",
- "time",
- "zeroize",
  "zopfli",
 ]
 
@@ -12596,10 +12648,10 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "12598812502ed0105f607f941c386f43d441e00148fce9dec3ca5ffb0bde9308"
 dependencies = [
- "aes",
+ "aes 0.8.4",
  "arbitrary",
  "bzip2 0.5.2",
- "constant_time_eq",
+ "constant_time_eq 0.3.1",
  "crc32fast",
  "deflate64",
  "flate2",
@@ -12608,7 +12660,7 @@ dependencies = [
  "indexmap 2.14.2",
  "lzma-rs",
  "memchr",
- "pbkdf2",
+ "pbkdf2 0.12.2",
  "sha1 0.10.7",
  "time",
  "xz2",
@@ -12626,7 +12678,34 @@ dependencies = [
  "crc32fast",
  "indexmap 2.14.2",
  "memchr",
- "typed-path",
+ "typed-path 0.12.3",
+]
+
+[[package]]
+name = "zip"
+version = "9.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
+dependencies = [
+ "aes 0.9.4",
+ "constant_time_eq 0.6.2",
+ "crc32fast",
+ "deflate64",
+ "flate2",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
+ "indexmap 2.14.2",
+ "libc",
+ "lzma-rust2",
+ "memchr",
+ "nix",
+ "pbkdf2 0.13.0",
+ "sha1 0.11.0",
+ "time",
+ "typed-path 0.13.0",
+ "windows-sys 0.60.2",
+ "zeroize",
+ "zopfli",
 ]
 
 [[package]]
@@ -12664,9 +12743,9 @@ dependencies = [
 
 [[package]]
 name = "zstd-pure-rs"
-version = "0.1.2"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f5e05972e1a97c5261f46a9bb305fc2076171c3cf42033d4bf0b6c1942f7f8a"
+checksum = "01460d57ab544420ccbffc625457c798859d1e401fe3ce3ec9654116de451919"
 
 [[package]]
 name = "zstd-safe"
