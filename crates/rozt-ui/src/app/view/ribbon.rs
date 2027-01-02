@@ -228,12 +228,12 @@ pub fn Ribbon() -> impl IntoView {
             });
         });
     }
-    let marker_selection = expect_context::<super::marker_tools::MarkerSelection>().0;
+    let marker_selection = expect_context::<super::marker_tools::MarkerSelection>();
     let has_markers = move || {
         session.resources.measurements().object_layers().with(|layers| !layers.is_empty())
     };
     Effect::new(move |_| {
-        if marker_selection.get().is_some() {
+        if marker_selection.is_selected() {
             tab.set(RibbonTab::Markers);
             collapsed.set(false);
         }

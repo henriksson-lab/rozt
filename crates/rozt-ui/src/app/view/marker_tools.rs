@@ -9,7 +9,17 @@ use rozt_api_contracts::endpoints;
 use rozt_protocol::{CategorySearch, CategoryValue};
 
 #[derive(Clone, Copy)]
-pub(super) struct MarkerSelection(pub(super) RwSignal<Option<LayerId>>);
+pub(super) struct MarkerSelection(RwSignal<Option<LayerId>>);
+
+impl MarkerSelection {
+    pub(super) fn new() -> Self {
+        Self(RwSignal::new(None))
+    }
+
+    pub(super) fn is_selected(self) -> bool {
+        self.0.with(Option::is_some)
+    }
+}
 
 fn display_field(name: &str) -> String {
     let mut title = String::new();
