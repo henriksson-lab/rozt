@@ -44,7 +44,9 @@ job identities and browser integration keys keep their previous formats.
 
 Cargo fetches pinned revisions of [Blockflow](https://github.com/henriksson-lab/blockflow)
 and [Palace](https://github.com/henriksson-lab/palace-dev) from GitHub.
-A single ROZT checkout is enough to build the server and browser UI.
+This development revision overrides `blockflow-progress` with the sibling
+`../blockflow` checkout for the new job telemetry API. Keep that checkout
+beside ROZT until the pinned Blockflow revision includes this API.
 
 Cargo fetches the pinned `img2omezarr` library for the server's `job-convert`
 feature. The converter selects its own `bioformats-rs` revision. Neither
