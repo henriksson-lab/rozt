@@ -1137,6 +1137,15 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 .to_owned(),
                         );
                         let cleanup = detail.cleanup.clone();
+                        let search_link = (detail.summary.definition_id == crate::app::application::search_status::SEARCH_JOB_DEFINITION
+                            && capability(UiCapability::WorkspacePage(WorkspacePage::Search)).compiled())
+                            .then(|| serde_json::from_value::<rozt_search_status::api::SearchJobPayload>(detail.manifest.payload.clone()).ok())
+                            .flatten()
+                            .map(|payload| {
+                                let route = WorkspaceRoute::search_job(&payload, &detail.summary.id);
+                                let href = format!("?{}", route.query());
+                                view! { <a class="accent-button" href=href>"Open search run"</a> }
+                            });
                         let viewer_links = detail.viewer_links.clone();
                         let viewer_links_view = (!viewer_links.is_empty()).then(|| view! {
                             <section class="job-viewer-links">
@@ -1226,6 +1235,7 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                     </section>
                                 }
                             })}
+                            {search_link}
                             {viewer_links_view}
                             {cleanup_view}
                             {bead_downloads.map(|downloads| view! {

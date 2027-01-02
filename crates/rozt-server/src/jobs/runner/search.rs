@@ -20,10 +20,7 @@ pub(crate) fn execute_external_search(
     validate_executable_implementation(context.manifest, &executable)?;
     let catalog = context.input_root;
     let status = catalog.join("status");
-    let run = payload
-        .run
-        .clone()
-        .unwrap_or_else(|| format!("rozt-{}", context.manifest.id));
+    let run = payload.run_id(&context.manifest.id);
     let args = payload.expand_args(
         &catalog.to_string_lossy(),
         &status.to_string_lossy(),

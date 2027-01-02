@@ -567,7 +567,7 @@ pub fn App() -> impl IntoView {
                         title="Status and open questions of long-running search jobs"
                         on:click=move |_| {
                             session.route.apply(RouteCommand::PageOpened(WorkspacePage::Search));
-                            crate::workspace_route::update_search_url(None);
+                            crate::workspace_route::update_search_url(None, None);
                         }>
                         {capability(UiCapability::WorkspacePage(WorkspacePage::Search)).label}
                     </button>

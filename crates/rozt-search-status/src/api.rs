@@ -288,6 +288,11 @@ pub struct SearchJobPayload {
 pub const SEARCH_JOB_MAX_ARGS: usize = 256;
 
 impl SearchJobPayload {
+    /// Resolve the same run in the background runner and the viewer.
+    pub fn run_id(&self, job_id: &str) -> String {
+        self.run.clone().unwrap_or_else(|| format!("rozt-{job_id}"))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.source.is_empty() {
             return Err("search job needs a status source".into());

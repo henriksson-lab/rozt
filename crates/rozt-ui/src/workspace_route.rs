@@ -17,9 +17,20 @@ pub struct WorkspaceRoute {
     pub launch: Option<String>,
     /// Selected search status source on the search page.
     pub search: Option<String>,
+    /// Pin the graph and event history to a run of this source.
+    pub search_run: Option<String>,
 }
 
 impl WorkspaceRoute {
+    pub fn search_job(job: &rozt_search_status::api::SearchJobPayload, id: &str) -> Self {
+        Self {
+            page: WorkspacePage::Search,
+            search: Some(job.source.clone()),
+            search_run: Some(job.run_id(id)),
+            ..Self::default()
+        }
+    }
+
     pub fn dataset(dataset: impl Into<String>) -> Self {
         Self {
             page: WorkspacePage::Dataset,
@@ -49,6 +60,7 @@ impl WorkspaceRoute {
             shared_view: values.get("sharedView").cloned(),
             launch: values.get("launch").cloned(),
             search: values.get("search").cloned(),
+            search_run: values.get("searchRun").cloned(),
         }
     }
 
@@ -82,6 +94,9 @@ impl WorkspaceRoute {
         }
         if let Some(value) = self.search.as_deref() {
             values.push(("search", value));
+        }
+        if let Some(value) = self.search_run.as_deref() {
+            values.push(("searchRun", value));
         }
         serde_urlencoded::to_string(values).unwrap_or_default()
     }
@@ -152,7 +167,7 @@ pub fn open_jobs_launch_url(launch_id: &str) {
 
 /// Push the search page route with the selected status source.
 #[cfg(target_arch = "wasm32")]
-pub fn update_search_url(source: Option<&str>) {
+pub fn update_search_url(source: Option<&str>, run: Option<&str>) {
     let Some(window) = web_sys::window() else {
         return;
     };
@@ -163,6 +178,7 @@ pub fn update_search_url(source: Option<&str>) {
     let query = WorkspaceRoute {
         page: WorkspacePage::Search,
         search: source.map(str::to_owned),
+        search_run: run.map(str::to_owned),
         ..WorkspaceRoute::default()
     }
     .query();
@@ -210,6 +226,21 @@ mod tests {
         };
         assert_eq!(route.query(), "page=search&search=h-1");
         assert_eq!(WorkspaceRoute::parse(&format!("?{}", route.query())), route);
+    }
+
+    #[test]
+    fn job_opens_the_requested_run_or_the_runner_default() {
+        let mut job = rozt_search_status::api::SearchJobPayload {
+            source: "tissue A & B".into(),
+            run: None,
+            args: Vec::new(),
+        };
+        for expected in ["rozt-job1", "second"] {
+            let route = WorkspaceRoute::search_job(&job, "job1");
+            assert_eq!(route.search_run.as_deref(), Some(expected));
+            assert_eq!(WorkspaceRoute::parse(&route.query()), route);
+            job.run = Some("second".into());
+        }
     }
 
     #[test]

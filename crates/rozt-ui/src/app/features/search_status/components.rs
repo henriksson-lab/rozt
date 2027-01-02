@@ -71,8 +71,8 @@ fn find_subject(doc: &StatusDoc, subject: &str) -> Option<GraphSelection> {
 pub(in crate::app) fn SearchStatusPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let coordinator = SearchStatusCoordinator::new(session.identity.origin().get_untracked());
-    let initial = WorkspaceRoute::parse(&window().location().search().unwrap_or_default()).search;
-    coordinator.start(initial);
+    let initial = WorkspaceRoute::parse(&window().location().search().unwrap_or_default());
+    coordinator.start(initial.search, initial.search_run);
     on_cleanup(move || coordinator.stop());
     let graph = GraphFocus {
         selection: RwSignal::new(None),
@@ -171,7 +171,7 @@ fn StatusHeader(coordinator: SearchStatusCoordinator, snapshot: SnapshotResponse
                 </div>
             })}
             {past_run.clone().map(|run| view! {
-                <div class="search-banner notice">{format!("Showing the last snapshot of past run {run}. ")}
+                <div class="search-banner notice">{format!("Showing run {run} in read-only mode. ")}
                     <button class="plain-button" on:click=move |_| coordinator.view_run(None)>"Show the newest"</button></div>
             })}
             <div class="search-history">

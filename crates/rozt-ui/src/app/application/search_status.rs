@@ -94,17 +94,21 @@ impl SearchStatusCoordinator {
     }
 
     /// Load the source list, select `initial` (or the first source) and start live refresh.
-    pub(in crate::app) fn start(self, initial: Option<String>) {
+    pub(in crate::app) fn start(self, initial: Option<String>, run: Option<String>) {
         let generation = self.generation.get_value() + 1;
         self.generation.set_value(generation);
         spawn_local(async move {
             self.load_sources().await;
             self.load_definitions().await;
-            let pick = initial
+            let pick = initial.clone()
                 .filter(|id| self.sources.get_untracked().iter().any(|s| &s.id == id))
                 .or_else(|| self.sources.get_untracked().first().map(|s| s.id.clone()));
             if let Some(id) = pick {
-                self.select(id);
+                if run.is_some() && initial.as_ref() != Some(&id) {
+                    self.fail("The selected search source is unavailable.");
+                    return;
+                }
+                self.select_run(id, run);
             }
             self.refresh_loop(generation).await;
         });
@@ -178,8 +182,13 @@ impl SearchStatusCoordinator {
     }
 
     pub(in crate::app) fn select(self, id: String) {
+        self.select_run(id, None);
+    }
+
+    fn select_run(self, id: String, run: Option<String>) {
         self.selected.set(Some(id.clone()));
-        self.run.set(None);
+        crate::workspace_route::update_search_url(Some(&id), run.as_deref());
+        self.run.set(run);
         self.snapshot.set(None);
         self.questions.set(None);
         self.events.set(Vec::new());
@@ -189,17 +198,20 @@ impl SearchStatusCoordinator {
         self.filter_kinds.set(Vec::new());
         self.filter_levels.set(Vec::new());
         self.filter_text.set(String::new());
-        crate::workspace_route::update_search_url(Some(&id));
         spawn_local(async move { self.refresh(true).await });
     }
 
     /// Show a past run (`None`: the newest snapshot).
     pub(in crate::app) fn view_run(self, run: Option<String>) {
+        let source = self.selected.get_untracked();
+        crate::workspace_route::update_search_url(source.as_deref(), run.as_deref());
         self.run.set(run);
-        spawn_local(async move {
-            self.load_snapshot().await;
-            self.reload_events_async().await;
-        });
+        self.snapshot.set(None);
+        self.questions.set(None);
+        self.events.set(Vec::new());
+        self.events_next_before.set(None);
+        self.events_newest.set(None);
+        spawn_local(async move { self.refresh(true).await });
     }
 
     /// Reload everything shown; `full` also resets the event list.
@@ -257,7 +269,7 @@ impl SearchStatusCoordinator {
             let target = crate::transport::core::route_target::<SearchStatusSnapshot>(
                 &origin,
                 &source_path(&id),
-                &SearchSnapshotQuery { run },
+                &SearchSnapshotQuery { run: run.clone() },
             )?;
             get_route(&target).await
         }
@@ -265,8 +277,24 @@ impl SearchStatusCoordinator {
         if self.selected.try_get_untracked().flatten().as_deref() != Some(id.as_str()) {
             return;
         }
+        if self.run.try_get_untracked() != Some(run.clone()) {
+            return;
+        }
         match result {
             Ok(snapshot) => {
+                if run.is_some() {
+                    let doc = &snapshot.doc;
+                    let mut questions = doc.questions.clone();
+                    questions.sort_by(|a, b| b.priority.total_cmp(&a.priority));
+                    let _ = self.questions.try_set(Some(QuestionQueue {
+                        run_id: doc.header.run_id.clone(),
+                        state: doc.header.state,
+                        updated: doc.header.updated,
+                        questions,
+                        submitted: Vec::new(),
+                        can_answer: false,
+                    }));
+                }
                 let _ = self.snapshot.try_set(Some(snapshot));
                 let _ = self.error.try_set(None);
             }
@@ -275,6 +303,10 @@ impl SearchStatusCoordinator {
     }
 
     async fn load_questions(self) {
+        // The inbox is for the latest run. A pinned run gets questions from its snapshot.
+        if self.run.try_get_untracked() != Some(None) {
+            return;
+        }
         let (Some(origin), Some(Some(id))) = (self.origin(), self.selected.try_get_untracked())
         else {
             return;
@@ -289,6 +321,9 @@ impl SearchStatusCoordinator {
         }
         .await;
         if self.selected.try_get_untracked().flatten().as_deref() != Some(id.as_str()) {
+            return;
+        }
+        if self.run.try_get_untracked() != Some(None) {
             return;
         }
         match result {
@@ -328,6 +363,9 @@ impl SearchStatusCoordinator {
         }
         .await;
         if self.selected.try_get_untracked().flatten().as_deref() != Some(id.as_str()) {
+            return None;
+        }
+        if self.run.try_get_untracked() != Some(query.run) {
             return None;
         }
         match result {
@@ -374,9 +412,6 @@ impl SearchStatusCoordinator {
     }
 
     async fn tail_events(self) {
-        if self.run.try_get_untracked().flatten().is_some() {
-            return;
-        }
         let newest = self
             .events
             .try_get_untracked()
