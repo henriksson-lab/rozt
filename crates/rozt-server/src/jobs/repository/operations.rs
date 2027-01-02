@@ -614,6 +614,7 @@ impl JobRepository {
             stream_offset: offset,
             corrupt_lines,
             percent: progress.percent,
+            work: progress.work,
             elapsed_ms: progress.elapsed_ms,
             eta_ms: progress.eta_ms,
             outcome: progress.outcome.map(|outcome| format!("{outcome:?}")),

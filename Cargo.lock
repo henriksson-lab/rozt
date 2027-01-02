@@ -956,7 +956,6 @@ dependencies = [
 [[package]]
 name = "blockflow-progress"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
 dependencies = [
  "serde",
  "serde_json",
@@ -7931,6 +7930,7 @@ version = "0.1.0"
 dependencies = [
  "blockflow-bspline",
  "blockflow-metadata",
+ "blockflow-progress",
  "rmp-serde",
  "schemars 1.2.2",
  "serde",

@@ -77,6 +77,7 @@ pub(crate) trait ExecutionPort: Clone + Send + Sync + 'static {
         &self,
     ) -> Result<crate::session_store::ScientificSessionProvider, String>;
     fn job(&self, id: &str) -> Result<ExecutionJob, String>;
+    fn refresh_work(&self, id: &str);
     fn install_pinned_inputs(
         &self,
         id: &str,
@@ -746,7 +747,21 @@ impl JobExecution {
             }
             return Err("cancelled".into());
         }
-        let exit = launched.wait().await?;
+        // Keep the backend wait future alive while sampling worker progress.
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let wait = launched.wait();
+        tokio::pin!(wait);
+        let exit = loop {
+            tokio::select! {
+                result = &mut wait => break result?,
+                _ = tick.tick() => {
+                    let observer = store.clone();
+                    let job = id.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || observer.refresh_work(&job)).await;
+                }
+            }
+        };
         if store.cancel_requested(id)? {
             return Err("cancelled".into());
         }

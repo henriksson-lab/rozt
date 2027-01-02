@@ -432,9 +432,10 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                     <span class=move || row_job.get().map(|job| format!("job-state {}", job_state_name(job.state))).unwrap_or_else(|| "job-state".into())>
                                         {move || row_job.get().map(|job| job_state_name(job.state)).unwrap_or_default()}
                                     </span>
-                                    <progress max="100" value=move || row_job.get().map(|job| {
-                                        if job.progress.total == 0 { 0 } else { (100 * job.progress.completed / job.progress.total).min(100) }
-                                    }).unwrap_or_default().to_string()></progress>
+                                    <progress max="1" value=move || row_job.get().and_then(|job| {
+                                        let p = job.progress;
+                                        (p.total > 0).then(|| (p.completed.min(p.total) as f64 / p.total as f64).to_string())
+                                    })></progress>
                                 </button>
                             }
                     }/>

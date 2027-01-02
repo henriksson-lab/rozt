@@ -44,6 +44,11 @@ impl EmbeddedExecutionPort for JobStore {
 }
 
 impl ExecutionPort for JobStore {
+    fn refresh_work(&self, id: &str) {
+        // Missing or malformed optional telemetry must not fail the job.
+        let _ = self.repository.refresh_work(id);
+    }
+
     fn root(&self) -> &Path {
         self.repository.root()
     }

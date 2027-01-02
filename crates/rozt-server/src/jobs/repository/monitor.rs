@@ -38,3 +38,116 @@ impl JobMonitor {
         Ok(())
     }
 }
+
+impl JobMonitor {
+    fn work_summary(&self) -> Option<rozt_protocol::JobProgress> {
+        let w = self.fold.work()?;
+        let completed = match w.total {
+            Some(n) => format!("{}/{n}", w.completed),
+            None => w.completed.to_string(),
+        };
+        let mut message = format!("{} · {completed} {} completed", w.stage, w.unit);
+        for (n, label) in [
+            (w.pending, "pending"),
+            (w.dispatched, "dispatched"),
+            (w.cached, "cached"),
+            (w.failed, "failed"),
+            (w.reissued, "reissued"),
+            (w.workers_live, "workers online"),
+        ] {
+            if n > 0 {
+                message.push_str(&format!(" · {n} {label}"));
+            }
+        }
+        Some(rozt_protocol::JobProgress {
+            phase: w.stage.clone(),
+            completed: w.completed,
+            total: w.total.unwrap_or(0),
+            message,
+        })
+    }
+}
+
+impl super::owner::JobRepository {
+    /// Sample the job's stream without holding the repository lock during file IO.
+    /// The lifecycle owns the final message even if a last heartbeat arrives late.
+    pub(crate) fn refresh_work(&self, id: &str) -> Result<(), String> {
+        use rozt_protocol::JobLifecycleState;
+        let (monitor, previous, last) = {
+            let jobs = self.lock()?;
+            let job = jobs.get(id).ok_or("job disappeared")?;
+            if job.summary.state != JobLifecycleState::Running {
+                return Ok(());
+            }
+            (
+                job.monitor.clone(),
+                job.summary.progress.clone(),
+                job.summary.last_heartbeat_at_ms,
+            )
+        };
+        let (sample, heartbeat) = {
+            let mut monitor = monitor.lock().map_err(|_| "job monitor lock poisoned")?;
+            monitor.poll()?;
+            let Some(sample) = monitor.work_summary() else {
+                return Ok(());
+            };
+            (sample, monitor.last_heartbeat_at_ms)
+        };
+        if previous == sample && last == heartbeat {
+            return Ok(());
+        }
+        self.commit_summary_change(id, None, None, None, |job, next| {
+            if next.state == JobLifecycleState::Running
+                && !job.cancel.load(std::sync::atomic::Ordering::Acquire)
+            {
+                next.progress = sample;
+                next.last_heartbeat_at_ms = heartbeat;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blockflow_progress::{Outcome, WorkSnapshot, WorkWriter};
+
+    #[test]
+    fn report_dynamic_work_without_making_the_queue_a_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.jsonl");
+        let mut monitor = JobMonitor::new(path.clone(), "search", true);
+        let mut writer = WorkWriter::create(&path, "run").unwrap();
+        writer
+            .update(WorkSnapshot {
+                stage: "Search".into(),
+                unit: "tasks".into(),
+                completed: 100,
+                pending: 3,
+                workers_live: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        monitor.poll().unwrap();
+        let summary = monitor.work_summary().unwrap();
+        assert_eq!((summary.completed, summary.total), (100, 0));
+        assert!(summary.message.contains("3 pending"));
+        assert!(summary.message.contains("2 workers online"));
+        assert!(monitor.last_heartbeat_at_ms.is_some());
+        writer
+            .update(WorkSnapshot {
+                stage: "Export".into(),
+                unit: "pieces".into(),
+                completed: 2,
+                total: Some(7),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.finish(Outcome::Ok, None).unwrap();
+        monitor.poll().unwrap();
+        let summary = monitor.work_summary().unwrap();
+        assert_eq!((summary.completed, summary.total), (2, 7));
+        assert_eq!(monitor.fold.progress().unwrap().outcome, Some(Outcome::Ok));
+    }
+}

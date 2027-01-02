@@ -12,6 +12,7 @@ default = []
 label-map-types = []
 
 [dependencies]
+blockflow-progress.workspace = true
 blockflow-metadata.workspace = true
 blockflow-bspline.workspace = true
 schemars = "1"

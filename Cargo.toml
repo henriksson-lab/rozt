@@ -35,3 +35,8 @@ palace-frame = { git = "https://github.com/henriksson-lab/palace-dev.git", rev =
 palace-png = { git = "https://github.com/henriksson-lab/palace-dev.git", rev = "8c815f67ff58a9595bb9f12268d9e4e0b029cae4" }
 palace-wgpu = { git = "https://github.com/henriksson-lab/palace-dev.git", rev = "8c815f67ff58a9595bb9f12268d9e4e0b029cae4" }
 spatial-mesh-asset = { git = "https://github.com/henriksson-lab/blockflow.git", rev = "810062367e54198bff1677942c477fa9472087ff" }
+
+# Local integration until the new progress API is published. Only this leaf
+# crate changes. Keep the image algorithms at the pinned revision.
+[patch."https://github.com/henriksson-lab/blockflow.git"]
+blockflow-progress = { path = "../blockflow/crates/blockflow-progress" }

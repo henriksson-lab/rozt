@@ -826,7 +826,8 @@ pub struct JobPhaseProgress {
 pub struct JobRunProgress {
     pub stream_offset: u64,
     pub corrupt_lines: u64,
-    pub percent: f64,
+    pub percent: Option<f64>,
+    pub work: Option<blockflow_progress::WorkSnapshot>,
     pub elapsed_ms: u64,
     pub eta_ms: Option<u64>,
     pub outcome: Option<String>,
