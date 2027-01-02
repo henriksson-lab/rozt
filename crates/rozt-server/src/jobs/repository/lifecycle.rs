@@ -63,6 +63,7 @@ pub(crate) fn lost_summary_from_manifest(manifest: &JobManifest, message: String
         started_at_ms: None,
         finished_at_ms: Some(now_ms()),
         last_heartbeat_at_ms: None,
+        worker_samples: vec![],
         submitter: manifest.submitter.clone(),
         progress: JobProgress {
             phase: "corrupt".into(),

@@ -676,6 +676,8 @@ pub struct JobSummary {
     pub last_heartbeat_at_ms: Option<u64>,
     pub submitter: String,
     pub progress: JobProgress,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_samples: Vec<blockflow_progress::WorkerSnapshot>,
     pub resources: JobResources,
     pub retry_of: Option<String>,
     pub error: Option<String>,

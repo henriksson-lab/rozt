@@ -747,20 +747,20 @@ impl JobExecution {
             }
             return Err("cancelled".into());
         }
-        // Keep the backend wait future alive while sampling worker progress.
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let wait = launched.wait();
-        tokio::pin!(wait);
-        let exit = loop {
-            tokio::select! {
-                result = &mut wait => break result?,
-                _ = tick.tick() => {
-                    let observer = store.clone();
-                    let job = id.to_owned();
-                    let _ = tokio::task::spawn_blocking(move || observer.refresh_work(&job)).await;
-                }
+        // Progress IO must never delay observing process exit.
+        let observe = async {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let observer = store.clone();
+                let job = id.to_owned();
+                let _ = tokio::task::spawn_blocking(move || observer.refresh_work(&job)).await;
             }
+        };
+        let exit = tokio::select! {
+            result = launched.wait() => result?,
+            _ = observe => unreachable!("progress observer only stops with the job"),
         };
         if store.cancel_requested(id)? {
             return Err("cancelled".into());

@@ -1201,6 +1201,31 @@ pub(in crate::app) fn JobsPage() -> impl IntoView {
                                 <dt>"Finished"</dt><dd>{detail.summary.finished_at_ms.map(format_job_timestamp).unwrap_or_else(|| "—".into())}</dd>
                                 <dt>"Last heartbeat"</dt><dd>{detail.summary.last_heartbeat_at_ms.map(format_job_timestamp).unwrap_or_else(|| "—".into())}</dd>
                             </dl>
+                            {(!detail.summary.worker_samples.is_empty()).then(|| {
+                                let workers = detail.summary.worker_samples.clone();
+                                view! {
+                                    <section class="job-workers">
+                                        <h3>"Workers at last sample"</h3>
+                                        <div style="overflow-x:auto">
+                                            <table>
+                                                <thead><tr>
+                                                    <th>"Host"</th><th>"Worker"</th><th>"CPUs"</th>
+                                                    <th>"Leased"</th><th>"Done"</th><th>"Failed attempts"</th><th>"Contact age"</th>
+                                                </tr></thead>
+                                                <tbody>{workers.into_iter().map(|w| view! {
+                                                    <tr>
+                                                        <td>{w.host}</td><td>{w.id}</td>
+                                                        <td>{w.cpus.map(|n| n.to_string()).unwrap_or_else(|| "—".into())}</td>
+                                                        <td>{w.leased}</td><td>{w.completed}</td><td>{w.failed_attempts}</td>
+                                                        <td>{format!("{:.1} s", w.since_contact_ms as f64 / 1000.)}</td>
+                                                    </tr>
+                                                }).collect_view()}</tbody>
+                                            </table>
+                                        </div>
+                                        <div class="hint">"Leases include prefetched tasks. Counts start when a worker joins."</div>
+                                    </section>
+                                }
+                            })}
                             {viewer_links_view}
                             {cleanup_view}
                             {bead_downloads.map(|downloads| view! {

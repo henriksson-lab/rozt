@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct JobMonitor {
     pub(crate) tail: blockflow_progress::Tail,
     pub(crate) fold: blockflow_progress::Fold,
+    pub(crate) has_grid: bool,
     pub(crate) events: VecDeque<(u64, JobExecutionEvent)>,
     pub(crate) last_heartbeat_at_ms: Option<u64>,
     pub(crate) external_definition: Option<String>,

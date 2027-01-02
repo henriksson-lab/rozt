@@ -309,6 +309,7 @@ impl JobAdmissionScheduler {
             started_at_ms: None,
             finished_at_ms: None,
             last_heartbeat_at_ms: None,
+            worker_samples: vec![],
             submitter,
             progress: JobProgress {
                 phase: "accepted".into(),

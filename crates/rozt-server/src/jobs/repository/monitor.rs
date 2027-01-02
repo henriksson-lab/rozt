@@ -8,6 +8,7 @@ impl JobMonitor {
         Self {
             tail: blockflow_progress::Tail::new(path),
             fold: Default::default(),
+            has_grid: false,
             events: Default::default(),
             last_heartbeat_at_ms: None,
             external_definition: (!definition_registered).then(|| definition_id.to_owned()),
@@ -16,6 +17,10 @@ impl JobMonitor {
 
     pub(crate) fn poll(&mut self) -> Result<(), String> {
         for record in self.tail.poll().map_err(|error| error.to_string())? {
+            if let blockflow_progress::Record::Header(header) = &record {
+                self.has_grid = !header.phases.is_empty();
+                self.last_heartbeat_at_ms = None;
+            }
             if let blockflow_progress::Record::Heartbeat(heartbeat) = &record {
                 self.last_heartbeat_at_ms = Some(heartbeat.t_unix_ms);
             }
@@ -53,7 +58,14 @@ impl JobMonitor {
             (w.cached, "cached"),
             (w.failed, "failed"),
             (w.reissued, "reissued"),
-            (w.workers_live, "workers online"),
+            (
+                w.workers_live,
+                if w.workers_live == 1 {
+                    "registered worker"
+                } else {
+                    "registered workers"
+                },
+            ),
         ] {
             if n > 0 {
                 message.push_str(&format!(" · {n} {label}"));
@@ -85,13 +97,24 @@ impl super::owner::JobRepository {
                 job.summary.last_heartbeat_at_ms,
             )
         };
-        let (sample, heartbeat) = {
+        let (sample, heartbeat, workers) = {
             let mut monitor = monitor.lock().map_err(|_| "job monitor lock poisoned")?;
+            if monitor.has_grid {
+                return Ok(());
+            }
             monitor.poll()?;
             let Some(sample) = monitor.work_summary() else {
                 return Ok(());
             };
-            (sample, monitor.last_heartbeat_at_ms)
+            (
+                sample,
+                monitor.last_heartbeat_at_ms,
+                monitor
+                    .fold
+                    .work()
+                    .map(|w| w.workers.clone())
+                    .unwrap_or_default(),
+            )
         };
         if previous == sample && last == heartbeat {
             return Ok(());
@@ -101,6 +124,7 @@ impl super::owner::JobRepository {
                 && !job.cancel.load(std::sync::atomic::Ordering::Acquire)
             {
                 next.progress = sample;
+                next.worker_samples = workers;
                 next.last_heartbeat_at_ms = heartbeat;
             }
             Ok(())
@@ -133,7 +157,7 @@ mod tests {
         let summary = monitor.work_summary().unwrap();
         assert_eq!((summary.completed, summary.total), (100, 0));
         assert!(summary.message.contains("3 pending"));
-        assert!(summary.message.contains("2 workers online"));
+        assert!(summary.message.contains("2 registered workers"));
         assert!(monitor.last_heartbeat_at_ms.is_some());
         writer
             .update(WorkSnapshot {
