@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "blockflow"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "blockflow-cluster",
  "blockflow-image-dataset",
@@ -900,7 +900,7 @@ dependencies = [
 [[package]]
 name = "blockflow-bspline"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "base64 0.22.1",
  "miniz_oxide 0.8.9",
@@ -912,7 +912,7 @@ dependencies = [
 [[package]]
 name = "blockflow-cluster"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "serde",
  "serde_json",
@@ -921,7 +921,7 @@ dependencies = [
 [[package]]
 name = "blockflow-embedding"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "hnsw_rs",
  "ndarray 0.17.2",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "blockflow-image-dataset"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "serde",
  "serde_json",
@@ -942,12 +942,12 @@ dependencies = [
 [[package]]
 name = "blockflow-label-edit"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 
 [[package]]
 name = "blockflow-metadata"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -956,6 +956,7 @@ dependencies = [
 [[package]]
 name = "blockflow-progress"
 version = "0.1.0"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5547,7 +5548,7 @@ checksum = "60993920e071b0c9b66f14e2b32740a4e27ffc82854dcd72035887f336a09a28"
 [[package]]
 name = "ngff-label-map"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5556,7 +5557,7 @@ dependencies = [
 [[package]]
 name = "ngff-object-table"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "csv",
  "serde",
@@ -9039,7 +9040,7 @@ dependencies = [
 [[package]]
 name = "spatial-mesh-asset"
 version = "0.1.0"
-source = "git+https://github.com/henriksson-lab/blockflow.git?rev=810062367e54198bff1677942c477fa9472087ff#810062367e54198bff1677942c477fa9472087ff"
+source = "git+https://github.com/henriksson-lab/blockflow.git?rev=cdba405f0bae2d3f2ba707c585d085fdc791b7e0#cdba405f0bae2d3f2ba707c585d085fdc791b7e0"
 dependencies = [
  "serde",
  "serde_json",
