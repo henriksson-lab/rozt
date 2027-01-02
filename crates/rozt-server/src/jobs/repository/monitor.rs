@@ -85,17 +85,13 @@ impl super::owner::JobRepository {
     /// The lifecycle owns the final message even if a last heartbeat arrives late.
     pub(crate) fn refresh_work(&self, id: &str) -> Result<(), String> {
         use rozt_protocol::JobLifecycleState;
-        let (monitor, previous, last) = {
+        let monitor = {
             let jobs = self.lock()?;
             let job = jobs.get(id).ok_or("job disappeared")?;
             if job.summary.state != JobLifecycleState::Running {
                 return Ok(());
             }
-            (
-                job.monitor.clone(),
-                job.summary.progress.clone(),
-                job.summary.last_heartbeat_at_ms,
-            )
+            job.monitor.clone()
         };
         let (sample, heartbeat, workers) = {
             let mut monitor = monitor.lock().map_err(|_| "job monitor lock poisoned")?;
@@ -116,19 +112,31 @@ impl super::owner::JobRepository {
                     .unwrap_or_default(),
             )
         };
-        if previous == sample && last == heartbeat {
-            return Ok(());
-        }
-        self.commit_summary_change(id, None, None, None, |job, next| {
-            if next.state == JobLifecycleState::Running
-                && !job.cancel.load(std::sync::atomic::Ordering::Acquire)
+        // A sample is already recoverable from the progress stream. Appending a
+        // lifecycle transition here would also scan the entire history every tick.
+        {
+            let mut jobs = self.lock()?;
+            let Some(job) = jobs.get_mut(id) else {
+                return Ok(());
+            };
+            if !std::sync::Arc::ptr_eq(&monitor, &job.monitor)
+                || job.summary.state != JobLifecycleState::Running
+                || job.cancel.load(std::sync::atomic::Ordering::Acquire)
             {
-                next.progress = sample;
-                next.worker_samples = workers;
-                next.last_heartbeat_at_ms = heartbeat;
+                return Ok(());
             }
-            Ok(())
-        })
+            let summary = &mut job.summary;
+            if summary.last_heartbeat_at_ms == heartbeat
+                && summary.progress == sample
+                && summary.worker_samples == workers
+            {
+                return Ok(());
+            }
+            summary.progress = sample;
+            summary.worker_samples = workers;
+            summary.last_heartbeat_at_ms = heartbeat;
+        }
+        self.notify().map_err(|error| error.to_string())
     }
 }
 

@@ -500,11 +500,15 @@ impl JobRepository {
     }
 
     pub fn list(&self) -> Result<Vec<JobSummary>, String> {
-        let mut store = self.lock()?;
-        let mut jobs = Vec::with_capacity(store.len());
-        for job in store.values_mut() {
-            let mut summary = job.summary.clone();
-            if let Ok(mut monitor) = job.monitor.lock() {
+        // A slow filesystem must not hold up admission or cancellation.
+        let snapshots: Vec<_> = self
+            .lock()?
+            .values()
+            .map(|job| (job.summary.clone(), job.monitor.clone()))
+            .collect();
+        let mut jobs = Vec::with_capacity(snapshots.len());
+        for (mut summary, monitor) in snapshots {
+            if let Ok(mut monitor) = monitor.lock() {
                 let _ = monitor.poll();
                 summary.last_heartbeat_at_ms = monitor.last_heartbeat_at_ms;
             }
